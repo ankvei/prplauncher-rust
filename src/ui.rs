@@ -1328,10 +1328,12 @@ impl LauncherApp {
                     );
                     if !self.create_use_launcher_memory {
                         ui.horizontal(|ui| {
+                            ui.label("Память сборки");
                             with_visible_slider(ui, |ui| {
                                 ui.add(
                                     egui::Slider::new(&mut self.create_memory_mb, 512..=16247)
-                                        .step_by(256.0),
+                                        .step_by(256.0)
+                                        .show_value(false),
                                 );
                             });
                             with_white_input(ui, |ui| {

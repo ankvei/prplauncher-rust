@@ -1,0 +1,2459 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
+use zip::ZipArchive;
+
+const MPS_API: &str = "https://mps.tlauncher.org/api/";
+const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const TLAUNCHER_VERSION: &str = "2.9361";
+const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_NATIVE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    pub loader_types: Vec<LoaderType>,
+    pub game_versions: HashMap<u64, Vec<GameVersion>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoaderType {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GameVersion {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LoaderVersion {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub maturity: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateSpec {
+    pub name: String,
+    pub loader_type: LoaderType,
+    pub game_version: GameVersion,
+    pub loader_version: LoaderVersion,
+    pub use_launcher_memory: bool,
+    pub memory_mb: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallProgress {
+    pub stage: String,
+    pub completed: usize,
+    pub total: usize,
+    pub detail: String,
+    pub fraction: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct TlauncherVersionValue {
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangManifest {
+    versions: Vec<MojangVersionRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangVersionRef {
+    id: String,
+    url: String,
+    sha1: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadInfo {
+    sha1: Option<String>,
+    size: Option<u64>,
+    url: String,
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetIndexInfo {
+    id: String,
+    url: String,
+    sha1: Option<String>,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetIndex {
+    objects: HashMap<String, AssetObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetObject {
+    hash: String,
+    size: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct DownloadJob {
+    url: String,
+    destination: PathBuf,
+    sha1: Option<String>,
+    size: Option<u64>,
+    detail: String,
+    native_excludes: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+struct NativeExtraction {
+    archive: PathBuf,
+    excludes: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfileRepairPlan {
+    version_id: String,
+    missing_files: usize,
+    download_bytes: u64,
+    files: Vec<DownloadJob>,
+    native_extractions: Vec<NativeExtraction>,
+    natives_dir: PathBuf,
+    runtime_java: Option<PathBuf>,
+}
+
+impl ProfileRepairPlan {
+    pub fn version_id(&self) -> &str {
+        &self.version_id
+    }
+
+    pub fn missing_files(&self) -> usize {
+        self.missing_files
+    }
+
+    pub fn download_bytes(&self) -> u64 {
+        self.download_bytes
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeConfiguration {
+    #[serde(rename = "windows-x64")]
+    windows_x64: HashMap<String, Vec<RuntimeConfigurationEntry>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeConfigurationEntry {
+    manifest: RuntimeManifestReference,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeManifestReference {
+    sha1: String,
+    size: u64,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeManifest {
+    files: HashMap<String, RuntimeManifestFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeManifestFile {
+    #[serde(rename = "type")]
+    kind: String,
+    downloads: Option<RuntimeManifestDownloads>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeManifestDownloads {
+    raw: Option<DownloadInfo>,
+}
+
+enum DownloadMessage {
+    Progress(InstallProgress),
+    Finished(Result<(), String>),
+    WorkerStopped,
+}
+
+pub fn load_catalog() -> Result<Catalog, String> {
+    let loader_types: Vec<LoaderType> = get_json(&format!(
+        "{MPS_API}minecraftversiontypes?lv={TLAUNCHER_VERSION}"
+    ))?;
+    if loader_types.is_empty() {
+        return Err("TLauncher returned no supported mod loader types".to_owned());
+    }
+    let mut game_versions = HashMap::new();
+    for loader in &loader_types {
+        let versions: Vec<GameVersion> = get_json(&format!(
+            "{MPS_API}gameversions?minecraftVersionType={}&lv={TLAUNCHER_VERSION}",
+            loader.id
+        ))?;
+        game_versions.insert(loader.id, versions);
+    }
+    Ok(Catalog {
+        loader_types,
+        game_versions,
+    })
+}
+
+pub fn load_loader_versions(
+    game_version: &GameVersion,
+    loader: &LoaderType,
+) -> Result<Vec<LoaderVersion>, String> {
+    let mut versions: Vec<LoaderVersion> = get_json(&format!(
+        "{MPS_API}gameversions/{}/minecraftversiontypes/{}",
+        game_version.id, loader.id
+    ))?;
+    versions.sort_by(|left, right| {
+        let priority = |version: &LoaderVersion| match version.maturity.as_deref() {
+            Some(value) if value.contains("recomme") => 2,
+            Some(value) if value.contains("latest") => 1,
+            _ => 0,
+        };
+        priority(right).cmp(&priority(left))
+    });
+    Ok(versions)
+}
+
+pub fn inspect_latest_profile() -> Result<String, String> {
+    let catalog = load_catalog()?;
+    let loader = catalog
+        .loader_types
+        .iter()
+        .find(|loader| loader.name.eq_ignore_ascii_case("fabric"))
+        .or_else(|| catalog.loader_types.first())
+        .ok_or_else(|| "TLauncher returned no loader types".to_owned())?;
+    let game = catalog
+        .game_versions
+        .get(&loader.id)
+        .and_then(|versions| versions.first())
+        .ok_or_else(|| {
+            format!(
+                "TLauncher returned no Minecraft versions for {}",
+                loader.name
+            )
+        })?;
+    let loaders = load_loader_versions(game, loader)?;
+    let loader_version = loaders.first().ok_or_else(|| {
+        format!(
+            "No {} build is available for Minecraft {}",
+            loader.name, game.name
+        )
+    })?;
+    let combined = fetch_combined_metadata(loader, game, loader_version, "catalog-check")?;
+    let libraries = combined
+        .get("libraries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Combined metadata is missing its library list".to_owned())?;
+    let windows_library_entries: Vec<&Value> = libraries
+        .iter()
+        .filter(|library| library_rules_allow_windows(library))
+        .collect();
+    let mut download_artifacts = 0usize;
+    for library in &windows_library_entries {
+        let (items, _) = library_download_items(library)?;
+        for (download, _, _) in items {
+            require_https_url(&download.url)?;
+            if download.sha1.is_none() {
+                return Err(format!(
+                    "Library {} has no SHA-1 integrity value",
+                    library
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                ));
+            }
+            download_artifacts += 1;
+        }
+    }
+    let windows_libraries = windows_library_entries.len();
+    let client: DownloadInfo = serde_json::from_value(
+        combined
+            .get("downloads")
+            .and_then(|downloads| downloads.get("client"))
+            .cloned()
+            .ok_or_else(|| "Combined metadata has no client JAR".to_owned())?,
+    )
+    .map_err(|error| format!("Client JAR metadata is incomplete: {error}"))?;
+    let asset_index: AssetIndexInfo = serde_json::from_value(
+        combined
+            .get("assetIndex")
+            .cloned()
+            .ok_or_else(|| "Combined metadata has no asset index".to_owned())?,
+    )
+    .map_err(|error| format!("Asset index metadata is incomplete: {error}"))?;
+    let main_class = combined
+        .get("mainClass")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Combined metadata has no mainClass".to_owned())?;
+    let runtime = combined
+        .get("javaVersion")
+        .and_then(|java| java.get("component"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Combined metadata has no required Java runtime".to_owned())?;
+    if windows_libraries == 0
+        || client.sha1.is_none()
+        || asset_index.sha1.is_none()
+        || !client.url.starts_with("https://")
+        || !asset_index.url.starts_with("https://")
+    {
+        return Err(
+            "The selected profile is missing an HTTPS URL, Windows library, or SHA-1 integrity value".to_owned(),
+        );
+    }
+    Ok(format!(
+        "{} {} · {} · {} main class · {} Windows libraries / {} artifacts · SHA-1 URLs validated · Java {runtime} · assets index {}",
+        loader.name,
+        game.name,
+        loader_version.name,
+        main_class,
+        windows_libraries,
+        download_artifacts,
+        asset_index.id
+    ))
+}
+
+fn fetch_vanilla_metadata(game_version: &GameVersion, pack_name: &str) -> Result<Value, String> {
+    let manifest: MojangManifest = get_json(MOJANG_MANIFEST)?;
+    let official = manifest
+        .versions
+        .iter()
+        .find(|version| version.id == game_version.name)
+        .ok_or_else(|| {
+            format!(
+                "Minecraft {} is missing from Mojang's version manifest",
+                game_version.name
+            )
+        })?;
+    let expected_hash = official
+        .sha1
+        .as_deref()
+        .ok_or_else(|| "Mojang manifest entry has no SHA-1".to_owned())?;
+    let mut no_progress = |_| {};
+    let bytes = get_bytes(
+        &require_https_url(&official.url)?,
+        None,
+        None,
+        "Official Minecraft metadata",
+        &mut no_progress,
+    )?;
+    verify_sha1(&bytes, expected_hash, "official Minecraft metadata")?;
+    let mut metadata: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Mojang metadata is invalid JSON: {error}"))?;
+    normalize_metadata_arguments(&mut metadata);
+    metadata["id"] = Value::String(pack_name.to_owned());
+    metadata["type"] = Value::String("modified".to_owned());
+    metadata["jar"] = Value::String(game_version.name.clone());
+    Ok(metadata)
+}
+
+fn fetch_combined_metadata(
+    loader_type: &LoaderType,
+    game_version: &GameVersion,
+    loader_version: &LoaderVersion,
+    pack_name: &str,
+) -> Result<Value, String> {
+    if loader_type.id == 0 {
+        return fetch_vanilla_metadata(game_version, pack_name);
+    }
+    let remote: TlauncherVersionValue = get_json(&format!(
+        "{MPS_API}minecraftversiontypes/{}/baseversion/{}",
+        loader_type.id, loader_version.id
+    ))?;
+    let mut combined: Value = serde_json::from_str(&remote.value)
+        .map_err(|error| format!("TLauncher loader metadata is invalid JSON: {error}"))?;
+    let manifest: MojangManifest = get_json(MOJANG_MANIFEST)?;
+    let official = manifest
+        .versions
+        .iter()
+        .find(|version| version.id == game_version.name)
+        .ok_or_else(|| {
+            format!(
+                "Minecraft {} is missing from Mojang's version manifest",
+                game_version.name
+            )
+        })?;
+    let expected_hash = official
+        .sha1
+        .as_deref()
+        .ok_or_else(|| "Mojang manifest entry has no SHA-1 checksum".to_owned())?;
+    let url = require_https_url(&official.url)?;
+    let mut no_progress = |_| {};
+    let metadata_bytes = get_bytes(
+        &url,
+        None,
+        None,
+        "Official Minecraft metadata",
+        &mut no_progress,
+    )?;
+    verify_sha1(
+        &metadata_bytes,
+        expected_hash,
+        "official Minecraft metadata",
+    )?;
+    let base_metadata: Value = serde_json::from_slice(&metadata_bytes)
+        .map_err(|error| format!("Mojang metadata is invalid JSON: {error}"))?;
+    merge_version_metadata(&mut combined, base_metadata, pack_name, &game_version.name)?;
+    Ok(combined)
+}
+
+pub fn create_modpack<F>(
+    minecraft_dir: &Path,
+    spec: &CreateSpec,
+    mut progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    validate_pack_name(&spec.name)?;
+    if spec.memory_mb < 512 {
+        return Err("Per-pack RAM allocation must be at least 512 MB".to_owned());
+    }
+    let versions_dir = minecraft_dir.join("versions");
+    let final_dir = versions_dir.join(&spec.name);
+    if final_dir.exists() {
+        return Err(format!("A version named '{}' already exists", spec.name));
+    }
+    fs::create_dir_all(&versions_dir)
+        .map_err(|error| format!("Could not open Minecraft versions folder: {error}"))?;
+    let stage_dir = versions_dir.join(format!(".{}.installing-{}", spec.name, unique_suffix()));
+    fs::create_dir(&stage_dir)
+        .map_err(|error| format!("Could not create temporary version folder: {error}"))?;
+
+    let result = create_modpack_inner(minecraft_dir, &stage_dir, spec, &mut progress);
+    match result {
+        Ok(()) => {
+            fs::rename(&stage_dir, &final_dir)
+                .map_err(|error| format!("Could not finalize new modpack folder: {error}"))?;
+            progress(InstallProgress {
+                stage: "Complete".to_owned(),
+                completed: 1,
+                total: 1,
+                detail: format!("Installed {}", spec.name),
+                fraction: 1.0,
+            });
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            Err(error)
+        }
+    }
+}
+
+pub fn inspect_profile_repair(
+    minecraft_dir: &Path,
+    version_id: &str,
+    custom_java: Option<&Path>,
+) -> Result<ProfileRepairPlan, String> {
+    validate_pack_name(version_id)?;
+    if custom_java.is_some_and(|path| !path.is_file()) {
+        return Err("The custom Java path is set but does not exist; choose a valid Java or clear that setting first.".to_owned());
+    }
+
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let metadata_path = version_dir.join(format!("{version_id}.json"));
+    let local_metadata: Value = read_json_file(&metadata_path)?;
+    if local_metadata.get("id").and_then(Value::as_str) != Some(version_id) {
+        return Err("Selected profile metadata ID does not match its folder name".to_owned());
+    }
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let additional: Value = read_json_file(&additional_path).map_err(|error| {
+        format!(
+            "Cannot determine the original loader/game IDs needed to restore this profile: {error}"
+        )
+    })?;
+    let spec = repair_spec_from_additional(version_id, &additional)?;
+    let combined = fetch_combined_metadata(
+        &spec.loader_type,
+        &spec.game_version,
+        &spec.loader_version,
+        version_id,
+    )?;
+
+    let mut plan = ProfileRepairPlan {
+        version_id: version_id.to_owned(),
+        missing_files: 0,
+        download_bytes: 0,
+        files: Vec::new(),
+        native_extractions: Vec::new(),
+        natives_dir: version_dir.join("natives"),
+        runtime_java: None,
+    };
+    let remote_libraries = combined
+        .get("libraries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Recovered version metadata contains no library list".to_owned())?;
+    let local_libraries = local_metadata
+        .get("libraries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Selected profile metadata contains no library list".to_owned())?;
+    let libraries = enrich_local_libraries(local_libraries, remote_libraries);
+    plan_repair_libraries(minecraft_dir, &libraries, &mut plan)?;
+    plan_repair_client(minecraft_dir, version_id, &combined, &mut plan)?;
+    plan_repair_assets(minecraft_dir, &combined, &mut plan)?;
+    if custom_java.is_none() {
+        let component = combined
+            .get("javaVersion")
+            .and_then(|java| java.get("component"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                local_metadata
+                    .get("javaVersion")
+                    .and_then(|java| java.get("component"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("java-runtime-epsilon");
+        plan_repair_runtime(minecraft_dir, component, &mut plan)?;
+    }
+    if !plan.natives_dir.is_dir()
+        || std::fs::read_dir(&plan.natives_dir).is_ok_and(|mut entries| entries.next().is_none())
+    {
+        plan.missing_files = plan
+            .missing_files
+            .saturating_add(plan.native_extractions.len());
+    }
+    if plan.download_bytes > 0 {
+        check_available_disk_space(
+            minecraft_dir,
+            plan.download_bytes.saturating_add(128 * 1024 * 1024),
+        )?;
+    }
+    Ok(plan)
+}
+
+pub fn execute_profile_repair<F>(plan: ProfileRepairPlan, mut progress: F) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    if !plan.files.is_empty() {
+        download_files_parallel(plan.files, "Restoring game files", &mut progress)?;
+    }
+    if !plan.native_extractions.is_empty() {
+        std::fs::create_dir_all(&plan.natives_dir)
+            .map_err(|error| format!("Could not create natives folder: {error}"))?;
+        let total = plan.native_extractions.len();
+        for (index, extraction) in plan.native_extractions.iter().enumerate() {
+            extract_natives(
+                &extraction.archive,
+                &plan.natives_dir,
+                extraction.excludes.as_deref(),
+            )?;
+            notify(
+                &mut progress,
+                "Restoring natives",
+                index + 1,
+                total,
+                extraction
+                    .archive
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .as_ref(),
+            );
+        }
+    }
+    if let Some(java) = &plan.runtime_java {
+        if !java.is_file() {
+            return Err(format!(
+                "Java runtime restore completed but java.exe is still missing at {}",
+                java.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn enrich_local_libraries(local: &[Value], remote: &[Value]) -> Vec<Value> {
+    local
+        .iter()
+        .map(|entry| {
+            let name = entry.get("name").and_then(Value::as_str);
+            let Some(remote_entry) = name.and_then(|name| {
+                remote
+                    .iter()
+                    .find(|candidate| candidate.get("name").and_then(Value::as_str) == Some(name))
+            }) else {
+                return entry.clone();
+            };
+            let mut merged = remote_entry.clone();
+            if let (Some(merged), Some(local)) = (merged.as_object_mut(), entry.as_object()) {
+                for (key, value) in local {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            merged
+        })
+        .collect()
+}
+
+fn repair_spec_from_additional(version_id: &str, additional: &Value) -> Result<CreateSpec, String> {
+    let modpack = additional
+        .get("modpack")
+        .ok_or_else(|| "TLauncherAdditional.json has no modpack metadata".to_owned())?;
+    let version = modpack
+        .get("version")
+        .ok_or_else(|| "TLauncherAdditional.json has no loader version metadata".to_owned())?;
+    let loader = version
+        .get("minecraftVersionTypes")
+        .and_then(Value::as_array)
+        .and_then(|loaders| loaders.first())
+        .ok_or_else(|| "TLauncherAdditional.json has no loader type".to_owned())?;
+    let game = version
+        .get("gameVersionDTO")
+        .ok_or_else(|| "TLauncherAdditional.json has no Minecraft game version".to_owned())?;
+    let loader_version = version
+        .get("minecraftVersionName")
+        .ok_or_else(|| "TLauncherAdditional.json has no loader build version".to_owned())?;
+    let number = |value: &Value, key: &str, label: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("TLauncher profile has an invalid {label} ID"))
+    };
+    let name = |value: &Value, key: &str, label: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("TLauncher profile has no {label} name"))
+    };
+    let loader_id = number(loader, "id", "loader")?;
+    let game_id = number(game, "id", "game version")?;
+    let loader_version_id = number(loader_version, "id", "loader version")?;
+    let memory_mb = modpack
+        .get("memory")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value >= 512)
+        .unwrap_or(4096);
+    Ok(CreateSpec {
+        name: version_id.to_owned(),
+        loader_type: LoaderType {
+            id: loader_id,
+            name: name(loader, "name", "loader")?,
+        },
+        game_version: GameVersion {
+            id: game_id,
+            name: name(game, "name", "game version")?,
+        },
+        loader_version: LoaderVersion {
+            id: loader_version_id,
+            name: name(loader_version, "name", "loader version")?,
+            maturity: None,
+        },
+        use_launcher_memory: modpack.get("modpackMemory").and_then(Value::as_bool) != Some(true),
+        memory_mb,
+    })
+}
+
+fn plan_repair_libraries(
+    minecraft_dir: &Path,
+    libraries: &[Value],
+    plan: &mut ProfileRepairPlan,
+) -> Result<(), String> {
+    let libraries_dir = minecraft_dir.join("libraries");
+    let mut seen = HashSet::new();
+    for library in libraries {
+        if !library_rules_allow_windows(library) {
+            continue;
+        }
+        let name = library
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "A library entry has no Maven coordinate".to_owned())?;
+        let (mut downloads, inherited_excludes) = library_download_items(library)?;
+        if name.split(':').nth(3).is_some_and(|classifier| {
+            classifier.contains("natives-windows-arm64")
+                || classifier.contains("natives-windows-aarch64")
+        }) {
+            let classifier = name.split(':').nth(3).unwrap_or_default();
+            let download = parse_classifier_download(library, classifier)
+                .or_else(|_| fallback_library_download(library, Some(classifier)))?;
+            downloads.push((download, false, inherited_excludes.clone()));
+        }
+        for (mut download, extract_native, excludes) in downloads {
+            let relative = library_relative_path(library, &download)?;
+            let destination = libraries_dir.join(relative);
+            if !seen.insert(destination.clone()) {
+                continue;
+            }
+            if !existing_file_matches_metadata(
+                &destination,
+                download.sha1.as_deref(),
+                download.size,
+            ) {
+                resolve_download_integrity(&mut download)?;
+                queue_repair_file(
+                    DownloadJob {
+                        url: download.url,
+                        destination: destination.clone(),
+                        sha1: download.sha1,
+                        size: download.size,
+                        detail: name.to_owned(),
+                        native_excludes: None,
+                    },
+                    plan,
+                );
+            }
+            if extract_native {
+                plan.native_extractions.push(NativeExtraction {
+                    archive: destination,
+                    excludes: excludes.or(inherited_excludes.clone()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_repair_client(
+    minecraft_dir: &Path,
+    version_id: &str,
+    metadata: &Value,
+    plan: &mut ProfileRepairPlan,
+) -> Result<(), String> {
+    let mut client: DownloadInfo = serde_json::from_value(
+        metadata
+            .get("downloads")
+            .and_then(|downloads| downloads.get("client"))
+            .cloned()
+            .ok_or_else(|| "Recovered version metadata has no client JAR download".to_owned())?,
+    )
+    .map_err(|error| format!("Client JAR metadata is incomplete: {error}"))?;
+    let destination = minecraft_dir
+        .join("versions")
+        .join(version_id)
+        .join(format!("{version_id}.jar"));
+    if !existing_file_matches_metadata(&destination, client.sha1.as_deref(), client.size) {
+        resolve_download_integrity(&mut client)?;
+        queue_repair_file(
+            DownloadJob {
+                url: client.url,
+                destination,
+                sha1: client.sha1,
+                size: client.size,
+                detail: "Minecraft client JAR".to_owned(),
+                native_excludes: None,
+            },
+            plan,
+        );
+    }
+    Ok(())
+}
+
+fn plan_repair_assets(
+    minecraft_dir: &Path,
+    metadata: &Value,
+    plan: &mut ProfileRepairPlan,
+) -> Result<(), String> {
+    let mut index_info: AssetIndexInfo = serde_json::from_value(
+        metadata
+            .get("assetIndex")
+            .cloned()
+            .ok_or_else(|| "Recovered version metadata has no asset index".to_owned())?,
+    )
+    .map_err(|error| format!("Asset index metadata is incomplete: {error}"))?;
+    if index_info.sha1.is_none() {
+        index_info.sha1 = hash_from_mojang_object_url(&index_info.url);
+    }
+    let index_path = minecraft_dir
+        .join("assets")
+        .join("indexes")
+        .join(format!("{}.json", index_info.id));
+    let index_valid = index_path.is_file()
+        && index_info.sha1.as_deref().is_some_and(|sha1| {
+            index_info.size.is_none_or(|size| {
+                std::fs::metadata(&index_path)
+                    .map(|metadata| metadata.len() == size)
+                    .unwrap_or(false)
+            }) && hash_file_matches(&index_path, sha1)
+        });
+    let index: AssetIndex = if index_valid {
+        read_json_file(&index_path)?
+    } else {
+        if index_info.sha1.is_none() {
+            return Err("Cannot verify the missing asset index: metadata has no SHA-1".to_owned());
+        }
+        let index_bytes = get_bytes(
+            &index_info.url,
+            index_info.sha1.as_deref(),
+            index_info.size,
+            "Asset index metadata",
+            &mut |_| {},
+        )?;
+        serde_json::from_slice(&index_bytes)
+            .map_err(|error| format!("Downloaded asset index is invalid JSON: {error}"))?
+    };
+    if !index_valid {
+        let size = index_info.size;
+        let sha1 = index_info
+            .sha1
+            .clone()
+            .ok_or_else(|| "Asset index metadata has no SHA-1".to_owned())?;
+        queue_repair_file(
+            DownloadJob {
+                url: index_info.url,
+                destination: index_path,
+                sha1: Some(sha1),
+                size,
+                detail: "Minecraft asset index".to_owned(),
+                native_excludes: None,
+            },
+            plan,
+        );
+    }
+
+    let objects_dir = minecraft_dir.join("assets").join("objects");
+    let mut unique = HashMap::<String, Option<u64>>::new();
+    for object in index.objects.values() {
+        if object.hash.len() != 40 || !object.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Asset index contains invalid SHA-1: {}",
+                object.hash
+            ));
+        }
+        unique.entry(object.hash.clone()).or_insert(object.size);
+    }
+    for (hash, size) in unique {
+        let path = objects_dir.join(&hash[..2]).join(&hash);
+        let valid = path.is_file()
+            && size.is_none_or(|size| {
+                std::fs::metadata(&path)
+                    .map(|metadata| metadata.len() == size)
+                    .unwrap_or(false)
+            })
+            && hash_file_matches(&path, &hash);
+        if !valid {
+            if size.is_none() {
+                return Err(format!(
+                    "Asset {hash} has no size; cannot safely estimate the repair download"
+                ));
+            }
+            queue_repair_file(
+                DownloadJob {
+                    url: format!(
+                        "https://resources.download.minecraft.net/{}/{hash}",
+                        &hash[..2]
+                    ),
+                    destination: path,
+                    sha1: Some(hash),
+                    size,
+                    detail: "Minecraft asset".to_owned(),
+                    native_excludes: None,
+                },
+                plan,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn plan_repair_runtime(
+    minecraft_dir: &Path,
+    component: &str,
+    plan: &mut ProfileRepairPlan,
+) -> Result<(), String> {
+    if component.is_empty()
+        || !component
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(format!("Unsafe Java runtime component name: {component}"));
+    }
+    let config_url = "https://rescl.tl.vg/b/jvm/java_configuration.json";
+    let config: RuntimeConfiguration = get_json(config_url)?;
+    let candidates = config.windows_x64.get(component).ok_or_else(|| {
+        format!("TLauncher runtime manifest has no Windows x64 entry for {component}")
+    })?;
+    let candidate = candidates
+        .last()
+        .ok_or_else(|| format!("TLauncher runtime manifest has no release for {component}"))?;
+    validate_runtime_metadata_url(&candidate.manifest.url, "piston-meta.mojang.com")?;
+    if candidate.manifest.size > MAX_JSON_BYTES as u64 {
+        return Err("Java runtime manifest exceeds the safe metadata size limit".to_owned());
+    }
+    let manifest_bytes = get_bytes(
+        &candidate.manifest.url,
+        Some(&candidate.manifest.sha1),
+        Some(candidate.manifest.size),
+        "Java runtime manifest",
+        &mut |_| {},
+    )?;
+    let manifest: RuntimeManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| format!("Java runtime manifest is invalid JSON: {error}"))?;
+    if manifest.files.len() > 10_000 {
+        return Err("Java runtime manifest has an unexpectedly large file list".to_owned());
+    }
+    let runtime_root = minecraft_dir
+        .join("runtime")
+        .join(component)
+        .join("windows")
+        .join(component);
+    let mut found_java = false;
+    for (relative, entry) in manifest.files {
+        match entry.kind.as_str() {
+            "directory" => continue,
+            "file" => {}
+            other => {
+                return Err(format!(
+                    "Unsupported Java runtime manifest entry type: {other}"
+                ))
+            }
+        }
+        let relative_path = safe_runtime_relative_path(&relative)?;
+        let mut download = entry
+            .downloads
+            .and_then(|downloads| downloads.raw)
+            .ok_or_else(|| format!("Java runtime file has no raw download metadata: {relative}"))?;
+        validate_runtime_metadata_url(&download.url, "piston-data.mojang.com")?;
+        if download.sha1.as_deref().is_none_or(|hash| hash.len() != 40) || download.size.is_none() {
+            return Err(format!(
+                "Java runtime file has incomplete integrity metadata: {relative}"
+            ));
+        }
+        let destination = runtime_root.join(relative_path);
+        if relative == "bin/java.exe" {
+            found_java = true;
+            plan.runtime_java = Some(destination.clone());
+        }
+        let size = download.size.unwrap_or_default();
+        if !file_matches_download(&destination, download.sha1.as_deref().unwrap(), Some(size)) {
+            queue_repair_file(
+                DownloadJob {
+                    url: download.url,
+                    destination,
+                    sha1: download.sha1.take(),
+                    size: Some(size),
+                    detail: format!("Java {component}: {relative}"),
+                    native_excludes: None,
+                },
+                plan,
+            );
+        }
+    }
+    if !found_java {
+        return Err(format!(
+            "Java runtime manifest does not contain bin/java.exe for {component}"
+        ));
+    }
+    Ok(())
+}
+
+fn existing_file_matches_metadata(path: &Path, sha1: Option<&str>, size: Option<u64>) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if size.is_some_and(|size| {
+        std::fs::metadata(path)
+            .map(|metadata| metadata.len() != size)
+            .unwrap_or(true)
+    }) {
+        return false;
+    }
+    sha1.is_none_or(|sha1| hash_file_matches(path, sha1))
+}
+
+fn queue_repair_file(job: DownloadJob, plan: &mut ProfileRepairPlan) {
+    if file_matches_download(
+        &job.destination,
+        job.sha1.as_deref().unwrap_or_default(),
+        job.size,
+    ) {
+        return;
+    }
+    plan.missing_files += 1;
+    plan.download_bytes = plan
+        .download_bytes
+        .saturating_add(job.size.unwrap_or_default());
+    plan.files.push(job);
+}
+
+fn resolve_download_integrity(download: &mut DownloadInfo) -> Result<(), String> {
+    download.url = require_https_url(&download.url)?;
+    if download.sha1.is_none() {
+        let url = require_https_url(&format!("{}.sha1", download.url))?;
+        let mut response = http_agent()
+            .get(&url)
+            .header("User-Agent", "pidorclient/0.1.0 (Minecraft repair)")
+            .call()
+            .map_err(|error| {
+                format!("Could not get SHA-1 metadata for {}: {error}", download.url)
+            })?;
+        let mut sidecar = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .take(256)
+            .read_to_end(&mut sidecar)
+            .map_err(|error| {
+                format!(
+                    "Could not read SHA-1 metadata for {}: {error}",
+                    download.url
+                )
+            })?;
+        if sidecar.len() == 256 {
+            return Err(format!(
+                "SHA-1 metadata response is unexpectedly long for {}",
+                download.url
+            ));
+        }
+        let text = String::from_utf8_lossy(&sidecar);
+        let hash = text.split_whitespace().next().unwrap_or_default();
+        if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Repository returned invalid SHA-1 metadata for {}",
+                download.url
+            ));
+        }
+        download.sha1 = Some(hash.to_ascii_lowercase());
+    }
+    if download
+        .sha1
+        .as_deref()
+        .is_none_or(|hash| hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(format!(
+            "Download metadata has an invalid SHA-1 for {}",
+            download.url
+        ));
+    }
+    if download.size.is_none() {
+        let url = require_https_url(&download.url)?;
+        let response = http_agent()
+            .head(&url)
+            .header("User-Agent", "pidorclient/0.1.0 (Minecraft repair)")
+            .call()
+            .map_err(|error| format!("Could not get file size for {}: {error}", download.url))?;
+        download.size = response
+            .headers()
+            .get("content-length")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        if download.size.is_none() {
+            return Err(format!(
+                "Repository did not provide a size for {}; refusing an unbounded repair download",
+                download.url
+            ));
+        }
+    }
+    if download.size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
+        return Err(format!(
+            "Refusing an unexpectedly large dependency: {}",
+            download.url
+        ));
+    }
+    Ok(())
+}
+
+fn hash_from_mojang_object_url(url: &str) -> Option<String> {
+    let after_package = url.split("/packages/").nth(1)?;
+    let hash = after_package.split('/').next()?;
+    (hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+}
+
+fn safe_runtime_relative_path(value: &str) -> Result<PathBuf, String> {
+    if value.contains('\\') || value.contains(':') {
+        return Err(format!("Unsafe path in Java runtime manifest: {value}"));
+    }
+    let path = Path::new(value);
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("Unsafe path in Java runtime manifest: {value}"));
+    }
+    Ok(path.to_owned())
+}
+
+fn validate_runtime_metadata_url(url: &str, host: &str) -> Result<(), String> {
+    let prefix = format!("https://{host}/");
+    if !url.starts_with(&prefix) {
+        return Err(format!(
+            "Unexpected host in Java runtime metadata URL: {url}"
+        ));
+    }
+    Ok(())
+}
+
+fn file_matches_download(path: &Path, sha1: &str, size: Option<u64>) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if size.is_some_and(|size| {
+        std::fs::metadata(path).map(|metadata| metadata.len()).ok() != Some(size)
+    }) {
+        return false;
+    }
+    !sha1.is_empty() && hash_file_matches(path, sha1)
+}
+
+fn hash_file_matches(path: &Path, expected: &str) -> bool {
+    hash_file(path)
+        .map(|actual| actual.eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
+fn create_modpack_inner<F>(
+    minecraft_dir: &Path,
+    stage_dir: &Path,
+    spec: &CreateSpec,
+    progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    notify(
+        progress,
+        "Checking",
+        0,
+        7,
+        "Validating selected Minecraft/loader versions",
+    );
+    let mut loader_metadata = fetch_combined_metadata(
+        &spec.loader_type,
+        &spec.game_version,
+        &spec.loader_version,
+        &spec.name,
+    )?;
+
+    let mut libraries = loader_metadata
+        .get("libraries")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| "Combined version metadata has no libraries list".to_owned())?;
+    deduplicate_libraries(&mut libraries);
+    loader_metadata["libraries"] = Value::Array(libraries.clone());
+
+    let libraries_dir = minecraft_dir.join("libraries");
+    let natives_dir = stage_dir.join("natives");
+    fs::create_dir_all(&libraries_dir)
+        .map_err(|error| format!("Could not create libraries folder: {error}"))?;
+    fs::create_dir_all(&natives_dir)
+        .map_err(|error| format!("Could not create natives folder: {error}"))?;
+
+    let applicable: Vec<Value> = libraries
+        .iter()
+        .filter(|library| library_rules_allow_windows(library))
+        .cloned()
+        .collect();
+    if applicable.is_empty() {
+        return Err("Combined version contains no compatible Windows libraries".to_owned());
+    }
+
+    let mut library_jobs = Vec::new();
+    let mut native_jobs = Vec::new();
+    let mut seen_library_destinations = HashSet::new();
+    for library in &applicable {
+        let (download, native_excludes) = library_download_items(library)?;
+        for (download, extract_native, excludes) in download {
+            let destination = libraries_dir.join(library_relative_path(library, &download)?);
+            if !seen_library_destinations.insert(destination.clone()) {
+                continue;
+            }
+            let job = DownloadJob {
+                url: download.url,
+                destination: destination.clone(),
+                sha1: download.sha1,
+                size: download.size,
+                detail: library
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("library")
+                    .to_owned(),
+                native_excludes: excludes.or_else(|| native_excludes.clone()),
+            };
+            if extract_native {
+                native_jobs.push((destination, job));
+            } else {
+                library_jobs.push(job);
+            }
+        }
+    }
+    let mut all_library_jobs = library_jobs;
+    all_library_jobs.extend(native_jobs.iter().map(|(_, job)| clone_download_job(job)));
+    download_files_parallel(all_library_jobs, "Libraries", progress)?;
+    for (archive, job) in native_jobs {
+        extract_natives(&archive, &natives_dir, job.native_excludes.as_deref())?;
+    }
+
+    let client: DownloadInfo = serde_json::from_value(
+        loader_metadata
+            .get("downloads")
+            .and_then(|downloads| downloads.get("client"))
+            .cloned()
+            .ok_or_else(|| {
+                "Minecraft metadata does not provide the client JAR download".to_owned()
+            })?,
+    )
+    .map_err(|error| format!("Client JAR metadata is incomplete: {error}"))?;
+    let client_dest = stage_dir.join(format!("{}.jar", spec.name));
+    download_to_file(
+        &client.url,
+        &client_dest,
+        client.sha1.as_deref(),
+        client.size,
+        "Minecraft client",
+        0,
+        1,
+        progress,
+    )?;
+
+    let asset_index: AssetIndexInfo = serde_json::from_value(
+        loader_metadata
+            .get("assetIndex")
+            .cloned()
+            .ok_or_else(|| "Minecraft metadata has no asset index".to_owned())?,
+    )
+    .map_err(|error| format!("Asset index metadata is invalid: {error}"))?;
+    let assets_dir = minecraft_dir.join("assets");
+    let indexes_dir = assets_dir.join("indexes");
+    fs::create_dir_all(&indexes_dir)
+        .map_err(|error| format!("Could not create assets index folder: {error}"))?;
+    let asset_index_dest = indexes_dir.join(format!("{}.json", asset_index.id));
+    download_to_file(
+        &asset_index.url,
+        &asset_index_dest,
+        asset_index.sha1.as_deref(),
+        asset_index.size,
+        "Asset index",
+        0,
+        1,
+        progress,
+    )?;
+    let index: AssetIndex = read_json_file(&asset_index_dest)?;
+    let objects_dir = assets_dir.join("objects");
+    let mut unique_assets = HashMap::<String, Option<u64>>::new();
+    for object in index.objects.values() {
+        if object.hash.len() != 40 || !object.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Asset index contains invalid SHA-1: {}",
+                object.hash
+            ));
+        }
+        unique_assets
+            .entry(object.hash.clone())
+            .or_insert(object.size);
+    }
+    let total_assets = unique_assets.len();
+    let mut required_asset_bytes = 128 * 1024 * 1024u64;
+    for (hash, size) in &unique_assets {
+        let prefix = &hash[..2];
+        let path = objects_dir.join(prefix).join(hash);
+        let expected_size = size.unwrap_or_default();
+        let cached = expected_size > 0
+            && path.is_file()
+            && fs::metadata(&path).map(|metadata| metadata.len()).ok() == Some(expected_size);
+        if !cached {
+            required_asset_bytes = required_asset_bytes.saturating_add(expected_size);
+        }
+    }
+    check_available_disk_space(minecraft_dir, required_asset_bytes)?;
+    let asset_jobs = unique_assets
+        .into_iter()
+        .map(|(hash, size)| {
+            let prefix = &hash[..2];
+            DownloadJob {
+                url: format!("https://resources.download.minecraft.net/{prefix}/{hash}"),
+                destination: objects_dir.join(prefix).join(&hash),
+                sha1: Some(hash),
+                size,
+                detail: "Minecraft asset".to_owned(),
+                native_excludes: None,
+            }
+        })
+        .collect();
+    download_files_parallel(asset_jobs, "Game assets", progress)?;
+    notify(
+        progress,
+        "Game assets",
+        total_assets,
+        total_assets,
+        "All game assets verified",
+    );
+
+    loader_metadata["id"] = Value::String(spec.name.clone());
+    loader_metadata["type"] = Value::String("modified".to_owned());
+    if let Some(object) = loader_metadata.as_object_mut() {
+        object.remove("inheritsFrom");
+        object.remove("jar");
+    }
+    let metadata_path = stage_dir.join(format!("{}.json", spec.name));
+    write_json_atomically(&metadata_path, &loader_metadata)?;
+    write_tlauncher_additional(stage_dir, spec)?;
+    write_basic_modpack_files(stage_dir)?;
+    notify(
+        progress,
+        "Final checks",
+        0,
+        1,
+        "Checking generated profile, JAR and natives",
+    );
+    if !client_dest.is_file() || !metadata_path.is_file() || !natives_dir.is_dir() {
+        return Err("Final profile validation failed: required files are missing".to_owned());
+    }
+    notify(progress, "Final checks", 1, 1, "Profile validation passed");
+    Ok(())
+}
+
+fn clone_download_job(job: &DownloadJob) -> DownloadJob {
+    DownloadJob {
+        url: job.url.clone(),
+        destination: job.destination.clone(),
+        sha1: job.sha1.clone(),
+        size: job.size,
+        detail: job.detail.clone(),
+        native_excludes: job.native_excludes.clone(),
+    }
+}
+
+fn library_rules_allow_windows(library: &Value) -> bool {
+    let Some(rules) = library.get("rules").and_then(Value::as_array) else {
+        return true;
+    };
+    let mut allowed = false;
+    for rule in rules {
+        let os = rule.get("os");
+        let name_matches = os
+            .and_then(|os| os.get("name"))
+            .and_then(Value::as_str)
+            .is_none_or(|name| name == "windows");
+        let arch_matches = os
+            .and_then(|os| os.get("arch"))
+            .and_then(Value::as_str)
+            .is_none_or(|arch| arch == "x86_64" || arch == "amd64");
+        if name_matches && arch_matches {
+            allowed = rule.get("action").and_then(Value::as_str) == Some("allow");
+        }
+    }
+    allowed
+}
+
+fn library_download_items(
+    library: &Value,
+) -> Result<
+    (
+        Vec<(DownloadInfo, bool, Option<Vec<String>>)>,
+        Option<Vec<String>>,
+    ),
+    String,
+> {
+    let name = library
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "A library entry has no Maven coordinate".to_owned())?;
+    let parts: Vec<&str> = name.split(':').collect();
+    if parts.len() < 3 {
+        return Err(format!("Invalid Maven library coordinate {name}"));
+    }
+    let downloads = library.get("downloads");
+    let artifacts = downloads.and_then(|downloads| downloads.get("artifact"));
+    let classifier = parts.get(3).copied().unwrap_or_default();
+    let extract_excludes = library
+        .get("extract")
+        .and_then(|extract| extract.get("exclude"))
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let mut result = Vec::new();
+    let is_explicit_windows_native = classifier.contains("natives-windows");
+
+    if is_explicit_windows_native {
+        if classifier.contains("arm64") || classifier.contains("aarch64") {
+            return Ok((result, extract_excludes));
+        }
+        let artifact = parse_download_info(artifacts.cloned())
+            .or_else(|| parse_classifier_download(library, classifier).ok())
+            .or_else(|| fallback_library_download(library, Some(classifier)).ok())
+            .ok_or_else(|| format!("No download entry is defined for native library {name}"))?;
+        result.push((artifact, true, extract_excludes.clone()));
+    } else {
+        let artifact = parse_download_info(artifacts.cloned())
+            .or_else(|| fallback_library_download(library, parts.get(3).copied()).ok())
+            .ok_or_else(|| format!("No artifact download entry is defined for library {name}"))?;
+        result.push((artifact, false, extract_excludes.clone()));
+
+        if let Some(native_classifier) = library
+            .get("natives")
+            .and_then(|natives| natives.get("windows"))
+            .and_then(Value::as_str)
+        {
+            let native_classifier = native_classifier.replace("${arch}", "64");
+            let classifiers = downloads.and_then(|downloads| downloads.get("classifiers"));
+            let selected = classifiers
+                .and_then(|classifiers| classifiers.get(&native_classifier))
+                .cloned()
+                .or_else(|| {
+                    classifiers.and_then(|classifiers| {
+                        classifiers.as_object()?.iter().find_map(|(key, value)| {
+                            (key.contains("natives-windows")
+                                && !key.contains("arm64")
+                                && !key.contains("aarch64"))
+                            .then(|| value.clone())
+                        })
+                    })
+                });
+            let native_download = parse_download_info(selected)
+                .or_else(|| fallback_library_download(library, Some(&native_classifier)).ok())
+                .ok_or_else(|| format!("Windows native archive is missing for {name}"))?;
+            result.push((native_download, true, extract_excludes.clone()));
+        }
+    }
+    Ok((result, extract_excludes))
+}
+
+fn parse_download_info(value: Option<Value>) -> Option<DownloadInfo> {
+    value.and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn parse_classifier_download(library: &Value, classifier: &str) -> Result<DownloadInfo, String> {
+    let selected = library
+        .get("downloads")
+        .and_then(|downloads| downloads.get("classifiers"))
+        .and_then(|classifiers| classifiers.get(classifier))
+        .cloned();
+    parse_download_info(selected).ok_or_else(|| "Native classifier download is missing".to_owned())
+}
+
+fn fallback_library_download(
+    library: &Value,
+    classifier: Option<&str>,
+) -> Result<DownloadInfo, String> {
+    let name = library
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "A library entry has no Maven coordinate".to_owned())?;
+    let parts: Vec<&str> = name.split(':').collect();
+    if parts.len() < 3 {
+        return Err(format!("Invalid Maven library coordinate {name}"));
+    }
+    let classifier = classifier
+        .map(|classifier| format!("-{classifier}"))
+        .or_else(|| parts.get(3).map(|classifier| format!("-{classifier}")))
+        .unwrap_or_default();
+    let relative = format!(
+        "{}/{}/{}/{}-{}{}.jar",
+        parts[0].replace('.', "/"),
+        parts[1],
+        parts[2],
+        parts[1],
+        parts[2],
+        classifier
+    );
+    let base = library
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("https://libraries.minecraft.net/");
+    Ok(DownloadInfo {
+        sha1: None,
+        size: None,
+        url: format!("{}{relative}", base.trim_end_matches('/').to_owned() + "/"),
+        path: Some(relative),
+    })
+}
+
+fn library_relative_path(library: &Value, download: &DownloadInfo) -> Result<PathBuf, String> {
+    if let Some(path) = download.path.as_deref() {
+        let path = Path::new(path);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(format!(
+                "Unsafe library path in metadata: {}",
+                path.display()
+            ));
+        }
+        return Ok(path.strip_prefix("libraries").unwrap_or(path).to_owned());
+    }
+    fallback_library_download(library, None)
+        .map(|download| PathBuf::from(download.path.unwrap_or_default().replace('/', "\\")))
+}
+
+fn merge_version_metadata(
+    loader: &mut Value,
+    base: Value,
+    pack_name: &str,
+    game_version: &str,
+) -> Result<(), String> {
+    let client = base
+        .get("downloads")
+        .and_then(|downloads| downloads.get("client"))
+        .cloned()
+        .ok_or_else(|| "Official Minecraft metadata has no client JAR".to_owned())?;
+    let mut combined = base;
+    let overlay_libraries = loader
+        .get("libraries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut all_libraries = combined
+        .get("libraries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    all_libraries.extend(overlay_libraries);
+    deduplicate_libraries(&mut all_libraries);
+    combined["libraries"] = Value::Array(all_libraries);
+
+    let mut arguments = combined.get("arguments").cloned().unwrap_or_else(|| {
+        let legacy = combined
+            .get("minecraftArguments")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        json!({"game": split_legacy_arguments(legacy), "jvm": []})
+    });
+    normalize_argument_array(&mut arguments, "game");
+    normalize_argument_array(&mut arguments, "jvm");
+    if let Some(loader_args) = loader.get("arguments") {
+        for kind in ["game", "jvm"] {
+            let additions = loader_args
+                .get(kind)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let target = arguments[kind]
+                .as_array_mut()
+                .expect("normalized argument list");
+            target.extend(additions.into_iter().map(normalize_argument));
+        }
+    }
+    combined["arguments"] = arguments;
+    if let Some(main_class) = loader.get("mainClass").cloned() {
+        combined["mainClass"] = main_class;
+    }
+    combined["id"] = Value::String(pack_name.to_owned());
+    combined["type"] = Value::String("modified".to_owned());
+    combined["jar"] = Value::String(game_version.to_owned());
+    combined["downloads"]["client"] = client;
+
+    if let Some(loader_object) = loader.as_object_mut() {
+        for key in [
+            "inheritsFrom",
+            "downloads",
+            "id",
+            "type",
+            "libraries",
+            "arguments",
+            "mainClass",
+            "time",
+            "releaseTime",
+            "assets",
+            "assetIndex",
+            "javaVersion",
+            "logging",
+            "minimumLauncherVersion",
+            "complianceLevel",
+        ] {
+            loader_object.remove(key);
+        }
+        for (key, value) in loader_object.clone() {
+            combined[key] = value;
+        }
+    }
+    *loader = combined;
+    Ok(())
+}
+
+fn normalize_metadata_arguments(metadata: &mut Value) {
+    let mut arguments = metadata.get("arguments").cloned().unwrap_or_else(|| {
+        let legacy = metadata
+            .get("minecraftArguments")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        json!({"game": split_legacy_arguments(legacy), "jvm": []})
+    });
+    normalize_argument_array(&mut arguments, "game");
+    normalize_argument_array(&mut arguments, "jvm");
+    metadata["arguments"] = arguments;
+    if let Some(object) = metadata.as_object_mut() {
+        object.remove("minecraftArguments");
+    }
+}
+
+fn normalize_argument_array(arguments: &mut Value, kind: &str) {
+    let values = arguments
+        .get(kind)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    arguments[kind] = Value::Array(values.into_iter().map(normalize_argument).collect());
+}
+
+fn normalize_argument(value: Value) -> Value {
+    if value.is_string() {
+        json!({"values": [value]})
+    } else if value.get("value").is_some() && value.get("values").is_none() {
+        let mut object = value.as_object().cloned().unwrap_or_default();
+        if let Some(value) = object.remove("value") {
+            object.insert("values".to_owned(), value);
+        }
+        Value::Object(object)
+    } else {
+        value
+    }
+}
+
+fn split_legacy_arguments(input: &str) -> Vec<Value> {
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for character in input.chars() {
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            } else {
+                current.push(character);
+            }
+        } else if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if character.is_whitespace() {
+            if !current.is_empty() {
+                values.push(Value::String(std::mem::take(&mut current)));
+            }
+        } else {
+            current.push(character);
+        }
+    }
+    if !current.is_empty() {
+        values.push(Value::String(current));
+    }
+    values
+}
+
+fn deduplicate_libraries(libraries: &mut Vec<Value>) {
+    let mut names = HashSet::new();
+    libraries.reverse();
+    libraries.retain(|library| {
+        library
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| names.insert(name.to_owned()))
+            .unwrap_or(false)
+    });
+    libraries.reverse();
+}
+
+fn write_tlauncher_additional(stage_dir: &Path, spec: &CreateSpec) -> Result<(), String> {
+    let id = -(unique_suffix().parse::<i64>().unwrap_or(1).abs().max(1));
+    let additional = json!({
+        "activateSkinCapeForUserVersion": false,
+        "skipHashsumValidation": false,
+        "tlauncherVersion": 0,
+        "modpack": {
+            "modpackMemory": !spec.use_launcher_memory,
+            "memory": if spec.use_launcher_memory { 0 } else { spec.memory_mb },
+            "id": id,
+            "name": spec.name,
+            "favorite": false,
+            "version": {
+                "mods": [],
+                "resourcePacks": [],
+                "maps": [],
+                "shaderpacks": [],
+                "gameVersionDTO": {"id": spec.game_version.id, "name": spec.game_version.name},
+                "minecraftVersionName": {"id": spec.loader_version.id, "name": spec.loader_version.name},
+                "id": id - 1,
+                "name": "1.0",
+                "available": false,
+                "remove": false,
+                "minecraftVersionTypes": [{"id": spec.loader_type.id, "name": spec.loader_type.name.to_lowercase()}]
+            },
+            "userInstall": true,
+            "populateStatus": false,
+            "available": false,
+            "parser": false,
+            "notExists": false,
+            "totalComments": 0
+        },
+        "source": "local_version_repo",
+        "jar": spec.game_version.name,
+        "skinVersion": false
+    });
+    write_json_atomically(&stage_dir.join("TLauncherAdditional.json"), &additional)
+}
+
+fn write_basic_modpack_files(stage_dir: &Path) -> Result<(), String> {
+    for folder in [
+        "mods",
+        "config",
+        "resourcepacks",
+        "shaderpacks",
+        "saves",
+        "logs",
+        "screenshots",
+    ] {
+        fs::create_dir_all(stage_dir.join(folder))
+            .map_err(|error| format!("Could not create modpack folder {folder}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn validate_pack_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err("Modpack name must contain 1–48 characters".to_owned());
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+        })
+    {
+        return Err(
+            "Modpack name contains a character that Windows does not allow in folder names"
+                .to_owned(),
+        );
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("Modpack name must be a single folder name".to_owned());
+    }
+    Ok(())
+}
+
+fn download_files_parallel<F>(
+    jobs: Vec<DownloadJob>,
+    stage: &'static str,
+    progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    let total = jobs.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let worker_count = total.min(8);
+    let jobs = Arc::new(jobs);
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let (sender, receiver) = mpsc::channel::<DownloadMessage>();
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let jobs = Arc::clone(&jobs);
+            let next = &next;
+            let cancelled = &cancelled;
+            scope.spawn(move || {
+                loop {
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs.len() {
+                        break;
+                    }
+                    let job = &jobs[index];
+                    let _ = sender.send(DownloadMessage::Progress(InstallProgress {
+                        stage: stage.to_owned(),
+                        completed: index,
+                        total,
+                        detail: job.detail.clone(),
+                        fraction: index as f32 / total as f32,
+                    }));
+                    let result = download_to_file(
+                        &job.url,
+                        &job.destination,
+                        job.sha1.as_deref(),
+                        job.size,
+                        stage,
+                        index,
+                        total,
+                        &mut |event| {
+                            let _ = sender.send(DownloadMessage::Progress(event));
+                        },
+                    );
+                    if result.is_err() {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    let _ = sender.send(DownloadMessage::Finished(result));
+                }
+                let _ = sender.send(DownloadMessage::WorkerStopped);
+            });
+        }
+        drop(sender);
+        let mut workers_stopped = 0;
+        let mut completed = 0;
+        let mut first_error = None;
+        while workers_stopped < worker_count {
+            match receiver.recv() {
+                Ok(DownloadMessage::Progress(event)) => progress(event),
+                Ok(DownloadMessage::Finished(result)) => {
+                    completed += 1;
+                    if let Err(error) = result {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                Ok(DownloadMessage::WorkerStopped) => workers_stopped += 1,
+                Err(_) => break,
+            }
+        }
+        if let Some(error) = first_error {
+            Err(format!("{stage}: {error}"))
+        } else if completed != total {
+            Err(format!(
+                "{stage}: workers stopped early ({completed}/{total})"
+            ))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn download_to_file<F>(
+    url: &str,
+    destination: &Path,
+    expected_sha1: Option<&str>,
+    expected_size: Option<u64>,
+    stage: &str,
+    index: usize,
+    total: usize,
+    progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    if let (Some(hash), Some(size)) = (expected_sha1, expected_size) {
+        if destination.is_file()
+            && fs::metadata(destination)
+                .map(|metadata| metadata.len())
+                .ok()
+                == Some(size)
+            && hash_file(destination)?.eq_ignore_ascii_case(hash)
+        {
+            notify(
+                progress,
+                stage,
+                index + 1,
+                total,
+                &format!(
+                    "Verified cached {}",
+                    destination
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+            );
+            return Ok(());
+        }
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| "Download destination has no parent folder".to_owned())?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Could not create download folder: {error}"))?;
+    let temporary = destination.with_extension(format!(
+        "{}.part",
+        destination
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+    ));
+    let url = require_https_url(url)?;
+    let mut response = http_agent()
+        .get(&url)
+        .header(
+            "User-Agent",
+            "pidorclient/0.1.0 (Minecraft modpack installer)",
+        )
+        .call()
+        .map_err(|error| format!("Download request failed for {url}: {error}"))?;
+    let advertised_size = response
+        .headers()
+        .get("content-length")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|size| size.parse::<u64>().ok());
+    if advertised_size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
+        || expected_size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
+    {
+        return Err(format!("Refusing an unexpectedly large download: {url}"));
+    }
+    let total_bytes = expected_size.or(advertised_size);
+    let mut reader = response.body_mut().as_reader();
+    let mut file = File::create(&temporary)
+        .map_err(|error| format!("Could not create temporary file: {error}"))?;
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("Download interrupted from {url}: {error}"))?;
+        if count == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(count as u64);
+        if downloaded > MAX_DOWNLOAD_BYTES || total_bytes.is_some_and(|size| downloaded > size) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Downloaded size exceeds metadata for {url}"));
+        }
+        file.write_all(&buffer[..count])
+            .map_err(|error| format!("Could not write download: {error}"))?;
+        hasher.update(&buffer[..count]);
+        if downloaded.saturating_sub(last_reported) >= 1024 * 1024 {
+            let detail = total_bytes
+                .map(|size| format!("{} / {} MiB", downloaded / 1_048_576, size / 1_048_576))
+                .unwrap_or_else(|| format!("{} MiB", downloaded / 1_048_576));
+            notify(progress, stage, index, total, &detail);
+            last_reported = downloaded;
+        }
+    }
+    file.flush()
+        .map_err(|error| format!("Could not flush download: {error}"))?;
+    drop(file);
+    if expected_size.is_some_and(|size| downloaded != size) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Downloaded size does not match metadata for {url}"));
+    }
+    if let Some(expected) = expected_sha1 {
+        let actual = format_sha1(hasher.finalize().as_slice());
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!(
+                "SHA-1 check failed for {url}: expected {expected}, got {actual}"
+            ));
+        }
+    }
+    if destination.exists() {
+        fs::remove_file(destination)
+            .map_err(|error| format!("Could not replace existing verified file: {error}"))?;
+    }
+    fs::rename(&temporary, destination)
+        .map_err(|error| format!("Could not finalize download: {error}"))?;
+    notify(
+        progress,
+        stage,
+        index + 1,
+        total,
+        &format!(
+            "Verified {}",
+            destination
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
+    );
+    Ok(())
+}
+
+fn get_bytes<F>(
+    url: &str,
+    expected_sha1: Option<&str>,
+    expected_size: Option<u64>,
+    stage: &str,
+    progress: &mut F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(InstallProgress),
+{
+    if expected_size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
+        return Err(format!(
+            "Refusing an unexpectedly large metadata response: {url}"
+        ));
+    }
+    let url = require_https_url(url)?;
+    let mut response = http_agent()
+        .get(&url)
+        .header(
+            "User-Agent",
+            "pidorclient/0.1.0 (Minecraft modpack installer)",
+        )
+        .call()
+        .map_err(|error| format!("Request failed for {url}: {error}"))?;
+    let bytes = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|error| format!("Could not read response from {url}: {error}"))?;
+    if bytes.len() > MAX_JSON_BYTES && expected_size.is_none() {
+        return Err(format!(
+            "Response from {url} exceeds the safe metadata size limit"
+        ));
+    }
+    if expected_size.is_some_and(|size| bytes.len() as u64 != size) {
+        return Err(format!("Response size does not match metadata for {url}"));
+    }
+    if let Some(expected) = expected_sha1 {
+        verify_sha1(&bytes, expected, &url)?;
+    }
+    notify(
+        progress,
+        stage,
+        1,
+        1,
+        &format!("Received and verified {} bytes", bytes.len()),
+    );
+    Ok(bytes)
+}
+
+fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
+    let mut response = http_agent()
+        .get(url)
+        .header("User-Agent", "pidorclient/0.1.0 (Minecraft launcher)")
+        .call()
+        .map_err(|error| format!("API request failed: {error}"))?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| format!("Could not read API response: {error}"))?;
+    if body.len() > MAX_JSON_BYTES {
+        return Err("API response exceeds the safe JSON size limit".to_owned());
+    }
+    serde_json::from_str(&body).map_err(|error| format!("API returned invalid JSON: {error}"))
+}
+
+fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
+    let bytes =
+        fs::read(path).map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid JSON in {}: {error}", path.display()))
+}
+
+fn verify_sha1(bytes: &[u8], expected: &str, label: &str) -> Result<(), String> {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    let actual = format_sha1(hasher.finalize().as_slice());
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-1 check failed for {label}: expected {expected}, got {actual}"
+        ))
+    }
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not hash {}: {error}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format_sha1(hasher.finalize().as_slice()))
+}
+
+fn format_sha1(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn extract_natives(
+    archive_path: &Path,
+    destination: &Path,
+    excludes: Option<&[String]>,
+) -> Result<(), String> {
+    let file = File::open(archive_path)
+        .map_err(|error| format!("Could not open native archive: {error}"))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|error| format!("Invalid native archive {}: {error}", archive_path.display()))?;
+    let mut expanded = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("Could not read native archive entry: {error}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let relative_string = relative.to_string_lossy().replace('\\', "/");
+        if relative_string.starts_with("META-INF/")
+            || excludes
+                .is_some_and(|items| items.iter().any(|item| relative_string.starts_with(item)))
+        {
+            continue;
+        }
+        expanded = expanded.saturating_add(entry.size());
+        if expanded > MAX_NATIVE_EXPANDED_BYTES {
+            return Err(format!(
+                "Native archive expands beyond the safety limit: {}",
+                archive_path.display()
+            ));
+        }
+        let output = destination.join(&relative);
+        let parent = output
+            .parent()
+            .ok_or_else(|| "Native entry has no parent folder".to_owned())?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create native folder: {error}"))?;
+        let mut file = File::create(&output)
+            .map_err(|error| format!("Could not extract native file: {error}"))?;
+        std::io::copy(&mut entry, &mut file)
+            .map_err(|error| format!("Could not extract native file: {error}"))?;
+    }
+    Ok(())
+}
+
+fn check_available_disk_space(path: &Path, required: u64) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut available_to_caller = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_free_bytes = 0u64;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory_name: *const u16,
+                free_bytes_available: *mut u64,
+                total_number_of_bytes: *mut u64,
+                total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        // SAFETY: wide_path is NUL-terminated and the output pointers refer to initialized u64 values.
+        let success = unsafe {
+            GetDiskFreeSpaceExW(
+                wide_path.as_ptr(),
+                &mut available_to_caller,
+                &mut total_bytes,
+                &mut total_free_bytes,
+            )
+        };
+        if success == 0 {
+            return Err(format!(
+                "Could not check free disk space for {}",
+                path.display()
+            ));
+        }
+        if available_to_caller < required {
+            return Err(format!(
+                "Not enough free disk space: need at least {} MiB for missing game dependencies and safety margin; available {} MiB",
+                required / 1_048_576,
+                available_to_caller / 1_048_576
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (path, required);
+    Ok(())
+}
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(900)))
+            .https_only(true)
+            .build();
+        config.into()
+    })
+}
+
+fn require_https_url(url: &str) -> Result<String, String> {
+    let normalized = if let Some(rest) = url.strip_prefix("http://res.tlauncher.org/unb/libraries/")
+    {
+        format!("https://cdn-res.tlauncher.org/libraries/{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://res.tlauncher.org/libraries/") {
+        format!("https://cdn-res.tlauncher.org/libraries/{rest}")
+    } else {
+        url.to_owned()
+    };
+    if !normalized.starts_with("https://") {
+        return Err(format!("Only HTTPS downloads are allowed: {url}"));
+    }
+    Ok(normalized)
+}
+
+fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
+    let temporary = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("Could not encode JSON: {error}"))?;
+    fs::write(&temporary, bytes)
+        .map_err(|error| format!("Could not write {}: {error}", temporary.display()))?;
+    fs::rename(&temporary, path)
+        .map_err(|error| format!("Could not finalize {}: {error}", path.display()))
+}
+
+fn unique_suffix() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().to_string())
+        .unwrap_or_else(|_| "1".to_owned())
+}
+
+fn notify<F>(progress: &mut F, stage: &str, completed: usize, total: usize, detail: &str)
+where
+    F: FnMut(InstallProgress),
+{
+    let fraction = if total == 0 {
+        0.0
+    } else {
+        completed as f32 / total as f32
+    };
+    progress(InstallProgress {
+        stage: stage.to_owned(),
+        completed,
+        total,
+        detail: detail.to_owned(),
+        fraction,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combines_official_and_fabric_metadata_without_losing_client_download() {
+        let mut loader = json!({
+            "id":"fabric-loader-test",
+            "type":"release",
+            "inheritsFrom":"1.21.11",
+            "mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient",
+            "libraries":[{"name":"net.fabricmc:fabric-loader:0.20.1"}],
+            "arguments":{"jvm":["-DFabricMcEmu= net.minecraft.client.main.Main "],"game":[]}
+        });
+        let base = json!({
+            "id":"1.21.11",
+            "type":"release",
+            "mainClass":"net.minecraft.client.main.Main",
+            "downloads":{"client":{"url":"https://example.test/client.jar","sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":12}},
+            "assetIndex":{"id":"test-index","url":"https://example.test/index.json","sha1":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":20},
+            "assets":"test-index",
+            "javaVersion":{"component":"java-runtime-delta","majorVersion":21},
+            "libraries":[{"name":"org.example:base:1.0"}],
+            "arguments":{"game":["--username","${auth_player_name}"],"jvm":["-Xmx2G"]}
+        });
+        merge_version_metadata(&mut loader, base, "test-pack", "1.21.11").unwrap();
+        assert_eq!(loader["id"], "test-pack");
+        assert_eq!(loader["type"], "modified");
+        assert_eq!(
+            loader["mainClass"],
+            "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        );
+        assert_eq!(
+            loader["downloads"]["client"]["sha1"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(loader["assetIndex"]["id"], "test-index");
+        assert_eq!(loader["javaVersion"]["majorVersion"], 21);
+        assert_eq!(loader["libraries"].as_array().unwrap().len(), 2);
+        assert_eq!(loader["arguments"]["game"][0]["values"][0], "--username");
+        assert_eq!(
+            loader["arguments"]["jvm"][1]["values"][0],
+            "-DFabricMcEmu= net.minecraft.client.main.Main "
+        );
+        assert!(loader.get("inheritsFrom").is_none());
+    }
+
+    #[test]
+    fn vanilla_argument_arrays_are_normalized_for_launcher_parsing() {
+        let mut metadata = json!({
+            "arguments": {
+                "game": ["--username", "${auth_player_name}"],
+                "jvm": ["-Xmx2G"]
+            }
+        });
+        normalize_metadata_arguments(&mut metadata);
+        assert_eq!(metadata["arguments"]["game"][0]["values"][0], "--username");
+        assert_eq!(
+            metadata["arguments"]["game"][1]["values"][0],
+            "${auth_player_name}"
+        );
+        assert_eq!(metadata["arguments"]["jvm"][0]["values"][0], "-Xmx2G");
+
+        let mut legacy = json!({"minecraftArguments":"--username Alex --demo"});
+        normalize_metadata_arguments(&mut legacy);
+        assert_eq!(legacy["arguments"]["game"][0]["values"][0], "--username");
+        assert!(legacy.get("minecraftArguments").is_none());
+    }
+
+    #[test]
+    fn runtime_configuration_selects_windows_x64_components() {
+        let config: RuntimeConfiguration = serde_json::from_value(json!({
+            "windows-x64": {
+                "java-runtime-epsilon": [{
+                    "manifest": {
+                        "sha1": "0123456789abcdef0123456789abcdef01234567",
+                        "size": 12,
+                        "url": "https://piston-meta.mojang.com/v1/packages/0123456789abcdef0123456789abcdef01234567/manifest.json"
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let entries = config.windows_x64.get("java-runtime-epsilon").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].manifest.size, 12);
+    }
+
+    #[test]
+    fn repair_estimate_counts_only_unverified_missing_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("pidorclient-repair-test-{stamp}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let existing = directory.join("existing.bin");
+        std::fs::write(&existing, b"verified contents").unwrap();
+        let existing_sha1 = format_sha1(Sha1::digest(b"verified contents").as_slice());
+        let mut plan = ProfileRepairPlan {
+            version_id: "test".to_owned(),
+            missing_files: 0,
+            download_bytes: 0,
+            files: Vec::new(),
+            native_extractions: Vec::new(),
+            natives_dir: directory.join("natives"),
+            runtime_java: None,
+        };
+        queue_repair_file(
+            DownloadJob {
+                url: "https://example.test/existing.bin".to_owned(),
+                destination: existing,
+                sha1: Some(existing_sha1),
+                size: Some(17),
+                detail: "existing".to_owned(),
+                native_excludes: None,
+            },
+            &mut plan,
+        );
+        queue_repair_file(
+            DownloadJob {
+                url: "https://example.test/missing.bin".to_owned(),
+                destination: directory.join("missing.bin"),
+                sha1: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                size: Some(23),
+                detail: "missing".to_owned(),
+                native_excludes: None,
+            },
+            &mut plan,
+        );
+        assert_eq!(plan.missing_files(), 1);
+        assert_eq!(plan.download_bytes(), 23);
+        assert_eq!(plan.files.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn runtime_manifest_paths_reject_traversal_and_accept_java_paths() {
+        assert_eq!(
+            safe_runtime_relative_path("bin/java.exe").unwrap(),
+            PathBuf::from("bin/java.exe")
+        );
+        assert!(safe_runtime_relative_path("../outside.dll").is_err());
+        assert!(safe_runtime_relative_path("bin\\java.exe").is_err());
+        assert!(safe_runtime_relative_path("C:/outside.dll").is_err());
+    }
+
+    #[test]
+    fn repair_metadata_enriches_only_libraries_used_by_the_existing_profile() {
+        let local = vec![json!({
+            "name":"org.example:chosen:1.0",
+            "rules":[{"action":"allow","os":{"name":"windows"}}]
+        })];
+        let remote = vec![
+            json!({
+                "name":"org.example:chosen:1.0",
+                "downloads":{"artifact":{"url":"https://libraries.minecraft.net/chosen.jar","sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":12}}
+            }),
+            json!({"name":"org.example:unused:2.0"}),
+        ];
+        let merged = enrich_local_libraries(&local, &remote);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["name"], "org.example:chosen:1.0");
+        assert_eq!(merged[0]["downloads"]["artifact"]["size"], 12);
+        assert_eq!(merged[0]["rules"][0]["os"]["name"], "windows");
+    }
+
+    #[test]
+    fn repair_spec_reads_profile_loader_ids_without_touching_profile_files() {
+        let additional = json!({
+            "modpack": {
+                "memory": 4096,
+                "modpackMemory": false,
+                "version": {
+                    "gameVersionDTO": {"id": 74, "name": "26.4.1"},
+                    "minecraftVersionName": {"id": 106238, "name": "0.20.1"},
+                    "minecraftVersionTypes": [{"id": 2, "name": "fabric"}]
+                }
+            }
+        });
+        let spec = repair_spec_from_additional("none", &additional).unwrap();
+        assert_eq!(spec.name, "none");
+        assert_eq!(spec.loader_type.id, 2);
+        assert_eq!(spec.game_version.name, "26.4.1");
+        assert_eq!(spec.loader_version.id, 106238);
+        assert!(spec.use_launcher_memory);
+        assert_eq!(spec.memory_mb, 4096);
+    }
+
+    #[test]
+    fn runtime_manifest_download_urls_are_limited_to_mojang_hosts() {
+        assert!(validate_runtime_metadata_url(
+            "https://piston-meta.mojang.com/v1/packages/a/manifest.json",
+            "piston-meta.mojang.com"
+        )
+        .is_ok());
+        assert!(validate_runtime_metadata_url(
+            "https://piston-data.mojang.com/v1/objects/a/java.exe",
+            "piston-data.mojang.com"
+        )
+        .is_ok());
+        assert!(validate_runtime_metadata_url(
+            "https://example.invalid/java.exe",
+            "piston-data.mojang.com"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn upgrades_tlauncher_library_url_and_rejects_other_http() {
+        assert_eq!(
+            require_https_url("http://res.tlauncher.org/unb/libraries/net/fabricmc/loader.jar")
+                .unwrap(),
+            "https://cdn-res.tlauncher.org/libraries/net/fabricmc/loader.jar"
+        );
+        assert!(require_https_url("http://untrusted.invalid/file.jar").is_err());
+    }
+
+    #[test]
+    fn rejects_path_traversal_modpack_names() {
+        assert!(validate_pack_name("safe_pack").is_ok());
+        assert!(validate_pack_name("../outside").is_err());
+        assert!(validate_pack_name("C:\\outside").is_err());
+    }
+}

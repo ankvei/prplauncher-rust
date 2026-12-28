@@ -1,0 +1,1389 @@
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const DEFAULT_PACK: &str = "none";
+const DEFAULT_WIDTH: u32 = 800;
+const DEFAULT_HEIGHT: u32 = 450;
+const DEFAULT_MEMORY_MB: u32 = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherSettings {
+    pub minecraft_dir: PathBuf,
+    pub selected_modpack: String,
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+    pub use_launcher_language: bool,
+    pub language_code: String,
+    pub minecraft_arguments: String,
+    pub java_path: Option<PathBuf>,
+    pub memory_mb: u32,
+    pub hide_launcher_during_game: bool,
+}
+
+impl Default for LauncherSettings {
+    fn default() -> Self {
+        let minecraft_dir = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".minecraft");
+        Self {
+            minecraft_dir,
+            selected_modpack: DEFAULT_PACK.to_owned(),
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            fullscreen: false,
+            use_launcher_language: false,
+            language_code: "ru_ru".to_owned(),
+            minecraft_arguments: String::new(),
+            java_path: None,
+            memory_mb: DEFAULT_MEMORY_MB,
+            hide_launcher_during_game: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PackLaunchSettings {
+    pub use_launcher_memory: bool,
+    pub memory_mb: u32,
+}
+
+impl Default for PackLaunchSettings {
+    fn default() -> Self {
+        Self {
+            use_launcher_memory: true,
+            memory_mb: DEFAULT_MEMORY_MB,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModpackInfo {
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FreeProfile {
+    pub username: String,
+    pub uuid: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct LocalPlayerProfile {
+    username: String,
+    uuid: String,
+}
+
+pub struct InstallationInfo {
+    pub version_id: String,
+    pub main_class: String,
+    pub java: PathBuf,
+    pub natives: PathBuf,
+    pub game_dir: PathBuf,
+    pub classpath_entries: usize,
+    pub asset_index_id: String,
+    pub asset_count: usize,
+    pub auth_source: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchTimings {
+    pub preparation: Duration,
+    pub asset_validation: Duration,
+    pub spawn: Duration,
+}
+
+struct LaunchPlan {
+    info: InstallationInfo,
+    java_args: Vec<String>,
+    game_args: Vec<String>,
+    asset_validation: Duration,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Version {
+    id: String,
+    #[serde(rename = "type")]
+    version_type: Option<String>,
+    main_class: String,
+    assets: Option<String>,
+    asset_index: AssetIndex,
+    java_version: Option<JavaVersion>,
+    arguments: Arguments,
+    libraries: Vec<Library>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JavaVersion {
+    component: String,
+    major_version: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackSummary {
+    id: String,
+    #[serde(rename = "type")]
+    version_type: String,
+    main_class: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetIndex {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Arguments {
+    game: Vec<LaunchArgument>,
+    jvm: Vec<LaunchArgument>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum ArgumentValues {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl ArgumentValues {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LaunchArgument {
+    Simple(String),
+    Detailed(LaunchArgumentDetails),
+}
+
+#[derive(Debug, Deserialize)]
+struct LaunchArgumentDetails {
+    #[serde(alias = "value")]
+    values: ArgumentValues,
+    rules: Option<Vec<Rule>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Library {
+    name: String,
+    rules: Option<Vec<Rule>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Rule {
+    action: String,
+    os: Option<OsRule>,
+    features: Option<HashMap<String, bool>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsRule {
+    name: Option<String>,
+    arch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TlauncherProfiles {
+    #[serde(rename = "selectedAccountUUID")]
+    selected_account_uuid: String,
+    #[serde(rename = "freeAccountUUID")]
+    free_account_uuid: Option<String>,
+    accounts: HashMap<String, LocalAccount>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalAccount {
+    username: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    uuid: Option<String>,
+    #[serde(rename = "type")]
+    account_type: Option<String>,
+}
+
+struct AuthContext {
+    player_name: String,
+    player_uuid: String,
+    access_token: String,
+    source: &'static str,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetIndexFile {
+    objects: HashMap<String, AssetObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetObject {
+    hash: String,
+}
+
+pub fn load_settings() -> LauncherSettings {
+    let path = settings_path();
+    let mut settings = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LauncherSettings>(&bytes).ok())
+        .unwrap_or_default();
+    let packs = discover_modpacks(&settings.minecraft_dir);
+    if !packs
+        .iter()
+        .any(|pack| pack.id == settings.selected_modpack)
+    {
+        settings.selected_modpack = packs
+            .last()
+            .map(|pack| pack.id.clone())
+            .unwrap_or_else(|| DEFAULT_PACK.to_owned());
+    }
+    settings
+}
+
+pub fn save_settings(settings: &LauncherSettings) -> Result<(), String> {
+    let path = settings_path();
+    let parent = path
+        .parent()
+        .ok_or_else(|| "could not determine pidorclient settings directory".to_owned())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create settings directory: {error}"))?;
+    let bytes = serde_json::to_vec_pretty(settings)
+        .map_err(|error| format!("could not serialize settings: {error}"))?;
+    std::fs::write(&path, bytes).map_err(|error| format!("could not save settings: {error}"))
+}
+
+fn settings_path() -> PathBuf {
+    env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("pidorclient2.0")
+        .join("settings.json")
+}
+
+fn local_profile_path(minecraft_dir: &Path) -> PathBuf {
+    minecraft_dir.join(".pidorclient").join("profile.json")
+}
+
+pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String> {
+    let minecraft_dir = &settings.minecraft_dir;
+    let launcher_dir = minecraft_dir.join(".pidorclient");
+    let marker_path = launcher_dir.join("launcher.json");
+    let initialized = std::fs::read(&marker_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|value| value["schemaVersion"].as_u64() == Some(1));
+
+    for directory in [
+        minecraft_dir.to_path_buf(),
+        minecraft_dir.join("versions"),
+        minecraft_dir.join("libraries"),
+        minecraft_dir.join("assets"),
+        minecraft_dir.join("assets/indexes"),
+        minecraft_dir.join("assets/objects"),
+        minecraft_dir.join("runtime"),
+        minecraft_dir.join("logs"),
+        minecraft_dir.join("saves"),
+        minecraft_dir.join("resourcepacks"),
+        launcher_dir.clone(),
+    ] {
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            format!("не удалось создать папку {}: {error}", directory.display())
+        })?;
+    }
+
+    if !settings_path().is_file() {
+        save_settings(settings)?;
+    }
+    let profile_path = local_profile_path(minecraft_dir);
+    if !profile_path.is_file() {
+        let empty_profile = serde_json::to_value(LocalPlayerProfile::default())
+            .map_err(|error| format!("не удалось подготовить локальный профиль: {error}"))?;
+        write_json_atomically(&profile_path, &empty_profile)?;
+    }
+    if !initialized {
+        write_json_atomically(&marker_path, &json!({"schemaVersion": 1}))?;
+    }
+    Ok(!initialized)
+}
+
+pub fn load_pack_launch_settings(minecraft_dir: &Path, version_id: &str) -> PackLaunchSettings {
+    let path = minecraft_dir
+        .join("versions")
+        .join(version_id)
+        .join("TLauncherAdditional.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return PackLaunchSettings::default();
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return PackLaunchSettings::default();
+    };
+    let modpack = &value["modpack"];
+    let use_launcher_memory = modpack.get("modpackMemory").and_then(Value::as_bool) != Some(true);
+    let memory_mb = modpack
+        .get("memory")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value >= 512)
+        .unwrap_or(DEFAULT_MEMORY_MB);
+    PackLaunchSettings {
+        use_launcher_memory,
+        memory_mb,
+    }
+}
+
+pub fn save_pack_launch_settings(
+    minecraft_dir: &Path,
+    version_id: &str,
+    settings: &PackLaunchSettings,
+) -> Result<(), String> {
+    let path = minecraft_dir
+        .join("versions")
+        .join(version_id)
+        .join("TLauncherAdditional.json");
+    let mut value = if path.is_file() {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(&path)
+                .map_err(|error| format!("could not read modpack settings: {error}"))?,
+        )
+        .map_err(|error| format!("invalid TLauncherAdditional.json: {error}"))?
+    } else {
+        json!({"modpack": {}})
+    };
+    if !value.get("modpack").is_some_and(Value::is_object) {
+        value["modpack"] = Value::Object(serde_json::Map::new());
+    }
+    value["modpack"]["modpackMemory"] = Value::Bool(!settings.use_launcher_memory);
+    value["modpack"]["memory"] = Value::Number(settings.memory_mb.into());
+    write_json_atomically(&path, &value)
+}
+
+fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
+    let temporary = path.with_extension("json.pidorclient.tmp");
+    std::fs::write(&temporary, bytes)
+        .map_err(|error| format!("could not write temporary settings: {error}"))?;
+    if path.exists() {
+        let backup = path.with_extension("json.pidorclient.bak");
+        std::fs::copy(path, &backup)
+            .map_err(|error| format!("could not back up {}: {error}", path.display()))?;
+        if let Err(error) = std::fs::remove_file(path) {
+            let _ = std::fs::remove_file(&temporary);
+            let _ = std::fs::remove_file(&backup);
+            return Err(format!("could not replace {}: {error}", path.display()));
+        }
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::copy(&backup, path);
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("could not update {}: {error}", path.display()));
+        }
+        let _ = std::fs::remove_file(backup);
+        Ok(())
+    } else {
+        std::fs::rename(&temporary, path)
+            .map_err(|error| format!("could not finalize {}: {error}", path.display()))
+    }
+}
+
+pub fn discover_modpacks(minecraft_dir: &Path) -> Vec<ModpackInfo> {
+    let versions_dir = minecraft_dir.join("versions");
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let mut packs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let folder = entry.path();
+        let metadata_path = folder.join(format!("{id}.json"));
+        let jar_path = folder.join(format!("{id}.jar"));
+        if !jar_path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(metadata_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_slice::<PackSummary>(&bytes) else {
+            continue;
+        };
+        if meta.id != id
+            || !meta.version_type.eq_ignore_ascii_case("modified")
+            || meta.main_class.trim().is_empty()
+        {
+            continue;
+        }
+        packs.push(ModpackInfo { id });
+    }
+    packs.sort_by(|left, right| natural_pack_order(&left.id, &right.id));
+    packs
+}
+
+fn natural_pack_order(left: &str, right: &str) -> std::cmp::Ordering {
+    let number = |id: &str| id.strip_prefix("modpack").unwrap_or(id).parse::<f32>();
+    match (number(left), number(right)) {
+        (Ok(left), Ok(right)) => left.total_cmp(&right),
+        _ => left.cmp(right),
+    }
+}
+
+pub fn load_free_profile(minecraft_dir: &Path) -> Result<FreeProfile, String> {
+    let local_path = local_profile_path(minecraft_dir);
+    if let Ok(bytes) = std::fs::read(&local_path) {
+        if let Ok(profile) = serde_json::from_slice::<LocalPlayerProfile>(&bytes) {
+            if !profile.username.trim().is_empty() && !profile.uuid.trim().is_empty() {
+                return Ok(FreeProfile {
+                    username: profile.username,
+                    uuid: profile.uuid,
+                });
+            }
+        }
+    }
+    load_legacy_free_profile(minecraft_dir)
+}
+
+fn load_legacy_free_profile(minecraft_dir: &Path) -> Result<FreeProfile, String> {
+    let profiles = read_profiles(minecraft_dir)?;
+    let profile_id = free_profile_key(&profiles)?;
+    let account = profiles
+        .accounts
+        .get(&profile_id)
+        .ok_or_else(|| "free account is missing from TLauncherProfiles.json".to_owned())?;
+    if account
+        .account_type
+        .as_deref()
+        .is_some_and(|kind| !kind.eq_ignore_ascii_case("free"))
+    {
+        return Err("the configured free account is not a free profile".to_owned());
+    }
+    let username = account
+        .display_name
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or(account.username.as_deref())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "free profile has no nickname".to_owned())?;
+    let uuid = account
+        .uuid
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "free profile has no UUID".to_owned())?;
+    Ok(FreeProfile {
+        username: username.to_owned(),
+        uuid: uuid.to_owned(),
+    })
+}
+
+pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreeProfile, String> {
+    let nickname = nickname.trim();
+    if nickname.is_empty()
+        || nickname.len() > 16
+        || !nickname
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err("ник должен содержать 1–16 символов: латинские буквы, цифры или _".to_owned());
+    }
+
+    let local_path = local_profile_path(minecraft_dir);
+    if let Ok(bytes) = std::fs::read(&local_path) {
+        if let Ok(profile) = serde_json::from_slice::<LocalPlayerProfile>(&bytes) {
+            if profile.username == nickname && !profile.uuid.trim().is_empty() {
+                return Ok(FreeProfile {
+                    username: profile.username,
+                    uuid: profile.uuid,
+                });
+            }
+        }
+    }
+
+    let uuid = match load_free_profile(minecraft_dir) {
+        Ok(profile) if !profile.uuid.trim().is_empty() => profile.uuid,
+        _ => offline_uuid(nickname),
+    };
+    let parent = local_path
+        .parent()
+        .ok_or_else(|| "не удалось определить папку локального профиля".to_owned())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("не удалось создать папку локального профиля: {error}"))?;
+    let profile = LocalPlayerProfile {
+        username: nickname.to_owned(),
+        uuid: uuid.clone(),
+    };
+    let value = serde_json::to_value(profile)
+        .map_err(|error| format!("не удалось сохранить локальный профиль: {error}"))?;
+    write_json_atomically(&local_path, &value)?;
+    Ok(FreeProfile {
+        username: nickname.to_owned(),
+        uuid,
+    })
+}
+
+fn offline_uuid(username: &str) -> String {
+    let mut digest = Sha1::new();
+    digest.update(b"OfflinePlayer:");
+    digest.update(username.as_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn read_profiles(minecraft_dir: &Path) -> Result<TlauncherProfiles, String> {
+    let path = minecraft_dir.join("TLauncherProfiles.json");
+    serde_json::from_slice(
+        &std::fs::read(path)
+            .map_err(|error| format!("could not read TLauncher profile: {error}"))?,
+    )
+    .map_err(|error| format!("could not parse TLauncher profile: {error}"))
+}
+
+fn free_profile_key(profiles: &TlauncherProfiles) -> Result<String, String> {
+    if let Some(id) = profiles.free_account_uuid.as_ref() {
+        if profiles.accounts.contains_key(id) {
+            return Ok(id.clone());
+        }
+    }
+    if profiles
+        .accounts
+        .contains_key(&profiles.selected_account_uuid)
+    {
+        return Ok(profiles.selected_account_uuid.clone());
+    }
+    Err("no selected/free profile was found".to_owned())
+}
+
+pub fn check_installation(settings: &LauncherSettings) -> Result<InstallationInfo, String> {
+    build_plan(settings).map(|plan| plan.info)
+}
+
+pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
+    spawn_game_timed(settings).map(|(child, _)| child)
+}
+
+pub fn spawn_game_timed(settings: &LauncherSettings) -> Result<(Child, LaunchTimings), String> {
+    let preparation_started = Instant::now();
+    let plan = build_plan(settings)?;
+    let preparation = preparation_started.elapsed();
+    let asset_validation = plan.asset_validation;
+
+    let mut command = Command::new(&plan.info.java);
+    command
+        .args(&plan.java_args)
+        .arg(&plan.info.main_class)
+        .args(&plan.game_args)
+        .current_dir(&plan.info.game_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let spawn_started = Instant::now();
+    let child = command
+        .spawn()
+        .map_err(|error| format!("не удалось запустить Java: {error}"))?;
+    let spawn = spawn_started.elapsed();
+    Ok((
+        child,
+        LaunchTimings {
+            preparation,
+            asset_validation,
+            spawn,
+        },
+    ))
+}
+
+pub fn launch_and_wait(settings: &LauncherSettings) -> Result<u8, String> {
+    let mut child = spawn_game(settings)?;
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|stream| spawn_console_reader(stream, false));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stream| spawn_console_reader(stream, true));
+    let status: ExitStatus = child
+        .wait()
+        .map_err(|error| format!("не удалось дождаться завершения Minecraft: {error}"))?;
+    if let Some(reader) = stdout_reader {
+        let _ = reader.join();
+    }
+    if let Some(reader) = stderr_reader {
+        let _ = reader.join();
+    }
+    Ok(status.code().unwrap_or(1) as u8)
+}
+
+fn spawn_console_reader<R: Read + Send + 'static>(reader: R, is_error: bool) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&bytes);
+                    if is_error {
+                        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+                    } else {
+                        let _ = std::io::stdout().lock().write_all(line.as_bytes());
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("этот прототип сейчас поддерживает только Windows".to_owned());
+    }
+    let minecraft_dir = &settings.minecraft_dir;
+    let version_dir = minecraft_dir
+        .join("versions")
+        .join(&settings.selected_modpack);
+    let version_file = version_dir.join(format!("{}.json", settings.selected_modpack));
+    let version: Version =
+        serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
+            format!(
+                "не удалось прочитать версию {}: {error}",
+                settings.selected_modpack
+            )
+        })?)
+        .map_err(|error| format!("повреждён JSON модпака: {error}"))?;
+    if version.id != settings.selected_modpack {
+        return Err("ID версии в JSON не совпадает с выбранным модпаком".to_owned());
+    }
+    let java = settings.java_path.clone().unwrap_or_else(|| {
+        let component = version
+            .java_version
+            .as_ref()
+            .map(|java| java.component.as_str())
+            .unwrap_or("java-runtime-epsilon");
+        minecraft_dir
+            .join("runtime")
+            .join(component)
+            .join("windows")
+            .join(component)
+            .join("bin/java.exe")
+    });
+    if !java.is_file() {
+        let required = version
+            .java_version
+            .as_ref()
+            .map(|java| match java.major_version {
+                Some(major) => format!(" Java {major} ({}).", java.component),
+                None => format!(" Runtime {}.", java.component),
+            })
+            .unwrap_or_default();
+        return Err(format!(
+            "Java не найдена:{} Путь: {}. Установи нужный runtime или выбери Java в настройках.",
+            required,
+            java.display()
+        ));
+    }
+    if settings.width == 0 || settings.height == 0 {
+        return Err("разрешение должно быть больше нуля".to_owned());
+    }
+    if settings.memory_mb < 512 {
+        return Err("выделение памяти должно быть не меньше 512 МБ".to_owned());
+    }
+
+    let classpath = build_classpath(minecraft_dir, &version)?;
+    let natives_dir = version_dir.join("natives");
+    if !natives_dir.is_dir() {
+        return Err(format!(
+            "папка natives не найдена: {}",
+            natives_dir.display()
+        ));
+    }
+    let asset_index_id = version
+        .assets
+        .as_deref()
+        .unwrap_or(&version.asset_index.id)
+        .to_owned();
+    let asset_index_path = minecraft_dir
+        .join("assets")
+        .join("indexes")
+        .join(format!("{asset_index_id}.json"));
+    let asset_index: AssetIndexFile = serde_json::from_slice(
+        &std::fs::read(&asset_index_path)
+            .map_err(|error| format!("не удалось прочитать индекс ресурсов: {error}"))?,
+    )
+    .map_err(|error| format!("повреждён индекс ресурсов: {error}"))?;
+    let asset_validation_started = Instant::now();
+    let missing_assets = count_missing_assets(minecraft_dir, &asset_index);
+    let asset_validation = asset_validation_started.elapsed();
+    if missing_assets > 0 {
+        return Err(format!("не хватает файлов ресурсов: {missing_assets}"));
+    }
+    let auth = load_auth(minecraft_dir)?;
+    let game_dir = version_dir
+        .canonicalize()
+        .map_err(|error| format!("не удалось открыть папку модпака: {error}"))?;
+    let assets_dir = minecraft_dir
+        .join("assets")
+        .canonicalize()
+        .map_err(|error| format!("не удалось открыть папку assets: {error}"))?;
+    let natives_dir = natives_dir
+        .canonicalize()
+        .map_err(|error| format!("не удалось открыть natives: {error}"))?;
+    let classpath_string = std::env::join_paths(&classpath)
+        .map_err(|error| format!("не удалось построить classpath: {error}"))?
+        .to_string_lossy()
+        .into_owned();
+    let library_dir = minecraft_dir.join("libraries");
+    let resolution_width = settings.width.to_string();
+    let resolution_height = settings.height.to_string();
+    let modpack_memory = version_dir
+        .join("TLauncherAdditional.json")
+        .exists()
+        .then(|| {
+            std::fs::read(version_dir.join("TLauncherAdditional.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|additional| additional.get("modpack").cloned())
+        })
+        .flatten()
+        .filter(|modpack| modpack.get("modpackMemory").and_then(Value::as_bool) == Some(true))
+        .and_then(|modpack| modpack.get("memory").and_then(Value::as_u64))
+        .and_then(|memory| u32::try_from(memory).ok())
+        .filter(|memory| *memory >= 512);
+    let memory = format!("-Xmx{}M", modpack_memory.unwrap_or(settings.memory_mb));
+
+    let mut substitutions = HashMap::new();
+    substitutions.insert("${auth_player_name}", auth.player_name.as_str());
+    substitutions.insert("${auth_uuid}", auth.player_uuid.as_str());
+    substitutions.insert("${auth_access_token}", auth.access_token.as_str());
+    substitutions.insert("${clientid}", "null");
+    substitutions.insert("${auth_xuid}", "null");
+    substitutions.insert("${version_name}", version.id.as_str());
+    substitutions.insert(
+        "${version_type}",
+        version.version_type.as_deref().unwrap_or("release"),
+    );
+    substitutions.insert("${game_directory}", path_to_str(&game_dir)?);
+    substitutions.insert("${assets_root}", path_to_str(&assets_dir)?);
+    substitutions.insert("${assets_index_name}", asset_index_id.as_str());
+    substitutions.insert("${resolution_width}", resolution_width.as_str());
+    substitutions.insert("${resolution_height}", resolution_height.as_str());
+    substitutions.insert("${natives_directory}", path_to_str(&natives_dir)?);
+    substitutions.insert("${classpath}", classpath_string.as_str());
+    substitutions.insert("${legacyClassPath}", classpath_string.as_str());
+    substitutions.insert("${classpath_separator}", ";");
+    substitutions.insert("${library_directory}", path_to_str(&library_dir)?);
+    substitutions.insert("${launcher_name}", "pidorclient2.0");
+    substitutions.insert("${launcher_version}", env!("CARGO_PKG_VERSION"));
+    substitutions.insert("${quickPlayPath}", "");
+    substitutions.insert("${quickPlaySingleplayer}", "");
+    substitutions.insert("${quickPlayMultiplayer}", "");
+    substitutions.insert("${quickPlayRealms}", "");
+
+    let features = HashMap::from([
+        ("is_demo_user".to_string(), false),
+        ("has_custom_resolution".to_string(), true),
+        ("has_quick_plays_support".to_string(), false),
+        ("is_quick_play_singleplayer".to_string(), false),
+        ("is_quick_play_multiplayer".to_string(), false),
+        ("is_quick_play_realms".to_string(), false),
+    ]);
+    let mut java_args = select_arguments(&version.arguments.jvm, &features)?;
+    java_args.retain(|argument| !argument.starts_with("-Xmx"));
+    java_args.push(memory);
+    replace_all(&mut java_args, &substitutions);
+    let mut game_args = select_arguments(&version.arguments.game, &features)?;
+    replace_all(&mut game_args, &substitutions);
+    if settings.fullscreen && !game_args.iter().any(|arg| arg == "--fullscreen") {
+        game_args.push("--fullscreen".to_owned());
+    }
+    if settings.use_launcher_language {
+        game_args.push("--lang".to_owned());
+        game_args.push(settings.language_code.clone());
+    }
+    game_args.extend(split_arguments(&settings.minecraft_arguments));
+
+    Ok(LaunchPlan {
+        info: InstallationInfo {
+            version_id: version.id,
+            main_class: version.main_class,
+            java,
+            natives: natives_dir,
+            game_dir,
+            classpath_entries: classpath.len(),
+            asset_index_id,
+            asset_count: asset_index.objects.len(),
+            auth_source: auth.source,
+        },
+        java_args,
+        game_args,
+        asset_validation,
+    })
+}
+
+pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Result<(), String> {
+    if version_id.is_empty()
+        || version_id == "."
+        || version_id == ".."
+        || version_id.bytes().any(|byte| {
+            matches!(
+                byte,
+                b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
+            )
+        })
+    {
+        return Err("Недопустимое имя сборки".to_owned());
+    }
+    let versions_dir = minecraft_dir
+        .join("versions")
+        .canonicalize()
+        .map_err(|error| format!("Не удалось открыть папку versions: {error}"))?;
+    let requested_source = versions_dir.join(version_id);
+    let source_metadata = std::fs::symlink_metadata(&requested_source)
+        .map_err(|error| format!("Папка сборки не найдена: {error}"))?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        return Err("Папка сборки не является обычной директорией".to_owned());
+    }
+    let source = requested_source
+        .canonicalize()
+        .map_err(|error| format!("Не удалось проверить путь сборки: {error}"))?;
+    if source.parent() != Some(versions_dir.as_path()) || !source.is_dir() {
+        return Err("Путь сборки находится вне папки versions".to_owned());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        #[repr(C)]
+        struct ShellFileOperation {
+            hwnd: *mut std::ffi::c_void,
+            operation: u32,
+            from: *const u16,
+            to: *const u16,
+            flags: u16,
+            aborted: i32,
+            name_mappings: *mut std::ffi::c_void,
+            progress_title: *const u16,
+        }
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHFileOperationW(operation: *mut ShellFileOperation) -> i32;
+        }
+
+        const FO_DELETE: u32 = 3;
+        const FOF_ALLOWUNDO: u16 = 0x0040;
+        let shell_source = path_for_shell_operation(&source);
+        let mut source_wide: Vec<u16> = shell_source.as_os_str().encode_wide().collect();
+        source_wide.extend([0, 0]);
+        let mut operation = ShellFileOperation {
+            hwnd: ptr::null_mut(),
+            operation: FO_DELETE,
+            from: source_wide.as_ptr(),
+            to: ptr::null(),
+            flags: FOF_ALLOWUNDO,
+            aborted: 0,
+            name_mappings: ptr::null_mut(),
+            progress_title: ptr::null(),
+        };
+        // SAFETY: all pointers in the operation refer to live, NUL-terminated buffers
+        // for the duration of the synchronous Windows Shell call.
+        let result = unsafe { SHFileOperationW(&mut operation) };
+        if result != 0 {
+            return Err(format!(
+                "Windows не смог переместить сборку в Корзину (код {result})"
+            ));
+        }
+        if operation.aborted != 0 {
+            return Err("Перемещение сборки в Корзину было отменено".to_owned());
+        }
+        if source.exists() {
+            return Err("Windows завершил операцию, но папка сборки осталась на месте".to_owned());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = source;
+        Err("Перемещение сборок в Корзину поддерживается только в Windows".to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn path_for_shell_operation(path: &Path) -> PathBuf {
+    let path_text = path.to_string_lossy();
+    if let Some(unc_path) = path_text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc_path}"))
+    } else if let Some(dos_path) = path_text.strip_prefix(r"\\?\") {
+        PathBuf::from(dos_path)
+    } else {
+        path.to_owned()
+    }
+}
+
+pub fn open_modpack_folder(settings: &LauncherSettings) -> Result<(), String> {
+    let path = settings
+        .minecraft_dir
+        .join("versions")
+        .join(&settings.selected_modpack);
+    if !path.is_dir() {
+        return Err(format!("папка модпака не найдена: {}", path.display()));
+    }
+    Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("не удалось открыть Проводник: {error}"))
+}
+
+fn load_auth(minecraft_dir: &Path) -> Result<AuthContext, String> {
+    let env_names = ["MC_PLAYER_NAME", "MC_PLAYER_UUID", "MC_ACCESS_TOKEN"];
+    let provided = env_names.map(|name| env::var(name).ok());
+    let provided_count = provided.iter().filter(|value| value.is_some()).count();
+    if provided_count == env_names.len() {
+        let values = provided.map(|value| value.unwrap_or_default());
+        if values.iter().any(|value| value.trim().is_empty()) {
+            return Err("одна или несколько переменных MC_* пусты".to_owned());
+        }
+        return Ok(AuthContext {
+            player_name: values[0].clone(),
+            player_uuid: values[1].clone(),
+            access_token: values[2].clone(),
+            source: "MC_* environment",
+        });
+    }
+    if provided_count != 0 {
+        return Err("для внешней сессии нужны все три переменные MC_PLAYER_NAME, MC_PLAYER_UUID и MC_ACCESS_TOKEN".to_owned());
+    }
+    let profile = load_free_profile(minecraft_dir)?;
+    Ok(AuthContext {
+        player_name: profile.username,
+        player_uuid: profile.uuid,
+        access_token: "null".to_owned(),
+        source: "selected free profile",
+    })
+}
+
+fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBuf>, String> {
+    let mut classpath = Vec::new();
+    for library in &version.libraries {
+        if !rules_allow(library.rules.as_deref(), &HashMap::new())? {
+            continue;
+        }
+        // Keep OS-specific native classifier jars on the classpath. Recent
+        // Minecraft versions (26.x) publish these as separate libraries without
+        // a `natives` map; LWJGL extracts its DLLs from the classpath jars.
+        let jar = minecraft_dir.join(maven_jar_path(&library.name)?);
+        if !jar.is_file() {
+            return Err(format!("библиотека не найдена: {}", jar.display()));
+        }
+        classpath.push(jar);
+    }
+    let game_jar = minecraft_dir
+        .join("versions")
+        .join(&version.id)
+        .join(format!("{}.jar", version.id));
+    if !game_jar.is_file() {
+        return Err(format!("JAR модпака не найден: {}", game_jar.display()));
+    }
+    classpath.push(game_jar);
+    Ok(classpath)
+}
+
+fn maven_jar_path(name: &str) -> Result<PathBuf, String> {
+    let parts: Vec<&str> = name.split(':').collect();
+    if parts.len() < 3 {
+        return Err(format!("неверное имя Maven-библиотеки: {name}"));
+    }
+    let group = parts[0].replace('.', "\\");
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = parts
+        .get(3)
+        .map(|value| format!("-{value}"))
+        .unwrap_or_default();
+    let mut path = PathBuf::from("libraries");
+    path.push(group);
+    path.push(artifact);
+    path.push(version);
+    path.push(format!("{artifact}-{version}{classifier}.jar"));
+    Ok(path)
+}
+
+fn select_arguments(
+    arguments: &[LaunchArgument],
+    features: &HashMap<String, bool>,
+) -> Result<Vec<String>, String> {
+    let mut selected = Vec::new();
+    for argument in arguments {
+        match argument {
+            LaunchArgument::Simple(value) => selected.push(value.clone()),
+            LaunchArgument::Detailed(argument) => {
+                if rules_allow(argument.rules.as_deref(), features)? {
+                    selected.extend(argument.values.clone().into_vec());
+                }
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn rules_allow(rules: Option<&[Rule]>, features: &HashMap<String, bool>) -> Result<bool, String> {
+    let Some(rules) = rules else {
+        return Ok(true);
+    };
+    let mut allowed = false;
+    for rule in rules {
+        let mut matches = true;
+        if let Some(os) = &rule.os {
+            if os.name.as_deref().is_some_and(|name| name != "windows") {
+                matches = false;
+            }
+            if let Some(arch) = os.arch.as_deref() {
+                let current = env::consts::ARCH;
+                let arch_matches = match arch {
+                    "x86" => current == "x86",
+                    "x86_64" | "amd64" => current == "x86_64",
+                    "arm64" | "aarch64" => current == "aarch64",
+                    _ => false,
+                };
+                if !arch_matches {
+                    matches = false;
+                }
+            }
+        }
+        if let Some(required_features) = &rule.features {
+            for (name, value) in required_features {
+                if features.get(name).copied().unwrap_or(false) != *value {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        if matches {
+            match rule.action.as_str() {
+                "allow" => allowed = true,
+                "disallow" => allowed = false,
+                other => return Err(format!("неподдерживаемое правило запуска: {other}")),
+            }
+        }
+    }
+    Ok(allowed)
+}
+
+fn replace_all(arguments: &mut [String], substitutions: &HashMap<&str, &str>) {
+    for argument in arguments {
+        for (placeholder, value) in substitutions {
+            *argument = argument.replace(*placeholder, *value);
+        }
+    }
+}
+
+fn split_arguments(input: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for character in input.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            } else {
+                current.push(character);
+            }
+        } else if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if character.is_whitespace() {
+            if !current.is_empty() {
+                result.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(character);
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    result
+}
+
+fn count_missing_assets(minecraft_dir: &Path, index: &AssetIndexFile) -> usize {
+    index
+        .objects
+        .values()
+        .filter(|asset| {
+            let prefix = asset.hash.get(0..2).unwrap_or_default();
+            !minecraft_dir
+                .join("assets/objects")
+                .join(prefix)
+                .join(&asset.hash)
+                .is_file()
+        })
+        .count()
+}
+
+fn path_to_str(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("путь не является корректной строкой: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_directory() -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        env::temp_dir().join(format!(
+            "pidorclient-profile-test-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn recycle_bin_move_rejects_paths_that_could_escape_versions() {
+        let root = temp_directory();
+        assert!(move_modpack_to_recycle_bin(&root, "../outside").is_err());
+        assert!(move_modpack_to_recycle_bin(&root, "C:\\outside").is_err());
+    }
+
+    #[test]
+    fn migrates_a_legacy_nickname_without_modifying_tlauncher_data() {
+        let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+        let legacy_file = directory.join("TLauncherProfiles.json");
+        let original = r#"{
+            "clientToken":"keep-client-token",
+            "selectedAccountUUID":"free-key",
+            "freeAccountUUID":"free-key",
+            "accounts":{
+                "free-key":{"username":"before","userID":"before","displayName":"before","uuid":"stable-uuid","type":"free","skinType":"TLAUNCHER","customField":"keep-me"},
+                "official-key":{"username":"signed-in","accessToken":"keep-secret","uuid":"official-uuid"}
+            }
+        }"#;
+        std::fs::write(&legacy_file, original).unwrap();
+
+        let profile = save_free_nickname(&directory, "after_name").unwrap();
+
+        assert_eq!(profile.username, "after_name");
+        assert_eq!(profile.uuid, "stable-uuid");
+        assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), original);
+        let saved: LocalPlayerProfile =
+            serde_json::from_slice(&std::fs::read(local_profile_path(&directory)).unwrap())
+                .unwrap();
+        assert_eq!(saved.username, "after_name");
+        assert_eq!(saved.uuid, "stable-uuid");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn offline_nickname_works_without_any_tlauncher_profile() {
+        let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let first = save_free_nickname(&directory, "player_one").unwrap();
+        let renamed = save_free_nickname(&directory, "player_two").unwrap();
+        let loaded = load_free_profile(&directory).unwrap();
+
+        assert_eq!(first.uuid.len(), 32);
+        assert_eq!(renamed.uuid, first.uuid);
+        assert_eq!(loaded.username, "player_two");
+        assert!(!directory.join("TLauncherProfiles.json").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn saving_an_unchanged_nickname_does_not_rewrite_the_local_profile() {
+        let directory = temp_directory();
+        let profile_path = local_profile_path(&directory);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        let original = br#"{"username":"same","uuid":"stable-uuid"}"#;
+        std::fs::write(&profile_path, original).unwrap();
+
+        let profile = save_free_nickname(&directory, "same").unwrap();
+
+        assert_eq!(profile.username, "same");
+        assert_eq!(std::fs::read(&profile_path).unwrap(), original);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_classifier_jars_remain_on_the_modern_minecraft_classpath() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("test");
+        let native_library = directory.join("libraries").join("org/lwjgl/lwjgl/3.4.3");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::create_dir_all(&native_library).unwrap();
+        let native_jar = native_library.join("lwjgl-3.4.3-natives-windows.jar");
+        std::fs::write(&native_jar, b"native classifier jar").unwrap();
+        std::fs::write(version_dir.join("test.jar"), b"client jar").unwrap();
+
+        let version = Version {
+            id: "test".to_owned(),
+            version_type: Some("modified".to_owned()),
+            main_class: "net.minecraft.client.main.Main".to_owned(),
+            assets: Some("test".to_owned()),
+            asset_index: AssetIndex {
+                id: "test".to_owned(),
+            },
+            java_version: None,
+            arguments: Arguments {
+                game: Vec::new(),
+                jvm: Vec::new(),
+            },
+            libraries: vec![Library {
+                name: "org.lwjgl:lwjgl:3.4.3:natives-windows".to_owned(),
+                rules: Some(vec![Rule {
+                    action: "allow".to_owned(),
+                    os: Some(OsRule {
+                        name: Some("windows".to_owned()),
+                        arch: None,
+                    }),
+                    features: None,
+                }]),
+            }],
+        };
+
+        let classpath = build_classpath(&directory, &version).unwrap();
+        assert!(classpath.contains(&native_jar));
+        assert_eq!(classpath.len(), 2);
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pack_memory_settings_round_trip_without_discarding_extra_metadata() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("modpack-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let path = version_dir.join("TLauncherAdditional.json");
+        std::fs::write(
+            &path,
+            r#"{"modpack":{"name":"modpack-test","memory":0,"modpackMemory":false},"custom":"preserve"}"#,
+        )
+        .unwrap();
+
+        let requested = PackLaunchSettings {
+            use_launcher_memory: false,
+            memory_mb: 6144,
+        };
+        save_pack_launch_settings(&directory, "modpack-test", &requested).unwrap();
+        let loaded = load_pack_launch_settings(&directory, "modpack-test");
+        assert!(!loaded.use_launcher_memory);
+        assert_eq!(loaded.memory_mb, 6144);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["custom"], "preserve");
+        assert_eq!(saved["modpack"]["modpackMemory"], true);
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_assets_are_not_hidden_by_a_stale_success_marker() {
+        let directory = temp_directory();
+        let assets = directory.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join(".pidorclient-assets-ok"), "stale marker").unwrap();
+        let index = AssetIndexFile {
+            objects: HashMap::from([(
+                "missing".to_owned(),
+                AssetObject {
+                    hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                },
+            )]),
+        };
+        assert_eq!(count_missing_assets(&directory, &index), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_console_child_keeps_stdout_and_stderr_pipes() {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/C", "echo pidorclient-no-console-probe"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("pidorclient-no-console-probe"));
+    }
+
+    #[test]
+    fn launch_arguments_accept_both_legacy_strings_and_structured_values() {
+        let arguments: Vec<LaunchArgument> = serde_json::from_value(json!([
+            "--username",
+            "${auth_player_name}",
+            {
+                "rules":[{"action":"allow","features":{"is_demo_user":true}}],
+                "value":"--demo"
+            },
+            {"values":["--version", "${version_name}"]}
+        ]))
+        .unwrap();
+        let features = HashMap::from([("is_demo_user".to_owned(), true)]);
+        let selected = select_arguments(&arguments, &features).unwrap();
+        assert_eq!(
+            selected,
+            vec![
+                "--username",
+                "${auth_player_name}",
+                "--demo",
+                "--version",
+                "${version_name}"
+            ]
+        );
+    }
+
+    #[test]
+    fn additional_arguments_keep_quoted_values_together() {
+        assert_eq!(
+            split_arguments("--server example.test --name \"hello world\""),
+            vec!["--server", "example.test", "--name", "hello world"]
+        );
+    }
+}

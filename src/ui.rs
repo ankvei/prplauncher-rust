@@ -99,6 +99,25 @@ fn create_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("prplauncher-create")
 }
 
+fn ely_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("prplauncher-ely")
+}
+
+#[derive(Default)]
+struct ElyWindowActions {
+    select_id: Option<String>,
+    refresh_id: Option<String>,
+    open_skin_page: bool,
+    confirm_remove_id: Option<String>,
+    cancel_remove: bool,
+    remove_id: Option<String>,
+    play_without: bool,
+    start_add: bool,
+    submit_login: bool,
+    cancel_add: bool,
+    close_window: bool,
+}
+
 #[derive(Clone)]
 struct IconTextures {
     folder: egui::TextureHandle,
@@ -536,6 +555,9 @@ impl LauncherApp {
                 create_viewport_id(),
                 egui::ViewportCommand::Visible(visible),
             );
+        }
+        if self.ely_window_open {
+            ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::Visible(visible));
         }
     }
 
@@ -1246,7 +1268,11 @@ impl LauncherApp {
                 self.commit_nickname(true);
             }
             if ely_clicked {
-                self.open_ely_window(ctx);
+                if self.ely_window_open {
+                    ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::Focus);
+                } else {
+                    self.open_ely_window(ctx);
+                }
             }
             ui.add_space(14.0);
             ui.label(
@@ -1517,398 +1543,427 @@ impl LauncherApp {
         if !self.ely_window_open {
             return;
         }
-        let mut open = true;
         let accounts = self.ely_accounts.clone();
         let active_id = self.settings.active_ely_account.clone();
-        let mut select_id: Option<String> = None;
-        let mut refresh_id: Option<String> = None;
-        let mut open_skin_page = false;
-        let mut confirm_remove_id: Option<String> = None;
-        let mut cancel_remove = false;
-        let mut remove_id: Option<String> = None;
-        let mut play_without = false;
-        let mut start_add = false;
-        let mut submit_login = false;
-        let mut cancel_add = false;
-        let mut close_window = false;
         let active_account_missing = active_id
             .as_deref()
             .is_some_and(|id| !accounts.iter().any(|account| account.id == id));
-
-        egui::Window::new(t("ely.window_title"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(620.0)
-            .show(ctx, |ui| {
-                set_light_controls(ui);
-                ui.label(
-                    RichText::new(t("ely.info"))
-                        .size(11.0)
-                        .color(Color32::from_rgb(90, 110, 118)),
-                );
-                ui.add_space(2.0);
-                if let Some(message) = &self.ely_message {
-                    ui.colored_label(Color32::from_rgb(24, 118, 68), message);
-                }
-                if let Some(error) = &self.ely_error {
-                    ui.colored_label(Color32::DARK_RED, error);
-                }
-                ui.add_space(4.0);
-                if accounts.is_empty() {
-                    ui.label(t("ely.no_accounts"));
-                    if active_account_missing
-                        && dialog_button(
-                            ui,
-                            t("ely.play_without"),
-                            Color32::from_rgb(34, 103, 126),
-                        )
-                    {
-                        play_without = true;
-                    }
-                } else {
-                    for account in &accounts {
-                        let is_active = active_id.as_deref() == Some(account.id.as_str());
-                        let removing =
-                            self.ely_remove_pending.as_deref() == Some(account.id.as_str());
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(222, 234, 239))
-                            .stroke(Stroke::new(
-                                1.0,
-                                if is_active {
-                                    Color32::from_rgb(46, 140, 80)
-                                } else {
-                                    Color32::from_rgb(198, 213, 220)
-                                },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(8))
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("ely.window_title"))
+            .with_icon(self.icon.clone())
+            .with_inner_size([660.0, 540.0])
+            .with_min_inner_size([520.0, 360.0])
+            .with_resizable(true)
+            .with_app_id("prplauncher-ely");
+        let (close_requested, actions) = ctx.show_viewport_immediate(
+            ely_viewport_id(),
+            builder,
+            |ui, _class| {
+                let close_requested = ui.input(|i| i.viewport().close_requested());
+                let mut actions = ElyWindowActions::default();
+                egui::Frame::new()
+                    .fill(LIGHT)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        set_light_controls(ui);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let texture = self
-                                        .skin_textures
-                                        .get(&account.id)
-                                        .unwrap_or(&self.fallback_skin);
-                                    ui.add(
-                                        egui::Image::new((
-                                            texture.id(),
-                                            Vec2::new(32.0, 64.0),
-                                        ))
-                                        .fit_to_exact_size(Vec2::new(32.0, 64.0)),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.vertical(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(&account.username)
-                                                    .size(16.0)
-                                                    .strong()
-                                                    .color(DARK_TEXT),
-                                            );
-                                            if is_active {
-                                                ui.label(
-                                                    RichText::new(t("ely.active_badge"))
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(24, 118, 68)),
-                                                );
-                                            }
-                                        });
-                                        if !account.login.trim().is_empty() {
-                                            ui.label(
-                                                RichText::new(tf!(
-                                                    "ely.login_label",
-                                                    login = account.login
-                                                ))
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(90, 110, 118)),
-                                            );
-                                        }
-                                        if self.skin_loading.contains(&account.id) {
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.label(
-                                                    RichText::new(t("ely.skin_loading"))
-                                                        .size(11.0)
-                                                        .color(DARK_TEXT),
-                                                );
-                                            });
-                                        } else if let Some(error) =
-                                            self.skin_errors.get(&account.id)
-                                        {
-                                            ui.label(
-                                                RichText::new(tf!(
-                                                    "ely.skin_error",
-                                                    error = error
-                                                ))
-                                                .size(11.0)
-                                                .color(Color32::DARK_RED),
-                                            );
-                                        }
-                                        ui.add_space(2.0);
-                                        if removing {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    RichText::new(t("ely.remove_confirm"))
-                                                        .strong()
-                                                        .color(DARK_TEXT),
-                                                );
-                                                if dialog_button(
-                                                    ui,
-                                                    t("ely.remove"),
-                                                    Color32::from_rgb(177, 52, 70),
-                                                ) {
-                                                    remove_id = Some(account.id.clone());
-                                                }
-                                                if dialog_button(
-                                                    ui,
-                                                    t("common.cancel"),
-                                                    Color32::from_rgb(34, 103, 126),
-                                                ) {
-                                                    cancel_remove = true;
-                                                }
-                                            });
-                                        } else {
-                                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(t("ely.info"))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(90, 110, 118)),
+                                );
+                                ui.add_space(2.0);
+                                if let Some(message) = &self.ely_message {
+                                    ui.colored_label(Color32::from_rgb(24, 118, 68), message);
+                                }
+                                if let Some(error) = &self.ely_error {
+                                    ui.colored_label(Color32::DARK_RED, error);
+                                }
+                                ui.add_space(4.0);
+                                if accounts.is_empty() {
+                                    ui.label(t("ely.no_accounts"));
+                                    if active_account_missing
+                                        && dialog_button(
+                                            ui,
+                                            t("ely.play_without"),
+                                            Color32::from_rgb(34, 103, 126),
+                                        )
+                                    {
+                                        actions.play_without = true;
+                                    }
+                                } else {
+                                    for account in &accounts {
+                                        let is_active =
+                                            active_id.as_deref() == Some(account.id.as_str());
+                                        let removing = self.ely_remove_pending.as_deref()
+                                            == Some(account.id.as_str());
+                                        egui::Frame::new()
+                                            .fill(Color32::from_rgb(222, 234, 239))
+                                            .stroke(Stroke::new(
+                                                1.0,
                                                 if is_active {
-                                                    if dialog_button(
-                                                        ui,
-                                                        t("ely.play_without"),
-                                                        Color32::from_rgb(34, 103, 126),
-                                                    ) {
-                                                        play_without = true;
-                                                    }
-                                                } else if dialog_button(
-                                                    ui,
-                                                    t("ely.select"),
-                                                    Color32::from_rgb(34, 103, 126),
-                                                ) {
-                                                    select_id = Some(account.id.clone());
-                                                }
-                                                let refreshing = self
-                                                    .ely_refresh_busy
-                                                    .as_deref()
-                                                    == Some(account.id.as_str());
-                                                if ui
-                                                    .add_enabled(
-                                                        self.ely_refresh_busy.is_none(),
-                                                        egui::Button::new(
-                                                            RichText::new(if refreshing {
-                                                                t("ely.refreshing")
-                                                            } else {
-                                                                t("ely.refresh")
-                                                            })
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                        )
-                                                        .fill(PINK)
-                                                        .min_size(Vec2::new(92.0, 34.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    refresh_id = Some(account.id.clone());
-                                                }
-                                                if dialog_button(
-                                                    ui,
-                                                    t("ely.change_skin"),
-                                                    Color32::from_rgb(34, 103, 126),
-                                                ) {
-                                                    open_skin_page = true;
-                                                }
-                                                if dialog_button(
-                                                    ui,
-                                                    t("ely.remove"),
-                                                    Color32::from_rgb(150, 60, 72),
-                                                ) {
-                                                    confirm_remove_id = Some(account.id.clone());
-                                                }
+                                                    Color32::from_rgb(46, 140, 80)
+                                                } else {
+                                                    Color32::from_rgb(198, 213, 220)
+                                                },
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let texture = self
+                                                        .skin_textures
+                                                        .get(&account.id)
+                                                        .unwrap_or(&self.fallback_skin);
+                                                    ui.add(
+                                                        egui::Image::new((
+                                                            texture.id(),
+                                                            Vec2::new(32.0, 64.0),
+                                                        ))
+                                                        .fit_to_exact_size(Vec2::new(32.0, 64.0)),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&account.username)
+                                                                    .size(16.0)
+                                                                    .strong()
+                                                                    .color(DARK_TEXT),
+                                                            );
+                                                            if is_active {
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        t("ely.active_badge"),
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        24, 118, 68,
+                                                                    )),
+                                                                );
+                                                            }
+                                                        });
+                                                        if !account.login.trim().is_empty() {
+                                                            ui.label(
+                                                                RichText::new(tf!(
+                                                                    "ely.login_label",
+                                                                    login = account.login
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(
+                                                                    90, 110, 118,
+                                                                )),
+                                                            );
+                                                        }
+                                                        if self.skin_loading.contains(&account.id) {
+                                                            ui.horizontal(|ui| {
+                                                                ui.spinner();
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        t("ely.skin_loading"),
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .color(DARK_TEXT),
+                                                                );
+                                                            });
+                                                        } else if let Some(error) =
+                                                            self.skin_errors.get(&account.id)
+                                                        {
+                                                            ui.label(
+                                                                RichText::new(tf!(
+                                                                    "ely.skin_error",
+                                                                    error = error
+                                                                ))
+                                                                .size(11.0)
+                                                                .color(Color32::DARK_RED),
+                                                            );
+                                                        }
+                                                        ui.add_space(2.0);
+                                                        if removing {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        t("ely.remove_confirm"),
+                                                                    )
+                                                                    .strong()
+                                                                    .color(DARK_TEXT),
+                                                                );
+                                                                if dialog_button(
+                                                                    ui,
+                                                                    t("ely.remove"),
+                                                                    Color32::from_rgb(177, 52, 70),
+                                                                ) {
+                                                                    actions.remove_id =
+                                                                        Some(account.id.clone());
+                                                                }
+                                                                if dialog_button(
+                                                                    ui,
+                                                                    t("common.cancel"),
+                                                                    Color32::from_rgb(34, 103, 126),
+                                                                ) {
+                                                                    actions.cancel_remove = true;
+                                                                }
+                                                            });
+                                                        } else {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                if is_active {
+                                                                    if dialog_button(
+                                                                        ui,
+                                                                        t("ely.play_without"),
+                                                                        Color32::from_rgb(
+                                                                            34, 103, 126,
+                                                                        ),
+                                                                    ) {
+                                                                        actions.play_without = true;
+                                                                    }
+                                                                } else if dialog_button(
+                                                                    ui,
+                                                                    t("ely.select"),
+                                                                    Color32::from_rgb(34, 103, 126),
+                                                                ) {
+                                                                    actions.select_id =
+                                                                        Some(account.id.clone());
+                                                                }
+                                                                let refreshing = self
+                                                                    .ely_refresh_busy
+                                                                    .as_deref()
+                                                                    == Some(account.id.as_str());
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        self.ely_refresh_busy
+                                                                            .is_none(),
+                                                                        egui::Button::new(
+                                                                            RichText::new(
+                                                                                if refreshing {
+                                                                                    t("ely.refreshing")
+                                                                                } else {
+                                                                                    t("ely.refresh")
+                                                                                },
+                                                                            )
+                                                                            .strong()
+                                                                            .color(Color32::WHITE),
+                                                                        )
+                                                                        .fill(PINK)
+                                                                        .min_size(Vec2::new(
+                                                                            92.0, 34.0,
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    actions.refresh_id =
+                                                                        Some(account.id.clone());
+                                                                }
+                                                                if dialog_button(
+                                                                    ui,
+                                                                    t("ely.change_skin"),
+                                                                    Color32::from_rgb(34, 103, 126),
+                                                                ) {
+                                                                    actions.open_skin_page = true;
+                                                                }
+                                                                if dialog_button(
+                                                                    ui,
+                                                                    t("ely.remove"),
+                                                                    Color32::from_rgb(150, 60, 72),
+                                                                ) {
+                                                                    actions.confirm_remove_id =
+                                                                        Some(account.id.clone());
+                                                                }
+                                                            });
+                                                        }
+                                                    });
+                                                });
                                             });
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.separator();
+                                if !self.ely_add_open {
+                                    ui.horizontal(|ui| {
+                                        let label = if accounts.is_empty() {
+                                            t("ely.add_account")
+                                        } else {
+                                            t("ely.add_another")
+                                        };
+                                        if dialog_button(ui, label, PINK) {
+                                            actions.start_add = true;
                                         }
                                     });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.heading(if accounts.is_empty() {
+                                            t("ely.add_heading")
+                                        } else {
+                                            t("ely.add_another_heading")
+                                        });
+                                        if self.ely_auth_busy {
+                                            ui.spinner();
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(t("ely.add_hint"))
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(90, 110, 118)),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(t("ely.login"));
+                                        ui.add_sized(
+                                            [ui.available_width().min(320.0), 28.0],
+                                            egui::TextEdit::singleline(&mut self.ely_login)
+                                                .text_color(Color32::WHITE)
+                                                .hint_text(t("ely.login_hint")),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(t("ely.password"));
+                                        let response = ui.add_sized(
+                                            [ui.available_width().min(320.0), 28.0],
+                                            egui::TextEdit::singleline(&mut self.ely_password)
+                                                .password(true)
+                                                .text_color(Color32::WHITE)
+                                                .hint_text(t("ely.password_hint")),
+                                        );
+                                        if !self.ely_awaiting_totp
+                                            && response.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            actions.submit_login = true;
+                                        }
+                                    });
+                                    if self.ely_awaiting_totp {
+                                        ui.label(
+                                            RichText::new(t("ely.totp_required"))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(DARK_TEXT),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(t("ely.totp"));
+                                            let response = ui.add_sized(
+                                                [ui.available_width().min(220.0), 28.0],
+                                                egui::TextEdit::singleline(&mut self.ely_totp)
+                                                    .text_color(Color32::WHITE)
+                                                    .hint_text(t("ely.totp_hint")),
+                                            );
+                                            if self.ely_totp_needs_focus {
+                                                response.request_focus();
+                                                self.ely_totp_needs_focus = false;
+                                            }
+                                            if response.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                actions.submit_login = true;
+                                            }
+                                        });
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let submit_label = if self.ely_awaiting_totp {
+                                            t("ely.submit_totp")
+                                        } else {
+                                            t("ely.sign_in")
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                !self.ely_auth_busy,
+                                                egui::Button::new(
+                                                    RichText::new(submit_label)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(PINK)
+                                                .min_size(Vec2::new(120.0, 34.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.submit_login = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.ely_auth_busy,
+                                                egui::Button::new(
+                                                    RichText::new(t("common.cancel"))
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(34, 103, 126))
+                                                .min_size(Vec2::new(92.0, 34.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.cancel_add = true;
+                                        }
+                                        if self.ely_auth_busy {
+                                            ui.label(t("ely.signing_in"));
+                                        }
+                                    });
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if dialog_button(
+                                        ui,
+                                        t("ely.close"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    ) {
+                                        actions.close_window = true;
+                                    }
                                 });
                             });
-                    }
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                if !self.ely_add_open {
-                    ui.horizontal(|ui| {
-                        let label = if accounts.is_empty() {
-                            t("ely.add_account")
-                        } else {
-                            t("ely.add_another")
-                        };
-                        if dialog_button(ui, label, PINK) {
-                            start_add = true;
-                        }
                     });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.heading(if accounts.is_empty() {
-                            t("ely.add_heading")
-                        } else {
-                            t("ely.add_another_heading")
-                        });
-                        if self.ely_auth_busy {
-                            ui.spinner();
-                        }
-                    });
-                    ui.label(
-                        RichText::new(t("ely.add_hint"))
-                            .size(11.0)
-                            .color(Color32::from_rgb(90, 110, 118)),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(t("ely.login"));
-                        ui.add_sized(
-                            [ui.available_width().min(320.0), 28.0],
-                            egui::TextEdit::singleline(&mut self.ely_login)
-                                .text_color(Color32::WHITE)
-                                .hint_text(t("ely.login_hint")),
-                        );
-                    });
-                    let mut password_enter = false;
-                    ui.horizontal(|ui| {
-                        ui.label(t("ely.password"));
-                        let response = ui.add_sized(
-                            [ui.available_width().min(320.0), 28.0],
-                            egui::TextEdit::singleline(&mut self.ely_password)
-                                .password(true)
-                                .text_color(Color32::WHITE)
-                                .hint_text(t("ely.password_hint")),
-                        );
-                        if !self.ely_awaiting_totp
-                            && response.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            password_enter = true;
-                        }
-                    });
-                    if self.ely_awaiting_totp {
-                        ui.label(
-                            RichText::new(t("ely.totp_required"))
-                                .size(11.0)
-                                .strong()
-                                .color(DARK_TEXT),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(t("ely.totp"));
-                            let response = ui.add_sized(
-                                [ui.available_width().min(220.0), 28.0],
-                                egui::TextEdit::singleline(&mut self.ely_totp)
-                                    .text_color(Color32::WHITE)
-                                    .hint_text(t("ely.totp_hint")),
-                            );
-                            if self.ely_totp_needs_focus {
-                                response.request_focus();
-                                self.ely_totp_needs_focus = false;
-                            }
-                            if response.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                submit_login = true;
-                            }
-                        });
-                    }
-                    if password_enter {
-                        submit_login = true;
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let submit_label = if self.ely_awaiting_totp {
-                            t("ely.submit_totp")
-                        } else {
-                            t("ely.sign_in")
-                        };
-                        if ui
-                            .add_enabled(
-                                !self.ely_auth_busy,
-                                egui::Button::new(
-                                    RichText::new(submit_label)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(PINK)
-                                .min_size(Vec2::new(120.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            submit_login = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.ely_auth_busy,
-                                egui::Button::new(
-                                    RichText::new(t("common.cancel")).color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(34, 103, 126))
-                                .min_size(Vec2::new(92.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            cancel_add = true;
-                        }
-                        if self.ely_auth_busy {
-                            ui.label(t("ely.signing_in"));
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if dialog_button(ui, t("ely.close"), Color32::from_rgb(34, 103, 126)) {
-                        close_window = true;
-                    }
-                });
-            });
+                (close_requested, actions)
+            },
+        );
 
-        if !open || close_window {
+        if close_requested || actions.close_window {
             self.ely_window_open = false;
             self.ely_remove_pending = None;
             if !self.ely_auth_busy {
                 self.reset_ely_add_form();
             }
         }
-        if let Some(id) = confirm_remove_id {
+        if let Some(id) = actions.confirm_remove_id {
             self.ely_remove_pending = Some(id);
         }
-        if cancel_remove {
+        if actions.cancel_remove {
             self.ely_remove_pending = None;
         }
-        if let Some(id) = remove_id {
+        if let Some(id) = actions.remove_id {
             if let Some(account) = accounts.iter().find(|account| account.id == id).cloned() {
                 self.remove_ely_account(&account);
             }
         }
-        if let Some(id) = select_id {
+        if let Some(id) = actions.select_id {
             if let Some(account) = accounts.iter().find(|account| account.id == id).cloned() {
                 self.select_ely_account(&account);
             }
         }
-        if let Some(id) = refresh_id {
+        if let Some(id) = actions.refresh_id {
             if let Some(account) = accounts.iter().find(|account| account.id == id).cloned() {
                 self.start_ely_refresh(ctx, &account);
             }
         }
-        if open_skin_page {
+        if actions.open_skin_page {
             if let Err(error) = ely::open_url(ely::SKIN_PAGE_URL) {
                 self.ely_message = None;
                 self.ely_error = Some(error);
             }
         }
-        if play_without {
+        if actions.play_without {
             self.set_active_ely_account(None, Some(t("ely.playing_offline_message").to_owned()));
             self.push_console(t("console.ely_offline").to_owned(), false);
         }
-        if start_add {
+        if actions.start_add {
             self.reset_ely_add_form();
             self.ely_add_open = true;
             self.ely_error = None;
             self.ely_message = None;
         }
-        if cancel_add {
+        if actions.cancel_add {
             self.reset_ely_add_form();
         }
-        if submit_login {
+        if actions.submit_login {
             self.submit_ely_login(ctx);
         }
     }

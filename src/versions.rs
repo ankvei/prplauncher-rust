@@ -1,4 +1,5 @@
 use crate::lang::{t, tf};
+use crate::launcher::PackLaunchSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -55,6 +56,13 @@ pub struct CreateSpec {
     pub use_launcher_memory: bool,
     pub memory_mb: u32,
     pub tl_skin_cape: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModpackVersionInfo {
+    pub game_version: String,
+    pub loader: String,
+    pub loader_version: String,
 }
 
 #[derive(Clone, Debug)]
@@ -575,10 +583,16 @@ fn append_vanilla_skin_arguments(
     kind: &str,
 ) -> Result<Vec<Value>, String> {
     let descriptor_key = kind.to_ascii_uppercase();
+    let empty_additions = Vec::new();
     let additions = descriptor_arguments
         .get(&descriptor_key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())
+        })
+        .transpose()?
+        .unwrap_or(&empty_additions);
     let arguments = arguments
         .as_object_mut()
         .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
@@ -664,9 +678,15 @@ fn apply_vanilla_skin_descriptor(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({"game": [], "jvm": []}));
-    let descriptor_arguments = descriptor
-        .get("arguments")
-        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let default_arguments = if main_class == "net.minecraft.launchwrapper.Launch" {
+        json!({
+            "GAME": [{"values": ["--tweakClass", "org.tlauncher.tweaker.Tweaker"]}],
+            "JVM": []
+        })
+    } else {
+        json!({"GAME": [], "JVM": []})
+    };
+    let descriptor_arguments = descriptor.get("arguments").unwrap_or(&default_arguments);
     for addition in append_vanilla_skin_arguments(&mut arguments, descriptor_arguments, "game")? {
         if !added_game_arguments.contains(&addition) {
             added_game_arguments.push(addition);
@@ -900,6 +920,490 @@ pub fn has_tl_skin_cape_support(minecraft_dir: &Path, version_id: &str) -> bool 
         })
 }
 
+pub fn inspect_modpack_version(
+    minecraft_dir: &Path,
+    version_id: &str,
+) -> Result<ModpackVersionInfo, String> {
+    validate_pack_name(version_id)?;
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let version = read_json_file::<Value>(&version_dir.join(format!("{version_id}.json")))?;
+    let additional = read_json_file::<Value>(&version_dir.join("TLauncherAdditional.json"))
+        .unwrap_or_else(|_| json!({}));
+    Ok(modpack_version_info(version_id, &version, &additional))
+}
+
+pub fn load_pack_loader_versions(
+    minecraft_dir: &Path,
+    version_id: &str,
+) -> Result<Vec<LoaderVersion>, String> {
+    validate_pack_name(version_id)?;
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let additional = read_json_file::<Value>(&version_dir.join("TLauncherAdditional.json"))
+        .unwrap_or_else(|_| json!({}));
+    let spec = resolve_pack_spec(minecraft_dir, version_id, &additional)?;
+    if spec.loader_type.id == 0 {
+        return Ok(Vec::new());
+    }
+    load_loader_versions(&spec.game_version, &spec.loader_type)
+}
+
+pub fn update_modpack_loader<F>(
+    minecraft_dir: &Path,
+    version_id: &str,
+    loader_version_id: u64,
+    launch_settings: &PackLaunchSettings,
+    mut progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    validate_pack_name(version_id)?;
+    if launch_settings.memory_mb < 512 {
+        return Err(t("install.error.memory_too_low").to_owned());
+    }
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    if !version_dir.is_dir() {
+        return Err(tf!(
+            "launcher.error.pack_folder_not_found",
+            path = version_dir.display()
+        ));
+    }
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let original_additional =
+        read_json_file::<Value>(&additional_path).unwrap_or_else(|_| json!({}));
+    let old_skin_paths = original_additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("version"))
+        .and_then(|version| version.get("mods"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| is_tl_skin_cape_entry(entry))
+        .filter_map(tl_skin_mod_file_path)
+        .collect::<Vec<_>>();
+    let mut spec = resolve_pack_spec(minecraft_dir, version_id, &original_additional)?;
+    let available = if spec.loader_type.id == 0 {
+        Vec::new()
+    } else {
+        load_loader_versions(&spec.game_version, &spec.loader_type)?
+    };
+    if spec.loader_type.id == 0 {
+        return Err(t("repair.error.no_loader_build").to_owned());
+    }
+    spec.loader_version = available
+        .into_iter()
+        .find(|version| version.id == loader_version_id)
+        .ok_or_else(|| t("repair.error.no_loader_build").to_owned())?;
+    spec.use_launcher_memory = launch_settings.use_launcher_memory;
+    spec.memory_mb = launch_settings.memory_mb;
+    spec.tl_skin_cape = launch_settings.tl_skin_cape;
+
+    let versions_dir = minecraft_dir.join("versions");
+    let stage_dir = versions_dir.join(format!(".{version_id}.updating-{}", unique_suffix()));
+    fs::create_dir(&stage_dir)
+        .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
+    let result = (|| {
+        create_modpack_inner(minecraft_dir, &stage_dir, &spec, &mut progress)?;
+        let staged_additional_path = stage_dir.join("TLauncherAdditional.json");
+        let mut staged_additional: Value = read_json_file(&staged_additional_path)?;
+        merge_preserved_modpack_metadata(&original_additional, &mut staged_additional);
+        write_json_atomically(&staged_additional_path, &staged_additional)?;
+
+        let mut replacements = vec![
+            (
+                PathBuf::from(format!("{version_id}.json")),
+                PathBuf::from(format!("{version_id}.json")),
+            ),
+            (
+                PathBuf::from(format!("{version_id}.jar")),
+                PathBuf::from(format!("{version_id}.jar")),
+            ),
+            (
+                PathBuf::from("TLauncherAdditional.json"),
+                PathBuf::from("TLauncherAdditional.json"),
+            ),
+            (PathBuf::from("natives"), PathBuf::from("natives")),
+        ];
+        if let Some(mods) = staged_additional
+            .get("modpack")
+            .and_then(|modpack| modpack.get("version"))
+            .and_then(|version| version.get("mods"))
+            .and_then(Value::as_array)
+        {
+            for entry in mods.iter().filter(|entry| is_tl_skin_cape_entry(entry)) {
+                if let Some(relative) = tl_skin_mod_file_path(entry) {
+                    if stage_dir.join(&relative).is_file() {
+                        replacements.push((relative.clone(), relative));
+                    }
+                }
+            }
+        }
+        replace_profile_files_transactionally(&stage_dir, &version_dir, &replacements)
+    })();
+    if result.is_ok() {
+        let updated_additional =
+            read_json_file::<Value>(&version_dir.join("TLauncherAdditional.json"))
+                .unwrap_or_else(|_| json!({}));
+        let active_skin_paths = updated_additional
+            .get("modpack")
+            .and_then(|modpack| modpack.get("version"))
+            .and_then(|version| version.get("mods"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|entry| is_tl_skin_cape_entry(entry))
+            .filter_map(tl_skin_mod_file_path)
+            .collect::<HashSet<_>>();
+        for old_path in old_skin_paths {
+            if !active_skin_paths.contains(&old_path) {
+                let _ = fs::remove_file(version_dir.join(old_path));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&stage_dir);
+    result
+}
+
+fn merge_preserved_modpack_metadata(original: &Value, updated: &mut Value) {
+    if let (Some(original), Some(updated)) = (original.as_object(), updated.as_object_mut()) {
+        for (key, value) in original {
+            if key != "modpack" && !updated.contains_key(key) {
+                updated.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let Some(original_modpack) = original.get("modpack").and_then(Value::as_object) else {
+        return;
+    };
+    if !updated.get("modpack").is_some_and(Value::is_object) {
+        updated["modpack"] = json!({});
+    }
+    let updated_modpack = updated["modpack"].as_object_mut().unwrap();
+    for (key, value) in original_modpack {
+        if key != "version" && !updated_modpack.contains_key(key) {
+            updated_modpack.insert(key.clone(), value.clone());
+        }
+    }
+    let Some(original_version) = original_modpack.get("version") else {
+        return;
+    };
+    if !updated_modpack.get("version").is_some_and(Value::is_object) {
+        updated_modpack.insert("version".to_owned(), json!({}));
+    }
+    let updated_version = updated_modpack.get_mut("version").unwrap();
+    for key in ["mods", "resourcePacks", "maps", "shaderpacks"] {
+        let Some(old_entries) = original_version.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if !updated_version.get(key).is_some_and(Value::is_array) {
+            updated_version[key] = Value::Array(Vec::new());
+        }
+        let entries = updated_version[key].as_array_mut().unwrap();
+        for entry in old_entries {
+            if key == "mods" && is_tl_skin_cape_entry(entry) {
+                continue;
+            }
+            if !entries.contains(entry) {
+                entries.push(entry.clone());
+            }
+        }
+    }
+}
+
+fn replace_profile_files_transactionally(
+    stage_dir: &Path,
+    version_dir: &Path,
+    replacements: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    let backup_dir = stage_dir.join(".rollback");
+    fs::create_dir_all(&backup_dir)
+        .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (index, (staged_relative, target_relative)) in replacements.iter().enumerate() {
+        let staged = stage_dir.join(staged_relative);
+        let target = version_dir.join(target_relative);
+        if !staged.is_file() && !staged.is_dir() {
+            rollback_profile_files(&committed);
+            return Err(tf!(
+                "file.error.read",
+                path = staged.display(),
+                error = "missing staged file"
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                rollback_profile_files(&committed);
+                tf!("download.error.create_folder", error = error)
+            })?;
+        }
+        let backup = if target.exists() {
+            let path = backup_dir.join(index.to_string());
+            if let Err(error) = fs::rename(&target, &path) {
+                rollback_profile_files(&committed);
+                return Err(tf!(
+                    "file.error.finalize",
+                    path = target.display(),
+                    error = error
+                ));
+            }
+            Some(path)
+        } else {
+            None
+        };
+        if let Err(error) = fs::rename(&staged, &target) {
+            if let Some(backup) = &backup {
+                let _ = fs::rename(backup, &target);
+            }
+            rollback_profile_files(&committed);
+            return Err(tf!(
+                "file.error.finalize",
+                path = target.display(),
+                error = error
+            ));
+        }
+        committed.push((target, backup));
+    }
+    Ok(())
+}
+
+fn rollback_profile_files(committed: &[(PathBuf, Option<PathBuf>)]) {
+    for (target, backup) in committed.iter().rev() {
+        if target.is_dir() {
+            let _ = fs::remove_dir_all(target);
+        } else {
+            let _ = fs::remove_file(target);
+        }
+        if let Some(backup) = backup {
+            let _ = fs::rename(backup, target);
+        }
+    }
+}
+
+fn modpack_version_info(
+    version_id: &str,
+    version: &Value,
+    additional: &Value,
+) -> ModpackVersionInfo {
+    let pack_version = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("version"));
+    let metadata_text = |key: &str| {
+        pack_version
+            .and_then(|data| data.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let game_version = pack_version
+        .and_then(|data| data.get("gameVersionDTO"))
+        .and_then(|game| game.get("name"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let loader = pack_version
+        .and_then(|data| data.get("minecraftVersionTypes"))
+        .and_then(Value::as_array)
+        .and_then(|loaders| loaders.first())
+        .and_then(|loader| loader.get("name"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let mut inferred = infer_local_pack_version(version_id, version);
+    if let Some(game_version) = game_version {
+        inferred.game_version = game_version;
+    }
+    if let Some(loader) = loader {
+        inferred.loader = loader;
+    }
+    if let Some(loader_version) = metadata_text("minecraftVersionName") {
+        inferred.loader_version = loader_version;
+    } else if let Some(loader_version) = pack_version
+        .and_then(|data| data.get("minecraftVersionName"))
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    {
+        inferred.loader_version = loader_version.to_owned();
+    }
+    inferred
+}
+
+fn infer_local_pack_version(version_id: &str, version: &Value) -> ModpackVersionInfo {
+    let libraries = version
+        .get("libraries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let coordinates = libraries
+        .iter()
+        .filter_map(|library| library.get("name").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    if let Some(coordinate) = coordinates.iter().find(|name| {
+        name.starts_with("net.minecraftforge:fmlloader:")
+            || name.starts_with("net.minecraftforge:forge:")
+    }) {
+        let build = coordinate.split(':').nth(2).unwrap_or_default();
+        if let Some((game, loader_version)) = build.split_once('-') {
+            return ModpackVersionInfo {
+                game_version: game.to_owned(),
+                loader: "Forge".to_owned(),
+                loader_version: loader_version.to_owned(),
+            };
+        }
+    }
+    if let Some(coordinate) = coordinates
+        .iter()
+        .find(|name| name.starts_with("net.fabricmc:fabric-loader:"))
+    {
+        let loader_version = coordinate.split(':').nth(2).unwrap_or_default();
+        return ModpackVersionInfo {
+            game_version: version
+                .get("inheritsFrom")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| version_id.split('-').next().map(str::to_owned))
+                .unwrap_or_default(),
+            loader: "Fabric".to_owned(),
+            loader_version: loader_version.to_owned(),
+        };
+    }
+    if let Some(coordinate) = coordinates
+        .iter()
+        .find(|name| name.starts_with("org.quiltmc:quilt-loader:"))
+    {
+        let loader_version = coordinate.split(':').nth(2).unwrap_or_default();
+        return ModpackVersionInfo {
+            game_version: version
+                .get("inheritsFrom")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| version_id.split('-').next().map(str::to_owned))
+                .unwrap_or_default(),
+            loader: "Quilt".to_owned(),
+            loader_version: loader_version.to_owned(),
+        };
+    }
+    ModpackVersionInfo {
+        game_version: version
+            .get("inheritsFrom")
+            .and_then(Value::as_str)
+            .or_else(|| version.get("assets").and_then(Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| version_id.split('-').next().map(str::to_owned))
+            .unwrap_or_default(),
+        loader: "Vanilla".to_owned(),
+        loader_version: "Vanilla".to_owned(),
+    }
+}
+
+fn resolve_pack_spec(
+    minecraft_dir: &Path,
+    version_id: &str,
+    additional: &Value,
+) -> Result<CreateSpec, String> {
+    if let Ok(spec) = repair_spec_from_additional(version_id, additional) {
+        return Ok(spec);
+    }
+    let version = read_json_file::<Value>(
+        &minecraft_dir
+            .join("versions")
+            .join(version_id)
+            .join(format!("{version_id}.json")),
+    )?;
+    let info = modpack_version_info(version_id, &version, additional);
+    let catalog = load_catalog()?;
+    let loader_type = catalog
+        .loader_types
+        .iter()
+        .find(|loader| loader.name.eq_ignore_ascii_case(&info.loader))
+        .cloned()
+        .ok_or_else(|| t("repair.error.no_loader_type").to_owned())?;
+    let game_version = catalog
+        .game_versions
+        .get(&loader_type.id)
+        .and_then(|games| {
+            games
+                .iter()
+                .find(|game| game.name == info.game_version)
+                .or_else(|| {
+                    games
+                        .iter()
+                        .find(|game| version_id.starts_with(&format!("{}-", game.name)))
+                })
+        })
+        .cloned()
+        .ok_or_else(|| t("repair.error.no_game_version").to_owned())?;
+    let loader_version = if loader_type.id == 0 {
+        LoaderVersion {
+            id: 0,
+            name: "Vanilla".to_owned(),
+            maturity: None,
+        }
+    } else {
+        load_loader_versions(&game_version, &loader_type)?
+            .into_iter()
+            .find(|candidate| {
+                candidate.name.eq_ignore_ascii_case(&info.loader_version)
+                    || candidate
+                        .name
+                        .ends_with(&format!("-{}", info.loader_version))
+            })
+            .ok_or_else(|| t("repair.error.no_loader_build").to_owned())?
+    };
+    let modpack = additional.get("modpack");
+    let memory_mb = modpack
+        .and_then(|modpack| modpack.get("memory"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value >= 512)
+        .unwrap_or(4096);
+    Ok(CreateSpec {
+        name: version_id.to_owned(),
+        loader_type,
+        game_version,
+        loader_version,
+        use_launcher_memory: modpack
+            .and_then(|modpack| modpack.get("modpackMemory"))
+            .and_then(Value::as_bool)
+            != Some(true),
+        memory_mb,
+        tl_skin_cape: additional.get("skinVersion").and_then(Value::as_bool) == Some(true)
+            || additional
+                .get("activateSkinCapeForUserVersion")
+                .and_then(Value::as_bool)
+                == Some(true),
+    })
+}
+
+fn ensure_modpack_version_metadata(additional: &mut Value, version_id: &str, spec: &CreateSpec) {
+    if !additional.get("modpack").is_some_and(Value::is_object) {
+        additional["modpack"] = json!({});
+    }
+    additional["modpack"]["name"] = Value::String(version_id.to_owned());
+    if !additional["modpack"]
+        .get("version")
+        .is_some_and(Value::is_object)
+    {
+        additional["modpack"]["version"] = json!({"mods": []});
+    }
+    let pack_version = &mut additional["modpack"]["version"];
+    pack_version["gameVersionDTO"] = json!({
+        "id": spec.game_version.id,
+        "name": spec.game_version.name
+    });
+    pack_version["minecraftVersionTypes"] = json!([{
+        "id": spec.loader_type.id,
+        "name": spec.loader_type.name.to_lowercase()
+    }]);
+    pack_version["minecraftVersionName"] = json!({
+        "id": spec.loader_version.id,
+        "name": spec.loader_version.name
+    });
+    if !pack_version.get("mods").is_some_and(Value::is_array) {
+        pack_version["mods"] = Value::Array(Vec::new());
+    }
+}
+
 pub fn set_tl_skin_cape(
     minecraft_dir: &Path,
     version_id: &str,
@@ -920,24 +1424,28 @@ fn set_tl_skin_cape_in_pack_dir(version_dir: &Path, enabled: bool) -> Result<(),
     let additional_path = version_dir.join("TLauncherAdditional.json");
     let mut additional: Value = read_json_file(&additional_path)?;
     let original_additional = additional.clone();
-    let pack_version = additional
+    let version_id = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| validate_pack_name(name).is_ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            version_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| t("repair.error.no_modpack_metadata").to_owned())?;
+    let minecraft_dir = version_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| t("repair.error.no_modpack_metadata").to_owned())?;
+    let spec = resolve_pack_spec(minecraft_dir, &version_id, &additional)?;
+    let old_entries: Vec<Value> = additional
         .get("modpack")
         .and_then(|modpack| modpack.get("version"))
-        .ok_or_else(|| t("repair.error.no_loader_version_metadata").to_owned())?;
-    let game_version_id = pack_version
-        .get("gameVersionDTO")
-        .and_then(|version| version.get("id"))
-        .and_then(Value::as_u64)
-        .ok_or_else(|| t("repair.error.no_game_version").to_owned())?;
-    let loader_type_id = pack_version
-        .get("minecraftVersionTypes")
-        .and_then(Value::as_array)
-        .and_then(|types| types.first())
-        .and_then(|loader| loader.get("id"))
-        .and_then(Value::as_u64)
-        .ok_or_else(|| t("repair.error.no_loader_type").to_owned())?;
-    let old_entries: Vec<Value> = pack_version
-        .get("mods")
+        .and_then(|version| version.get("mods"))
         .and_then(Value::as_array)
         .map(|mods| {
             mods.iter()
@@ -946,6 +1454,9 @@ fn set_tl_skin_cape_in_pack_dir(version_dir: &Path, enabled: bool) -> Result<(),
                 .collect()
         })
         .unwrap_or_default();
+    ensure_modpack_version_metadata(&mut additional, &version_id, &spec);
+    let game_version_id = spec.game_version.id;
+    let loader_type_id = spec.loader_type.id;
 
     if loader_type_id == 0 {
         return set_vanilla_skin_cape(version_dir, &additional_path, &mut additional, enabled);
@@ -3028,6 +3539,138 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incomplete_tlauncher_metadata_falls_back_to_forge_coordinates() {
+        let version = json!({
+            "id": "1.20.1-prp",
+            "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            "libraries": [{"name": "net.minecraftforge:fmlloader:1.20.1-47.4.32"}]
+        });
+        let additional = json!({"modpack": {"memory": 4096}});
+
+        let info = modpack_version_info("1.20.1-prp", &version, &additional);
+
+        assert_eq!(info.game_version, "1.20.1");
+        assert_eq!(info.loader, "Forge");
+        assert_eq!(info.loader_version, "47.4.32");
+    }
+
+    #[test]
+    fn missing_tlauncher_loader_metadata_can_be_rebuilt_without_losing_settings() {
+        let mut additional = json!({
+            "modpack": {"memory": 6144, "modpackMemory": true},
+            "customField": "keep"
+        });
+        let spec = CreateSpec {
+            name: "1.20.1-prp".to_owned(),
+            loader_type: LoaderType {
+                id: 1,
+                name: "Forge".to_owned(),
+            },
+            game_version: GameVersion {
+                id: 46,
+                name: "1.20.1".to_owned(),
+            },
+            loader_version: LoaderVersion {
+                id: 4462,
+                name: "47.4.32".to_owned(),
+                maturity: None,
+            },
+            use_launcher_memory: false,
+            memory_mb: 6144,
+            tl_skin_cape: false,
+        };
+
+        ensure_modpack_version_metadata(&mut additional, "1.20.1-prp", &spec);
+
+        assert_eq!(additional["modpack"]["name"], "1.20.1-prp");
+        assert_eq!(additional["modpack"]["memory"], 6144);
+        assert_eq!(additional["modpack"]["modpackMemory"], true);
+        assert_eq!(
+            additional["modpack"]["version"]["gameVersionDTO"]["name"],
+            "1.20.1"
+        );
+        assert_eq!(
+            additional["modpack"]["version"]["minecraftVersionTypes"][0]["id"],
+            1
+        );
+        assert_eq!(additional["customField"], "keep");
+    }
+
+    #[test]
+    fn loader_update_replaces_only_core_files_and_preserves_user_mods() {
+        let root =
+            std::env::temp_dir().join(format!("prplauncher-update-success-{}", unique_suffix()));
+        let stage = root.join("stage");
+        let target = root.join("target");
+        std::fs::create_dir_all(stage.join("natives")).unwrap();
+        std::fs::create_dir_all(target.join("natives")).unwrap();
+        std::fs::create_dir_all(target.join("mods")).unwrap();
+        std::fs::write(stage.join("pack.json"), b"new metadata").unwrap();
+        std::fs::write(stage.join("natives/new.dll"), b"new native").unwrap();
+        std::fs::write(target.join("pack.json"), b"old metadata").unwrap();
+        std::fs::write(target.join("natives/old.dll"), b"old native").unwrap();
+        std::fs::write(target.join("mods/keep.jar"), b"user mod").unwrap();
+        let replacements = [
+            (PathBuf::from("pack.json"), PathBuf::from("pack.json")),
+            (PathBuf::from("natives"), PathBuf::from("natives")),
+        ];
+
+        replace_profile_files_transactionally(&stage, &target, &replacements).unwrap();
+
+        assert_eq!(
+            std::fs::read(target.join("pack.json")).unwrap(),
+            b"new metadata"
+        );
+        assert_eq!(
+            std::fs::read(target.join("natives/new.dll")).unwrap(),
+            b"new native"
+        );
+        assert!(!target.join("natives/old.dll").exists());
+        assert_eq!(
+            std::fs::read(target.join("mods/keep.jar")).unwrap(),
+            b"user mod"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loader_update_rolls_back_on_missing_stage_file() {
+        let root =
+            std::env::temp_dir().join(format!("prplauncher-update-test-{}", unique_suffix()));
+        let stage = root.join("stage");
+        let target = root.join("target");
+        std::fs::create_dir_all(stage.join("natives")).unwrap();
+        std::fs::create_dir_all(target.join("natives")).unwrap();
+        std::fs::create_dir_all(target.join("mods")).unwrap();
+        std::fs::write(stage.join("pack.json"), b"new metadata").unwrap();
+        std::fs::write(stage.join("natives/new.dll"), b"new native").unwrap();
+        std::fs::write(target.join("pack.json"), b"old metadata").unwrap();
+        std::fs::write(target.join("natives/old.dll"), b"old native").unwrap();
+        std::fs::write(target.join("mods/keep.jar"), b"user mod").unwrap();
+        let replacements = [
+            (PathBuf::from("pack.json"), PathBuf::from("pack.json")),
+            (PathBuf::from("missing.jar"), PathBuf::from("pack.jar")),
+            (PathBuf::from("natives"), PathBuf::from("natives")),
+        ];
+
+        assert!(replace_profile_files_transactionally(&stage, &target, &replacements).is_err());
+
+        assert_eq!(
+            std::fs::read(target.join("pack.json")).unwrap(),
+            b"old metadata"
+        );
+        assert_eq!(
+            std::fs::read(target.join("natives/old.dll")).unwrap(),
+            b"old native"
+        );
+        assert_eq!(
+            std::fs::read(target.join("mods/keep.jar")).unwrap(),
+            b"user mod"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn generated_tlauncher_metadata_marks_profile_as_modpack() {
         let spec = CreateSpec {
             name: "1.20.1-prp".to_owned(),
@@ -3144,6 +3787,39 @@ mod tests {
         assert_eq!(version["arguments"]["game"].as_array().unwrap().len(), 1);
         assert!(additional.get(VANILLA_SKIN_MARKER).is_none());
         assert_eq!(additional["activateSkinCapeForUserVersion"], false);
+    }
+
+    #[test]
+    fn vanilla_skin_descriptor_without_arguments_uses_the_tlauncher_tweaker() {
+        let mut version = json!({
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [],
+            "arguments": {"game": [], "jvm": []}
+        });
+        let mut additional = json!({});
+        let descriptor = json!({
+            "name": "org.tlauncher:tl_skin_cape_1.16.5:1.39",
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "artifact": {
+                "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size": 1,
+                "path": "org/tlauncher/tl_skin_cape_1.16.5/1.39/tl_skin_cape_1.16.5-1.39.jar",
+                "url": "http://res.tlauncher.org/unb/libraries/org/tlauncher/tl_skin_cape_1.16.5/1.39/tl_skin_cape_1.16.5-1.39.jar"
+            },
+            "requires": []
+        });
+
+        apply_vanilla_skin_descriptor(&mut version, &mut additional, &descriptor).unwrap();
+
+        assert_eq!(version["mainClass"], "net.minecraft.launchwrapper.Launch");
+        assert_eq!(
+            version["arguments"]["game"][0]["values"],
+            json!(["--tweakClass", "org.tlauncher.tweaker.Tweaker"])
+        );
+        assert_eq!(
+            additional[VANILLA_SKIN_MARKER]["addedGameArguments"],
+            json!([{"values": ["--tweakClass", "org.tlauncher.tweaker.Tweaker"]}])
+        );
     }
 
     #[test]

@@ -73,6 +73,10 @@ enum AppEvent {
         previous_id: String,
         result: Result<String, String>,
     },
+    PackLoaderVersionsLoaded {
+        version_id: String,
+        result: Result<Vec<LoaderVersion>, String>,
+    },
     ElyAuthFinished(Result<ElyLoginResult, String>),
     ElyRefreshFinished {
         account_id: String,
@@ -152,6 +156,13 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
 struct PackSettingsDraft {
     version_id: String,
     name: String,
+    version_info: versions::ModpackVersionInfo,
+    loader_versions: Vec<LoaderVersion>,
+    selected_loader_version: usize,
+    loader_versions_loading: bool,
+    loader_versions_checked: bool,
+    update_loader: bool,
+    loader_versions_error: Option<String>,
     launch: PackLaunchSettings,
 }
 
@@ -624,12 +635,45 @@ impl LauncherApp {
             self.status = Some((t("status.cannot_edit_pack_busy").to_owned(), true));
             return;
         }
+        let version_info =
+            versions::inspect_modpack_version(&self.settings.minecraft_dir, &version_id)
+                .unwrap_or_default();
         self.pack_settings_draft = Some(PackSettingsDraft {
             name: version_id.clone(),
+            version_info,
+            loader_versions: Vec::new(),
+            selected_loader_version: 0,
+            loader_versions_loading: false,
+            loader_versions_checked: false,
+            update_loader: false,
+            loader_versions_error: None,
             launch: launcher::load_pack_launch_settings(&self.settings.minecraft_dir, &version_id),
             version_id,
         });
         self.pack_settings_open = true;
+    }
+
+    fn check_pack_loader_versions(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.pack_settings_draft.as_mut() else {
+            return;
+        };
+        if draft.loader_versions_loading
+            || (draft.loader_versions_checked && draft.loader_versions_error.is_none())
+        {
+            return;
+        }
+        draft.loader_versions_checked = false;
+        let version_id = draft.version_id.clone();
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        draft.loader_versions_loading = true;
+        draft.loader_versions_error = None;
+        thread::spawn(move || {
+            let result = versions::load_pack_loader_versions(&minecraft_dir, &version_id);
+            let _ = sender.send(AppEvent::PackLoaderVersionsLoaded { version_id, result });
+            let _ = ctx.request_repaint();
+        });
     }
 
     fn save_pack_settings(&mut self, ctx: &egui::Context) {
@@ -647,22 +691,44 @@ impl LauncherApp {
         let previous_id = draft.version_id;
         let new_id = draft.name.trim().to_owned();
         let requested_settings = draft.launch;
+        let update_loader_id = draft
+            .update_loader
+            .then(|| draft.loader_versions.get(draft.selected_loader_version))
+            .flatten()
+            .filter(|candidate| candidate.name != draft.version_info.loader_version)
+            .map(|candidate| candidate.id);
         let minecraft_dir = self.settings.minecraft_dir.clone();
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         self.pack_settings_busy = true;
+        self.install_progress = None;
         self.status = Some((t("status.saving_pack_settings").to_owned(), false));
         thread::spawn(move || {
             let result = (|| {
-                let current = launcher::load_pack_launch_settings(&minecraft_dir, &previous_id);
-                let vanilla_needs_setup = requested_settings.tl_skin_cape
-                    && versions::vanilla_tl_skin_cape_needs_setup(&minecraft_dir, &previous_id);
-                if current.tl_skin_cape != requested_settings.tl_skin_cape || vanilla_needs_setup {
-                    versions::set_tl_skin_cape(
+                if let Some(loader_version_id) = update_loader_id {
+                    versions::update_modpack_loader(
                         &minecraft_dir,
                         &previous_id,
-                        requested_settings.tl_skin_cape,
+                        loader_version_id,
+                        &requested_settings,
+                        |progress| {
+                            let _ = sender.send(AppEvent::InstallProgress(progress));
+                            let _ = ctx.request_repaint();
+                        },
                     )?;
+                } else {
+                    let current = launcher::load_pack_launch_settings(&minecraft_dir, &previous_id);
+                    let vanilla_needs_setup = requested_settings.tl_skin_cape
+                        && versions::vanilla_tl_skin_cape_needs_setup(&minecraft_dir, &previous_id);
+                    if current.tl_skin_cape != requested_settings.tl_skin_cape
+                        || vanilla_needs_setup
+                    {
+                        versions::set_tl_skin_cape(
+                            &minecraft_dir,
+                            &previous_id,
+                            requested_settings.tl_skin_cape,
+                        )?;
+                    }
                 }
                 launcher::save_pack_launch_settings(
                     &minecraft_dir,
@@ -1006,6 +1072,7 @@ impl LauncherApp {
                     result,
                 } => {
                     self.pack_settings_busy = false;
+                    self.install_progress = None;
                     match result {
                         Ok(version_id) => {
                             if self.settings.selected_modpack == previous_id {
@@ -1019,6 +1086,23 @@ impl LauncherApp {
                         Err(error) => {
                             self.status = Some((error.clone(), true));
                             self.push_console(error, true);
+                        }
+                    }
+                }
+                AppEvent::PackLoaderVersionsLoaded { version_id, result } => {
+                    if let Some(draft) = self
+                        .pack_settings_draft
+                        .as_mut()
+                        .filter(|draft| draft.version_id == version_id)
+                    {
+                        draft.loader_versions_loading = false;
+                        draft.loader_versions_checked = true;
+                        match result {
+                            Ok(loader_versions) => {
+                                draft.selected_loader_version = 0;
+                                draft.loader_versions = loader_versions;
+                            }
+                            Err(error) => draft.loader_versions_error = Some(error),
                         }
                     }
                 }
@@ -2321,14 +2405,114 @@ impl LauncherApp {
                 let mut save = false;
                 let mut cancel = false;
                 let mut delete = false;
+                let mut check_loader_versions = false;
                 let Some(draft) = self.pack_settings_draft.as_mut() else {
-                    return (save, cancel, delete);
+                    return (save, cancel, delete, check_loader_versions);
                 };
                 egui::ScrollArea::vertical()
                     .max_height(350.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.heading(tf!("pack.settings.title", pack = pack_name));
+                        ui.separator();
+                        ui.heading(t("pack.settings.version_info"));
+                        ui.label(tf!(
+                            "pack.settings.game_version",
+                            version = if draft.version_info.game_version.is_empty() {
+                                t("common.unknown")
+                            } else {
+                                &draft.version_info.game_version
+                            }
+                        ));
+                        ui.label(tf!(
+                            "pack.settings.loader",
+                            loader = if draft.version_info.loader.is_empty() {
+                                t("common.unknown")
+                            } else {
+                                &draft.version_info.loader
+                            }
+                        ));
+                        ui.label(tf!(
+                            "pack.settings.loader_version",
+                            version = if draft.version_info.loader_version.is_empty() {
+                                t("common.unknown")
+                            } else {
+                                &draft.version_info.loader_version
+                            }
+                        ));
+                        if draft.version_info.loader.eq_ignore_ascii_case("vanilla") {
+                            ui.label(
+                                RichText::new(t("pack.settings.vanilla_loader_no_updates"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        } else if !draft.loader_versions_checked {
+                            if draft.loader_versions_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t("create.loading_loader_versions"));
+                                });
+                            } else if dialog_button(
+                                ui,
+                                t("pack.settings.check_loader_updates"),
+                                Color32::from_rgb(34, 103, 126),
+                            ) {
+                                check_loader_versions = true;
+                            }
+                        } else if let Some(error) = &draft.loader_versions_error {
+                            ui.colored_label(Color32::DARK_RED, error);
+                            if dialog_button(
+                                ui,
+                                t("pack.settings.check_loader_updates"),
+                                Color32::from_rgb(34, 103, 126),
+                            ) {
+                                check_loader_versions = true;
+                            }
+                        } else if draft.loader_versions.is_empty() {
+                            ui.label(t("pack.settings.no_loader_versions"));
+                        } else {
+                            ui.label(t("pack.settings.available_loader_version"));
+                            let selected_text = draft
+                                .loader_versions
+                                .get(draft.selected_loader_version)
+                                .map(|version| version.name.as_str())
+                                .unwrap_or_else(|| t("common.unknown"));
+                            egui::ComboBox::from_id_salt("pack-loader-version")
+                                .selected_text(selected_text)
+                                .show_ui(ui, |ui| {
+                                    for (index, version) in draft.loader_versions.iter().enumerate()
+                                    {
+                                        ui.selectable_value(
+                                            &mut draft.selected_loader_version,
+                                            index,
+                                            &version.name,
+                                        );
+                                    }
+                                });
+                            let selected_is_different = draft
+                                .loader_versions
+                                .get(draft.selected_loader_version)
+                                .is_some_and(|version| {
+                                    version.name != draft.version_info.loader_version
+                                });
+                            if !selected_is_different {
+                                draft.update_loader = false;
+                                ui.label(t("pack.settings.current_loader_selected"));
+                            }
+                            ui.add_enabled(
+                                selected_is_different,
+                                egui::Checkbox::new(
+                                    &mut draft.update_loader,
+                                    t("pack.settings.update_loader_on_save"),
+                                ),
+                            );
+                            if draft.update_loader && selected_is_different {
+                                ui.colored_label(
+                                    Color32::from_rgb(156, 100, 34),
+                                    t("pack.settings.update_loader_warning"),
+                                );
+                            }
+                        }
                         ui.separator();
                         ui.heading(t("pack.settings.name"));
                         ui.add_sized(
@@ -2378,7 +2562,21 @@ impl LauncherApp {
                         }
                         if self.pack_settings_busy {
                             ui.add_space(6.0);
-                            ui.label(t("status.saving_pack_settings"));
+                            if let Some(progress) = &self.install_progress {
+                                ui.label(format!(
+                                    "{} · {}/{} · {}",
+                                    progress.stage,
+                                    progress.completed,
+                                    progress.total,
+                                    progress.detail
+                                ));
+                                ui.add(
+                                    egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
+                                        .show_percentage(),
+                                );
+                            } else {
+                                ui.label(t("status.saving_pack_settings"));
+                            }
                         }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2401,10 +2599,10 @@ impl LauncherApp {
                             }
                         });
                     });
-                (save, cancel, delete)
+                (save, cancel, delete, check_loader_versions)
             });
         let close = modal.should_close();
-        let (save, cancel, delete) = modal.inner;
+        let (save, cancel, delete, check_loader_versions) = modal.inner;
         if delete && !self.pack_settings_busy {
             if let Some(draft) = self.pack_settings_draft.as_ref() {
                 self.delete_pack_pending = Some(draft.version_id.clone());
@@ -2414,6 +2612,9 @@ impl LauncherApp {
         } else if (close || cancel) && !self.pack_settings_busy {
             self.pack_settings_open = false;
             self.pack_settings_draft = None;
+        }
+        if check_loader_versions {
+            self.check_pack_loader_versions(ctx);
         }
         if save {
             self.save_pack_settings(ctx);

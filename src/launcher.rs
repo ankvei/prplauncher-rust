@@ -771,7 +771,10 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
         return Err(t("launch.error.memory_too_low").to_owned());
     }
 
-    let classpath = build_classpath(minecraft_dir, &version)?;
+    let classpath = build_classpath(minecraft_dir, &version)?
+        .iter()
+        .map(|path| path_without_windows_extended_prefix(path))
+        .collect::<Vec<_>>();
     let natives_dir = version_dir.join("natives");
     if !natives_dir.is_dir() {
         return Err(tf!(
@@ -800,21 +803,27 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
         return Err(tf!("launch.error.missing_assets", count = missing_assets));
     }
     let auth = load_auth(settings)?;
-    let game_dir = version_dir
-        .canonicalize()
-        .map_err(|error| tf!("launch.error.open_pack_folder", error = error))?;
-    let assets_dir = minecraft_dir
-        .join("assets")
-        .canonicalize()
-        .map_err(|error| tf!("launch.error.open_assets_folder", error = error))?;
-    let natives_dir = natives_dir
-        .canonicalize()
-        .map_err(|error| tf!("launch.error.open_natives_folder", error = error))?;
+    let game_dir = path_without_windows_extended_prefix(
+        &version_dir
+            .canonicalize()
+            .map_err(|error| tf!("launch.error.open_pack_folder", error = error))?,
+    );
+    let assets_dir = path_without_windows_extended_prefix(
+        &minecraft_dir
+            .join("assets")
+            .canonicalize()
+            .map_err(|error| tf!("launch.error.open_assets_folder", error = error))?,
+    );
+    let natives_dir = path_without_windows_extended_prefix(
+        &natives_dir
+            .canonicalize()
+            .map_err(|error| tf!("launch.error.open_natives_folder", error = error))?,
+    );
     let classpath_string = std::env::join_paths(&classpath)
         .map_err(|error| tf!("launch.error.build_classpath", error = error))?
         .to_string_lossy()
         .into_owned();
-    let library_dir = minecraft_dir.join("libraries");
+    let library_dir = path_without_windows_extended_prefix(&minecraft_dir.join("libraries"));
     let resolution_width = settings.width.to_string();
     let resolution_height = settings.height.to_string();
     let modpack_memory = version_dir
@@ -874,7 +883,8 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     java_args.push(memory);
     replace_all(&mut java_args, &substitutions);
     if let Some(agent) = &auth.java_agent {
-        let agent = path_to_str(agent)?;
+        let agent = path_without_windows_extended_prefix(agent);
+        let agent = path_to_str(&agent)?;
         java_args.push(format!("-javaagent:{agent}=ely.by"));
     }
     let mut game_args = select_arguments(&version.arguments.game, &features)?;
@@ -1137,7 +1147,7 @@ pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Re
 
         const FO_DELETE: u32 = 3;
         const FOF_ALLOWUNDO: u16 = 0x0040;
-        let shell_source = path_for_shell_operation(&source);
+        let shell_source = path_without_windows_extended_prefix(&source);
         let mut source_wide: Vec<u16> = shell_source.as_os_str().encode_wide().collect();
         source_wide.extend([0, 0]);
         let mut operation = ShellFileOperation {
@@ -1171,8 +1181,7 @@ pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Re
     }
 }
 
-#[cfg(windows)]
-fn path_for_shell_operation(path: &Path) -> PathBuf {
+fn path_without_windows_extended_prefix(path: &Path) -> PathBuf {
     let path_text = path.to_string_lossy();
     if let Some(unc_path) = path_text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc_path}"))
@@ -1528,6 +1537,22 @@ mod tests {
             "prplauncher-profile-test-{}-{stamp}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn java_paths_strip_windows_extended_dos_prefix() {
+        assert_eq!(
+            path_without_windows_extended_prefix(Path::new(r"\\?\C:\Games\.minecraft")),
+            PathBuf::from(r"C:\Games\.minecraft")
+        );
+    }
+
+    #[test]
+    fn java_paths_convert_windows_extended_unc_prefix() {
+        assert_eq!(
+            path_without_windows_extended_prefix(Path::new(r"\\?\UNC\server\share\minecraft")),
+            PathBuf::from(r"\\server\share\minecraft")
+        );
     }
 
     #[test]

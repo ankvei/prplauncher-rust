@@ -50,7 +50,7 @@ Pass these through `.\run.ps1 <option>` or run the built `prplauncher.exe` direc
 
 - `--check` — validates the currently selected local profile and prints version, Java path, classpath entry count, asset index status, authentication source, local modpacks, and natives path.
 - `--check-version <id>` — same check for a specific profile without changing the selected modpack.
-- `--repair-check <id>` — builds a repair plan for a profile and reports the version, missing file count, and estimated download size without downloading anything.
+- `--repair-check <id>` — builds a repair plan for a profile and reports the version, missing file count, and known download-size subtotal without downloading game files. If a missing file has no size metadata, the launcher reports a conservative disk-space reservation instead of presenting the subtotal as exact.
 - `--launch` — launches the selected profile directly and waits for Minecraft to exit (returns its exit code).
 - `--launch-version <id>` — launches a specific profile directly.
 - `--catalog-check` — queries the TLauncher catalog and prints available loaders, Minecraft version counts, and the latest compatible loader build for the first version of each loader.
@@ -76,10 +76,10 @@ Translations live in `src/lang/*.json` (`ru.json` and `en.json` currently) and a
 ## Project layout
 
 - `src/main.rs` — entry point and command-line handling.
-- `src/ui.rs` — `egui` interface, detachable Settings/Create windows, dialogs, and application state.
-- `src/launcher.rs` — settings, workspace initialization, modpack discovery, authentication, launch arguments (including `options.txt` language), and Recycle Bin removal.
+- `src/ui.rs` — application state and main-window behavior; `src/ui/components.rs` contains shared controls, and `src/ui/windows.rs` contains detachable-window views.
+- `src/launcher.rs` — launcher types and modpack-management entry points; `src/launcher/accounts.rs` handles settings and local profiles, and `src/launcher/launch.rs` handles game planning and launch.
 - `src/ely.rs` — ely.by authentication, account storage, session refresh/invalidation, authlib-injector download/verification, skin cache/preview, and the loopback cached-skin service.
-- `src/versions.rs` — catalog loading, modpack creation, download verification, and repair planning/execution.
+- `src/versions.rs` — shared version/install types and download support; `src/versions/catalog.rs` handles catalogs, `src/versions/install.rs` handles profile creation, and `src/versions/repair.rs` handles dependency planning and repair.
 - `src/lang/mod.rs`, `src/lang/*.json` — localization runtime and translation files.
 - `build.rs`, `prplauncher.rc` — build script (language table and Windows icon embedding).
 - `run.ps1` — development build-and-run helper for PowerShell.

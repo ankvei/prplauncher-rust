@@ -1,9 +1,10 @@
 use crate::ely;
 use crate::lang::{self, t, tf};
+use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
+use sha1::Sha1;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -248,6 +249,7 @@ struct AssetIndexFile {
 #[derive(Debug, Deserialize)]
 struct AssetObject {
     hash: String,
+    size: Option<u64>,
 }
 
 pub fn load_settings() -> LauncherSettings {
@@ -644,13 +646,11 @@ pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreePr
 }
 
 fn offline_uuid(username: &str) -> String {
-    let mut digest = Sha1::new();
+    let mut digest = Md5::new();
     digest.update(b"OfflinePlayer:");
     digest.update(username.as_bytes());
-    let hash = digest.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&hash[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    let mut bytes: [u8; 16] = digest.finalize().into();
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -846,7 +846,10 @@ fn build_plan_with_offline_skin(
         .map(|path| path_without_windows_extended_prefix(path))
         .collect::<Vec<_>>();
     let natives_dir = version_dir.join("natives");
-    if !natives_dir.is_dir() {
+    if !natives_dir.is_dir()
+        || crate::versions::missing_profile_native_files(minecraft_dir, &settings.selected_modpack)?
+            > 0
+    {
         return Err(tf!(
             "launch.error.natives_missing",
             path = natives_dir.display()
@@ -1729,18 +1732,51 @@ fn split_arguments(input: &str) -> Vec<String> {
 }
 
 fn count_missing_assets(minecraft_dir: &Path, index: &AssetIndexFile) -> usize {
-    index
-        .objects
-        .values()
-        .filter(|asset| {
-            let prefix = asset.hash.get(0..2).unwrap_or_default();
-            !minecraft_dir
+    let mut unique_assets = HashMap::<&str, Option<u64>>::new();
+    for asset in index.objects.values() {
+        unique_assets.entry(&asset.hash).or_insert(asset.size);
+    }
+
+    unique_assets
+        .into_iter()
+        .filter(|(hash, size)| {
+            if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return true;
+            }
+            let path = minecraft_dir
                 .join("assets/objects")
-                .join(prefix)
-                .join(&asset.hash)
-                .is_file()
+                .join(&hash[..2])
+                .join(hash);
+            !asset_file_matches(&path, hash, *size)
         })
         .count()
+}
+
+fn asset_file_matches(path: &Path, expected_hash: &str, expected_size: Option<u64>) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || expected_size.is_some_and(|size| metadata.len() != size) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(_) => return false,
+        }
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .eq_ignore_ascii_case(expected_hash)
 }
 
 fn path_to_str(path: &Path) -> Result<&str, String> {
@@ -2044,6 +2080,11 @@ mod tests {
     }
 
     #[test]
+    fn offline_uuid_matches_minecraft_name_uuid_algorithm() {
+        assert_eq!(offline_uuid("Notch"), "b50ad385829d3141a2167e7d7539ba7f");
+    }
+
+    #[test]
     fn offline_nickname_works_without_any_tlauncher_profile() {
         let directory = temp_directory();
         std::fs::create_dir_all(&directory).unwrap();
@@ -2202,9 +2243,40 @@ mod tests {
                 "missing".to_owned(),
                 AssetObject {
                     hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    size: None,
                 },
             )]),
         };
+        assert_eq!(count_missing_assets(&directory, &index), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn corrupt_asset_with_the_expected_size_is_reported_as_missing() {
+        let directory = temp_directory();
+        let mut hasher = Sha1::new();
+        hasher.update(b"good");
+        let hash = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let asset_path = directory
+            .join("assets/objects")
+            .join(&hash[..2])
+            .join(&hash);
+        std::fs::create_dir_all(asset_path.parent().unwrap()).unwrap();
+        std::fs::write(&asset_path, b"evil").unwrap();
+        let index = AssetIndexFile {
+            objects: HashMap::from([(
+                "test".to_owned(),
+                AssetObject {
+                    hash,
+                    size: Some(4),
+                },
+            )]),
+        };
+
         assert_eq!(count_missing_assets(&directory, &index), 1);
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -265,9 +265,12 @@ fn fetch_optifine_html(url: &str) -> Result<String, String> {
         .header("X-Requested-With", "XMLHttpRequest")
         .call()
         .map_err(|error| tf!("download.error.request_failed", url = url, error = error))?;
-    let html = response
+    let mut html = String::new();
+    response
         .body_mut()
-        .read_to_string()
+        .as_reader()
+        .take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_string(&mut html)
         .map_err(|error| tf!("download.error.read_response", url = url, error = error))?;
     if html.len() > MAX_JSON_BYTES {
         return Err(tf!("download.error.metadata_response_too_large", url = url));
@@ -2722,6 +2725,62 @@ fn tl_skin_mod_file_path(entry: &Value) -> Option<PathBuf> {
         .then_some(path)
 }
 
+pub fn missing_profile_native_files(
+    minecraft_dir: &Path,
+    version_id: &str,
+) -> Result<usize, String> {
+    validate_pack_name(version_id)?;
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let metadata_path = version_dir.join(format!("{version_id}.json"));
+    let metadata: Value = read_json_file(&metadata_path)?;
+    let libraries = metadata
+        .get("libraries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| t("repair.error.local_no_library_list").to_owned())?;
+    let libraries_dir = minecraft_dir.join("libraries");
+    let mut extractions = Vec::new();
+    let mut seen = HashSet::new();
+    for library in libraries {
+        if !library_rules_allow_windows(library) {
+            continue;
+        }
+        let name = library
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let explicit_windows_native = name.split(':').nth(3).is_some_and(|classifier| {
+            classifier.contains("natives-windows")
+                && !classifier.contains("arm64")
+                && !classifier.contains("aarch64")
+        });
+        let has_windows_native_mapping = library
+            .get("natives")
+            .and_then(|natives| natives.get("windows"))
+            .and_then(Value::as_str)
+            .is_some();
+        if !explicit_windows_native && !has_windows_native_mapping {
+            continue;
+        }
+        let (downloads, inherited_excludes) = library_download_items(library)?;
+        for (download, extract_native, excludes) in downloads {
+            if !extract_native {
+                continue;
+            }
+            let archive = libraries_dir.join(library_relative_path(library, &download)?);
+            if seen.insert(archive.clone()) {
+                extractions.push(NativeExtraction {
+                    archive,
+                    excludes: excludes.or_else(|| inherited_excludes.clone()),
+                });
+            }
+        }
+    }
+    Ok(count_missing_native_files(
+        &extractions,
+        &version_dir.join("natives"),
+    ))
+}
+
 pub fn inspect_profile_repair(
     minecraft_dir: &Path,
     version_id: &str,
@@ -2795,13 +2854,18 @@ pub fn inspect_profile_repair(
             .unwrap_or("java-runtime-epsilon");
         plan_repair_runtime(minecraft_dir, component, &mut plan)?;
     }
-    if !plan.natives_dir.is_dir()
-        || std::fs::read_dir(&plan.natives_dir).is_ok_and(|mut entries| entries.next().is_none())
-    {
-        plan.missing_files = plan
-            .missing_files
-            .saturating_add(plan.native_extractions.len());
-    }
+    let existing_native_archives = plan
+        .native_extractions
+        .iter()
+        .filter(|extraction| extraction.archive.is_file())
+        .cloned()
+        .collect::<Vec<_>>();
+    plan.missing_files = plan
+        .missing_files
+        .saturating_add(count_missing_native_files(
+            &existing_native_archives,
+            &plan.natives_dir,
+        ));
     if plan.download_bytes > 0 {
         check_available_disk_space(
             minecraft_dir,
@@ -3041,6 +3105,52 @@ fn plan_repair_libraries(
         }
     }
     Ok(())
+}
+
+fn count_missing_native_files(extractions: &[NativeExtraction], natives_dir: &Path) -> usize {
+    let mut missing = 0;
+    let mut seen = HashSet::new();
+    for extraction in extractions {
+        let Ok(file) = File::open(&extraction.archive) else {
+            missing += 1;
+            continue;
+        };
+        let Ok(mut archive) = ZipArchive::new(file) else {
+            missing += 1;
+            continue;
+        };
+        for index in 0..archive.len() {
+            let Ok(entry) = archive.by_index(index) else {
+                missing += 1;
+                break;
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(relative) = entry.enclosed_name() else {
+                continue;
+            };
+            let relative_string = relative.to_string_lossy().replace('\\', "/");
+            if relative_string.starts_with("META-INF/")
+                || extraction
+                    .excludes
+                    .as_ref()
+                    .is_some_and(|items| items.iter().any(|item| relative_string.starts_with(item)))
+            {
+                continue;
+            }
+            let destination = natives_dir.join(relative);
+            if !seen.insert(destination.clone()) {
+                continue;
+            }
+            let present = std::fs::metadata(&destination)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.size());
+            if !present {
+                missing += 1;
+            }
+        }
+    }
+    missing
 }
 
 fn plan_repair_client(
@@ -4348,7 +4458,7 @@ fn get_bytes<F>(
 where
     F: FnMut(InstallProgress),
 {
-    if expected_size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
+    if expected_size.is_some_and(|size| size > MAX_JSON_BYTES as u64) {
         return Err(tf!("download.error.metadata_too_large", url = url));
     }
     let url = require_https_url(url)?;
@@ -4360,11 +4470,14 @@ where
         )
         .call()
         .map_err(|error| tf!("download.error.request_failed", url = url, error = error))?;
-    let bytes = response
+    let mut bytes = Vec::new();
+    response
         .body_mut()
-        .read_to_vec()
+        .as_reader()
+        .take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| tf!("download.error.read_response", url = url, error = error))?;
-    if bytes.len() > MAX_JSON_BYTES && expected_size.is_none() {
+    if bytes.len() > MAX_JSON_BYTES {
         return Err(tf!("download.error.metadata_response_too_large", url = url));
     }
     if expected_size.is_some_and(|size| bytes.len() as u64 != size) {
@@ -4389,9 +4502,12 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
         .header("User-Agent", "prplauncher/0.1.0 (Minecraft launcher)")
         .call()
         .map_err(|error| tf!("api.error.request_failed", error = error))?;
-    let body = response
+    let mut body = String::new();
+    response
         .body_mut()
-        .read_to_string()
+        .as_reader()
+        .take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_string(&mut body)
         .map_err(|error| tf!("api.error.read_response", error = error))?;
     if body.len() > MAX_JSON_BYTES {
         return Err(t("api.error.response_too_large").to_owned());
@@ -4548,6 +4664,7 @@ fn http_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(900)))
+            .timeout_connect(Some(Duration::from_secs(15)))
             .https_only(true)
             .build();
         config.into()
@@ -4612,6 +4729,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_detects_partially_missing_native_extractions() {
+        let root = std::env::temp_dir().join(format!(
+            "prplauncher-native-repair-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let archive_path = root.join("native.jar");
+        let natives_dir = root.join("natives");
+        fs::create_dir_all(&natives_dir).unwrap();
+        let file = File::create(&archive_path).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("first.dll", options).unwrap();
+        archive.write_all(b"first").unwrap();
+        archive.start_file("second.dll", options).unwrap();
+        archive.write_all(b"second").unwrap();
+        archive.finish().unwrap();
+        fs::write(natives_dir.join("first.dll"), b"first").unwrap();
+        let extractions = vec![NativeExtraction {
+            archive: archive_path,
+            excludes: None,
+        }];
+
+        assert_eq!(count_missing_native_files(&extractions, &natives_dir), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn incomplete_tlauncher_metadata_falls_back_to_forge_coordinates() {

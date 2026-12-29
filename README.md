@@ -1,5 +1,8 @@
 # PRP Launcher
 
+<img width="1599" height="852" alt="image" src="https://github.com/user-attachments/assets/7543f5fc-899e-4ee5-818e-a648cb49184a" />
+
+
 PRP Launcher is a lightweight desktop launcher for Minecraft on Windows, written in Rust with `eframe`/`egui`. It works with a local TLauncher-style `.minecraft` folder (default: `%APPDATA%\.minecraft`): it discovers and manages local modpacks, creates new loader profiles from Mojang and TLauncher metadata, launches the game with an offline nickname or an external session, and restores missing game files.
 
 ## Features

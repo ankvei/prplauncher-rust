@@ -112,6 +112,7 @@ pub struct LaunchTimings {
     pub preparation: Duration,
     pub asset_validation: Duration,
     pub spawn: Duration,
+    pub used_cached_ely_skin: bool,
 }
 
 struct LaunchPlan {
@@ -236,7 +237,7 @@ struct AuthContext {
     player_uuid: String,
     access_token: String,
     source: &'static str,
-    java_agent: Option<PathBuf>,
+    java_agent: Option<(PathBuf, String)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -688,8 +689,8 @@ pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
 
 pub fn spawn_game_timed(settings: &LauncherSettings) -> Result<(Child, LaunchTimings), String> {
     let preparation_started = Instant::now();
-    prepare_ely_launch(settings)?;
-    let plan = build_plan(settings)?;
+    let offline_skin_server = prepare_ely_launch(settings)?;
+    let plan = build_plan_with_offline_skin(settings, offline_skin_server.as_deref())?;
     if settings.use_launcher_language {
         apply_game_language(&plan.info.game_dir, &settings.launcher_language)?;
     }
@@ -720,6 +721,7 @@ pub fn spawn_game_timed(settings: &LauncherSettings) -> Result<(Child, LaunchTim
             preparation,
             asset_validation,
             spawn,
+            used_cached_ely_skin: offline_skin_server.is_some(),
         },
     ))
 }
@@ -768,6 +770,13 @@ fn spawn_console_reader<R: Read + Send + 'static>(reader: R, is_error: bool) -> 
 }
 
 fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
+    build_plan_with_offline_skin(settings, None)
+}
+
+fn build_plan_with_offline_skin(
+    settings: &LauncherSettings,
+    offline_skin_server: Option<&str>,
+) -> Result<LaunchPlan, String> {
     if !cfg!(target_os = "windows") {
         return Err(t("launch.error.only_windows").to_owned());
     }
@@ -863,7 +872,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     if missing_assets > 0 {
         return Err(tf!("launch.error.missing_assets", count = missing_assets));
     }
-    let auth = load_auth(settings)?;
+    let auth = load_auth(settings, offline_skin_server)?;
     let game_dir = path_without_windows_extended_prefix(
         &version_dir
             .canonicalize()
@@ -936,10 +945,10 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     java_args.retain(|argument| !argument.starts_with("-Xmx"));
     java_args.push(memory);
     replace_all(&mut java_args, &substitutions);
-    if let Some(agent) = &auth.java_agent {
+    if let Some((agent, server)) = &auth.java_agent {
         let agent = path_without_windows_extended_prefix(agent);
         let agent = path_to_str(&agent)?;
-        java_args.push(format!("-javaagent:{agent}=ely.by"));
+        java_args.push(format!("-javaagent:{agent}={server}"));
     }
     let mut game_args = select_arguments(&version.arguments.game, &features)?;
     replace_all(&mut game_args, &substitutions);
@@ -1292,26 +1301,43 @@ fn env_auth_values() -> Result<Option<(String, String, String)>, String> {
     Ok(None)
 }
 
-fn prepare_ely_launch(settings: &LauncherSettings) -> Result<(), String> {
+fn prepare_ely_launch(settings: &LauncherSettings) -> Result<Option<String>, String> {
     if env_auth_values()?.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(active_id) = settings.active_ely_account.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     let mut accounts = ely::load_accounts()?;
     let index = accounts
         .iter()
         .position(|account| account.id == active_id)
         .ok_or_else(|| t("ely.error.account_missing").to_owned())?;
-    let refreshed = ely::refresh_account(&accounts[index])?;
-    accounts[index] = refreshed;
-    ely::save_accounts(&accounts)?;
-    ely::ensure_authlib_injector()?;
-    Ok(())
+    let account = accounts[index].clone();
+    match ely::refresh_account(&account) {
+        Ok(refreshed) => {
+            accounts[index] = refreshed;
+            ely::save_accounts(&accounts)?;
+            ely::ensure_authlib_injector()?;
+            Ok(None)
+        }
+        Err(refresh_error) => {
+            if !ely::has_valid_authlib_injector() {
+                return Err(refresh_error);
+            }
+            let Some(skin) = ely::load_cached_skin(&account.id) else {
+                return Err(refresh_error);
+            };
+            let server = ely::start_cached_skin_service(&account.id, &account.username, &skin)?;
+            Ok(Some(server))
+        }
+    }
 }
 
-fn load_auth(settings: &LauncherSettings) -> Result<AuthContext, String> {
+fn load_auth(
+    settings: &LauncherSettings,
+    offline_skin_server: Option<&str>,
+) -> Result<AuthContext, String> {
     if let Some((player_name, player_uuid, access_token)) = env_auth_values()? {
         return Ok(AuthContext {
             player_name,
@@ -1330,8 +1356,15 @@ fn load_auth(settings: &LauncherSettings) -> Result<AuthContext, String> {
             player_name: account.username,
             player_uuid: account.id,
             access_token: account.access_token,
-            source: t("launch.auth_source_ely"),
-            java_agent: Some(ely::injector_path()),
+            source: if offline_skin_server.is_some() {
+                t("launch.auth_source_ely_cached")
+            } else {
+                t("launch.auth_source_ely")
+            },
+            java_agent: Some((
+                ely::injector_path(),
+                offline_skin_server.unwrap_or("ely.by").to_owned(),
+            )),
         });
     }
     let profile = load_free_profile(&settings.minecraft_dir)?;

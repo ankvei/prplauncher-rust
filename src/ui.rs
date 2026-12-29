@@ -441,7 +441,6 @@ impl LauncherApp {
             if let Ok(preview) = ely::compose_skin_preview(&bytes) {
                 self.set_skin_texture(ctx, account_id, &preview);
                 self.skin_errors.remove(account_id);
-                return;
             }
         }
         self.skin_loading.insert(account_id.to_owned());
@@ -870,10 +869,9 @@ impl LauncherApp {
         self.catalog_loading = true;
         self.catalog_error = None;
         let sender = self.sender.clone();
-        let minecraft_dir = self.settings.minecraft_dir.clone();
         thread::spawn(move || {
             let result = versions::load_catalog()
-                .map(|catalog| with_optifine_profiles(with_vanilla_entry(catalog), &minecraft_dir));
+                .map(|catalog| with_optifine_installer_entry(with_vanilla_entry(catalog)));
             let _ = sender.send(AppEvent::CatalogLoaded(result));
         });
     }
@@ -900,13 +898,16 @@ impl LauncherApp {
         self.loader_versions_loading = true;
         self.loader_versions.clear();
         self.loader_versions_key = Some(key);
-        if loader.id == versions::OPTIFINE_PROFILE_LOADER_ID {
-            self.loader_versions = vec![LoaderVersion {
-                id: 0,
-                name: t("create.optifine_integrated").to_owned(),
-                maturity: None,
-            }];
-            self.loader_versions_loading = false;
+        if loader.id == versions::OPTIFINE_INSTALLER_LOADER_ID {
+            let sender = self.sender.clone();
+            thread::spawn(move || {
+                let result = versions::load_optifine_versions(&game);
+                let _ = sender.send(AppEvent::LoaderVersionsLoaded {
+                    loader_id: loader.id,
+                    game_id: game.id,
+                    result,
+                });
+            });
             return;
         }
         if loader.id == 0 {
@@ -951,16 +952,16 @@ impl LauncherApp {
             return;
         };
         let name = self.create_name.trim().to_owned();
-        let optifine_profile = if loader_type.id == versions::OPTIFINE_PROFILE_LOADER_ID {
-            let Some(profile_id) = game_version.local_profile_id.clone() else {
-                self.status = Some((t("create.optifine_profile_missing").to_owned(), true));
+        let optifine_file = if loader_type.id == versions::OPTIFINE_INSTALLER_LOADER_ID {
+            let Some(file_name) = loader_version.maturity.clone() else {
+                self.status = Some((t("create.optifine_versions_missing").to_owned(), true));
                 return;
             };
-            Some(profile_id)
+            Some(file_name)
         } else {
             None
         };
-        let pack_loader_type = if optifine_profile.is_some() {
+        let pack_loader_type = if optifine_file.is_some() {
             LoaderType {
                 id: 0,
                 name: "Vanilla".to_owned(),
@@ -968,7 +969,7 @@ impl LauncherApp {
         } else {
             loader_type
         };
-        let pack_loader_version = if optifine_profile.is_some() {
+        let pack_loader_version = if optifine_file.is_some() {
             LoaderVersion {
                 id: 0,
                 name: "Vanilla".to_owned(),
@@ -997,11 +998,11 @@ impl LauncherApp {
                 let _ = sender.send(AppEvent::InstallProgress(progress));
                 let _ = ctx.request_repaint();
             };
-            let created = if let Some(source_profile) = optifine_profile.as_deref() {
-                versions::create_optifine_modpack(
+            let created = if let Some(optifine_file) = optifine_file.as_deref() {
+                versions::create_optifine_installation(
                     &minecraft_dir,
-                    source_profile,
                     &spec,
+                    optifine_file,
                     &mut progress,
                 )
             } else {
@@ -1229,7 +1230,6 @@ impl LauncherApp {
                             self.skin_textures.remove(&account.id);
                             self.skin_errors.remove(&account.id);
                             self.skin_loading.remove(&account.id);
-                            ely::remove_cached_skin(&account.id);
                             self.request_skin(ctx, &account.id, &account.username);
                             self.settings.active_ely_account = Some(account.id.clone());
                             if save_error.is_none() {
@@ -1280,7 +1280,6 @@ impl LauncherApp {
                             self.skin_textures.remove(&account_id);
                             self.skin_errors.remove(&account_id);
                             self.skin_loading.remove(&account_id);
-                            ely::remove_cached_skin(&account_id);
                             self.request_skin(ctx, &updated.id, &updated.username);
                             if let Some(error) = save_error {
                                 self.ely_message = None;
@@ -2793,10 +2792,12 @@ impl LauncherApp {
                                         });
                                     });
                                     if catalog.loader_types.get(self.selected_loader).is_some_and(
-                                        |loader| loader.id == versions::OPTIFINE_PROFILE_LOADER_ID,
+                                        |loader| {
+                                            loader.id == versions::OPTIFINE_INSTALLER_LOADER_ID
+                                        },
                                     ) {
                                         ui.label(
-                                            RichText::new(t("create.optifine_profile_help"))
+                                            RichText::new(t("create.optifine_installer_help"))
                                                 .size(11.0)
                                                 .color(MUTED),
                                         );
@@ -3072,6 +3073,9 @@ fn wait_for_game(
     sender: Sender<AppEvent>,
     ctx: egui::Context,
 ) {
+    if timing.used_cached_ely_skin {
+        let _ = sender.send(AppEvent::Log(t("ely.offline_skin_mode").to_owned(), false));
+    }
     let _ = sender.send(AppEvent::GameStarted {
         version: settings.selected_modpack,
         preparation: timing.preparation,
@@ -3503,47 +3507,21 @@ fn with_vanilla_entry(mut catalog: Catalog) -> Catalog {
     catalog
 }
 
-fn with_optifine_profiles(mut catalog: Catalog, minecraft_dir: &std::path::Path) -> Catalog {
-    if catalog
+fn with_optifine_installer_entry(mut catalog: Catalog) -> Catalog {
+    if !catalog
         .loader_types
         .iter()
-        .any(|loader| loader.id == versions::OPTIFINE_PROFILE_LOADER_ID)
+        .any(|loader| loader.id == versions::OPTIFINE_INSTALLER_LOADER_ID)
     {
-        return catalog;
+        let vanilla_versions = catalog.game_versions.get(&0).cloned().unwrap_or_default();
+        catalog.loader_types.push(LoaderType {
+            id: versions::OPTIFINE_INSTALLER_LOADER_ID,
+            name: t("create.optifine_installer_loader").to_owned(),
+        });
+        catalog
+            .game_versions
+            .insert(versions::OPTIFINE_INSTALLER_LOADER_ID, vanilla_versions);
     }
-    let profiles = versions::discover_optifine_profiles(minecraft_dir);
-    if profiles.is_empty() {
-        return catalog;
-    }
-    let vanilla_versions = catalog.game_versions.get(&0).cloned().unwrap_or_default();
-    let games = profiles
-        .into_iter()
-        .enumerate()
-        .map(|(index, profile)| {
-            let id = vanilla_versions
-                .iter()
-                .find(|version| version.name == profile.game_version)
-                .map(|version| version.id)
-                .unwrap_or(index as u64 + 1);
-            GameVersion {
-                id,
-                name: profile.game_version,
-                local_profile_id: Some(profile.version_id.clone()),
-                local_profile_label: Some(if profile.build.is_empty() {
-                    profile.version_id
-                } else {
-                    format!("{} · {}", profile.version_id, profile.build)
-                }),
-            }
-        })
-        .collect();
-    catalog.loader_types.push(LoaderType {
-        id: versions::OPTIFINE_PROFILE_LOADER_ID,
-        name: t("create.optifine_profile_loader").to_owned(),
-    });
-    catalog
-        .game_versions
-        .insert(versions::OPTIFINE_PROFILE_LOADER_ID, games);
     catalog
 }
 

@@ -6,10 +6,12 @@ use sha2::Sha256;
 use std::collections::hash_map::RandomState;
 use std::env;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const AUTH_SERVER: &str = "https://authserver.ely.by";
@@ -32,6 +34,21 @@ pub const SKIN_PREVIEW_HEIGHT: usize = 32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+static OFFLINE_SKIN_SERVICE: OnceLock<OfflineSkinService> = OnceLock::new();
+
+#[derive(Clone)]
+struct OfflineSkinProfile {
+    id: String,
+    username: String,
+    skin_png: Arc<Vec<u8>>,
+    texture_hash: String,
+    model: &'static str,
+}
+
+struct OfflineSkinService {
+    base_url: String,
+    profile: Arc<Mutex<OfflineSkinProfile>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElyAccount {
@@ -332,9 +349,11 @@ fn post_json(path: &str, payload: &Value) -> Result<(u16, String), String> {
         .send(body)
         .map_err(|error| tf!("ely.error.network", error = error))?;
     let status = response.status().as_u16();
-    let bytes = read_limited(response.body_mut().as_reader(), MAX_AUTH_RESPONSE_BYTES, || {
-        t("ely.error.response_too_large").to_owned()
-    })?;
+    let bytes = read_limited(
+        response.body_mut().as_reader(),
+        MAX_AUTH_RESPONSE_BYTES,
+        || t("ely.error.response_too_large").to_owned(),
+    )?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok((status, text))
 }
@@ -495,7 +514,10 @@ fn normalize_skin_redirect(current: &str, location: &str) -> Result<String, Stri
     } else if location.contains("://") {
         location.to_owned()
     } else {
-        let base = current.rsplit_once('/').map(|(base, _)| base).unwrap_or(current);
+        let base = current
+            .rsplit_once('/')
+            .map(|(base, _)| base)
+            .unwrap_or(current);
         format!("{base}/{location}")
     };
     let Some((scheme, rest)) = candidate.split_once("://") else {
@@ -509,7 +531,11 @@ fn normalize_skin_redirect(current: &str, location: &str) -> Result<String, Stri
         .rsplit_once('@')
         .map(|(_, host)| host)
         .unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if host != "ely.by" && !host.ends_with(".ely.by") {
         return Err(tf!("ely.error.unsupported_redirect", url = location));
     }
@@ -542,6 +568,232 @@ pub fn cache_skin(account_id: &str, bytes: &[u8]) -> Result<(), String> {
 
 pub fn remove_cached_skin(account_id: &str) {
     let _ = std::fs::remove_file(skin_cache_path(account_id));
+}
+
+pub fn has_valid_authlib_injector() -> bool {
+    file_matches_sha256(&injector_path(), AUTH_LIB_SHA256)
+}
+
+pub fn start_cached_skin_service(
+    account_id: &str,
+    username: &str,
+    skin_png: &[u8],
+) -> Result<String, String> {
+    compose_skin_preview(skin_png)?;
+    let id = account_id.replace('-', "").to_ascii_lowercase();
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(t("ely.error.offline_skin_profile_id").to_owned());
+    }
+    let profile = OfflineSkinProfile {
+        id,
+        username: username.to_owned(),
+        skin_png: Arc::new(skin_png.to_vec()),
+        texture_hash: sha256_hex(skin_png),
+        model: offline_skin_model(skin_png),
+    };
+    if let Some(service) = OFFLINE_SKIN_SERVICE.get() {
+        *service
+            .profile
+            .lock()
+            .map_err(|_| t("ely.error.offline_skin_service").to_owned())? = profile;
+        return Ok(service.base_url.clone());
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| tf!("ely.error.offline_skin_start_failed", error = error))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| tf!("ely.error.offline_skin_start_failed", error = error))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| tf!("ely.error.offline_skin_start_failed", error = error))?;
+    let profile = Arc::new(Mutex::new(profile));
+    let thread_profile = Arc::clone(&profile);
+    thread::Builder::new()
+        .name("prp-offline-ely-skin".to_owned())
+        .spawn(move || serve_cached_skin_requests(listener, thread_profile, port))
+        .map_err(|error| tf!("ely.error.offline_skin_start_failed", error = error))?;
+
+    let service = OfflineSkinService {
+        base_url: format!("http://127.0.0.1:{port}"),
+        profile,
+    };
+    let _ = OFFLINE_SKIN_SERVICE.set(service);
+    let service = OFFLINE_SKIN_SERVICE
+        .get()
+        .ok_or_else(|| t("ely.error.offline_skin_service").to_owned())?;
+    Ok(service.base_url.clone())
+}
+
+fn offline_skin_model(skin_png: &[u8]) -> &'static str {
+    let Ok(skin) = image::load_from_memory(skin_png).map(image::DynamicImage::into_rgba8) else {
+        return "default";
+    };
+    if skin.width() >= 64
+        && skin.height() >= 64
+        && skin.get_pixel(54, 20).0[3] == 0
+        && skin.get_pixel(55, 20).0[3] == 0
+    {
+        "slim"
+    } else {
+        "default"
+    }
+}
+
+fn serve_cached_skin_requests(
+    listener: TcpListener,
+    profile: Arc<Mutex<OfflineSkinProfile>>,
+    port: u16,
+) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => handle_cached_skin_request(stream, &profile, port),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_cached_skin_request(
+    mut stream: TcpStream,
+    profile: &Arc<Mutex<OfflineSkinProfile>>,
+    port: u16,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut request = Vec::with_capacity(1024);
+    let mut buffer = [0u8; 2048];
+    while request.len() <= 16 * 1024 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => request.extend_from_slice(&buffer[..count]),
+        }
+    }
+    let Ok(request_text) = std::str::from_utf8(&request) else {
+        write_http_response(&mut stream, 400, "text/plain", b"bad request");
+        return;
+    };
+    let Some(path) = request_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+    else {
+        write_http_response(&mut stream, 400, "text/plain", b"bad request");
+        return;
+    };
+    let path = path.split('?').next().unwrap_or(path);
+    let Ok(profile) = profile.lock() else {
+        write_http_response(&mut stream, 503, "text/plain", b"offline skin unavailable");
+        return;
+    };
+    if path == "/" {
+        let metadata = json!({
+            "meta": {
+                "serverName": "PRP cached Ely skin",
+                "implementationName": "prplauncher",
+                "implementationVersion": env!("CARGO_PKG_VERSION"),
+                "feature.no_mojang_namespace": true,
+                "feature.enable_profile_key": false
+            },
+            "serverRoutes": {
+                "authserver.mojang.com": format!("//127.0.0.1:{port}/authserver"),
+                "sessionserver.mojang.com": format!("//127.0.0.1:{port}/sessionserver"),
+                "api.mojang.com": format!("//127.0.0.1:{port}/api"),
+                "api.minecraftservices.com": format!("//127.0.0.1:{port}/minecraftservices")
+            },
+            "skinDomains": ["127.0.0.1"]
+        });
+        let body = serde_json::to_vec(&metadata).unwrap_or_default();
+        write_http_response(&mut stream, 200, "application/json; charset=utf-8", &body);
+        return;
+    }
+    let profile_path = format!("/sessionserver/session/minecraft/profile/{}", profile.id);
+    if path.eq_ignore_ascii_case(&profile_path) {
+        let body = cached_profile_response(&profile, &format!("http://127.0.0.1:{port}"));
+        write_http_response(&mut stream, 200, "application/json; charset=utf-8", &body);
+        return;
+    }
+    let texture_path = format!("/textures/{}.png", profile.texture_hash);
+    if path == texture_path {
+        write_http_response(&mut stream, 200, "image/png", &profile.skin_png);
+        return;
+    }
+    if path == "/authserver/validate" {
+        write_http_response(&mut stream, 204, "application/json", &[]);
+        return;
+    }
+    write_http_response(&mut stream, 404, "text/plain", b"not found");
+}
+
+fn cached_profile_response(profile: &OfflineSkinProfile, base_url: &str) -> Vec<u8> {
+    let textures = json!({
+        "timestamp": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        "profileId": profile.id,
+        "profileName": profile.username,
+        "textures": {
+            "SKIN": {
+                "url": format!("{base_url}/textures/{}.png", profile.texture_hash),
+                "metadata": {"model": profile.model}
+            }
+        }
+    });
+    let texture_value = serde_json::to_vec(&textures)
+        .map(|bytes| base64_encode(&bytes))
+        .unwrap_or_default();
+    serde_json::to_vec(&json!({
+        "id": profile.id,
+        "name": profile.username,
+        "properties": [{"name": "textures", "value": texture_value}]
+    }))
+    .unwrap_or_default()
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        output.push(TABLE[(first >> 2) as usize] as char);
+        output.push(
+            TABLE[(((first & 0x03) << 4) | (second.unwrap_or_default() >> 4)) as usize] as char,
+        );
+        if let Some(second) = second {
+            output.push(
+                TABLE[(((second & 0x0f) << 2) | (third.unwrap_or_default() >> 6)) as usize] as char,
+            );
+        } else {
+            output.push('=');
+        }
+        if let Some(third) = third {
+            output.push(TABLE[(third & 0x3f) as usize] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+fn write_http_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Service Unavailable",
+    };
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(headers.as_bytes());
+    let _ = stream.write_all(body);
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
@@ -798,6 +1050,112 @@ mod tests {
             "prplauncher-ely-test-{}-{stamp}-{name}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn offline_authlib_profile_contains_a_local_cached_texture_url() {
+        let profile = OfflineSkinProfile {
+            id: "0123456789abcdef0123456789abcdef".to_owned(),
+            username: "LocalPlayer".to_owned(),
+            skin_png: Arc::new(vec![1, 2, 3]),
+            texture_hash: "deadbeef".to_owned(),
+            model: "slim",
+        };
+        let response: Value =
+            serde_json::from_slice(&cached_profile_response(&profile, "http://127.0.0.1:43210"))
+                .unwrap();
+        let texture_data = response["properties"][0]["value"]
+            .as_str()
+            .expect("textures value is base64 encoded");
+        let decoded = base64_decode_for_test(texture_data);
+        let textures: Value = serde_json::from_slice(&decoded).unwrap();
+
+        assert_eq!(response["id"], profile.id);
+        assert_eq!(response["name"], profile.username);
+        assert_eq!(
+            textures["textures"]["SKIN"]["url"],
+            "http://127.0.0.1:43210/textures/deadbeef.png"
+        );
+        assert_eq!(textures["textures"]["SKIN"]["metadata"]["model"], "slim");
+    }
+
+    #[test]
+    fn cached_skin_service_serves_profile_metadata_and_texture_bytes() {
+        let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([90, 120, 160, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let png = cursor.into_inner();
+        let base_url =
+            start_cached_skin_service("01234567-89ab-cdef-0123-456789abcdef", "LocalPlayer", &png)
+                .unwrap();
+        let address = base_url.strip_prefix("http://").unwrap();
+        let (host, _) = address.split_once(':').unwrap();
+        let port = address.split_once(':').unwrap().1.parse::<u16>().unwrap();
+        assert_eq!(host, "127.0.0.1");
+
+        let mut stream = TcpStream::connect((host, port)).unwrap();
+        write!(
+            stream,
+            "GET /sessionserver/session/minecraft/profile/0123456789abcdef0123456789abcdef?unsigned=true HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let header_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let profile: Value = serde_json::from_slice(&response[header_end..]).unwrap();
+        assert_eq!(profile["name"], "LocalPlayer");
+        assert!(profile["properties"][0]["value"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+
+        let texture_hash = sha256_hex(&png);
+        let mut stream = TcpStream::connect((host, port)).unwrap();
+        write!(
+            stream,
+            "GET /textures/{texture_hash}.png HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let header_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        assert_eq!(&response[header_end..], png);
+    }
+
+    fn base64_decode_for_test(value: &str) -> Vec<u8> {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut output = Vec::new();
+        let mut accumulator = 0u32;
+        let mut bits = 0;
+        for byte in value.bytes().take_while(|byte| *byte != b'=') {
+            let index = alphabet
+                .iter()
+                .position(|candidate| *candidate == byte)
+                .unwrap() as u32;
+            accumulator = (accumulator << 6) | index;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                output.push((accumulator >> bits) as u8);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn base64_encoder_uses_standard_padding() {
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 
     #[test]

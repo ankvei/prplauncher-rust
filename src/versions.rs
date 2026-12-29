@@ -7,10 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
 const MPS_API: &str = "https://mps.tlauncher.org/api/";
@@ -20,6 +21,7 @@ const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_NATIVE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 pub const OPTIFINE_PROFILE_LOADER_ID: u64 = u64::MAX;
+pub const OPTIFINE_INSTALLER_LOADER_ID: u64 = u64::MAX - 1;
 
 #[derive(Clone, Debug)]
 pub struct Catalog {
@@ -315,6 +317,120 @@ pub fn load_loader_versions(
         priority(right).cmp(&priority(left))
     });
     Ok(versions)
+}
+
+pub fn load_optifine_versions(game_version: &GameVersion) -> Result<Vec<LoaderVersion>, String> {
+    let html = fetch_optifine_html("https://optifine.net/downloads")?;
+    let versions = parse_optifine_versions(&html, &game_version.name);
+    if versions.is_empty() {
+        return Err(tf!(
+            "create.optifine_versions_missing",
+            game = game_version.name
+        ));
+    }
+    Ok(versions)
+}
+
+fn fetch_optifine_html(url: &str) -> Result<String, String> {
+    let url = require_https_url(url)?;
+    let mut response = http_agent()
+        .get(&url)
+        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+        .header("Accept-Language", "en-US,en;q=0.5")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .call()
+        .map_err(|error| tf!("download.error.request_failed", url = url, error = error))?;
+    let html = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| tf!("download.error.read_response", url = url, error = error))?;
+    if html.len() > MAX_JSON_BYTES {
+        return Err(tf!("download.error.metadata_response_too_large", url = url));
+    }
+    Ok(html)
+}
+
+fn parse_optifine_versions(html: &str, game_version: &str) -> Vec<LoaderVersion> {
+    let bytes = html.as_bytes();
+    let mut versions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = 0;
+    while let Some(relative_end) = bytes[cursor..]
+        .windows(b".jar".len())
+        .position(|window| window == b".jar")
+    {
+        let end = cursor + relative_end + b".jar".len();
+        let search_start = end.saturating_sub(256);
+        let snippet = &bytes[search_start..end];
+        let Some(optifine_start) = snippet
+            .windows(b"OptiFine_".len())
+            .rposition(|window| window == b"OptiFine_")
+        else {
+            cursor = end;
+            continue;
+        };
+        let mut start = search_start + optifine_start;
+        if start >= b"preview_".len() && &bytes[start - b"preview_".len()..start] == b"preview_" {
+            start -= b"preview_".len();
+        }
+        let Ok(filename) = std::str::from_utf8(&bytes[start..end]) else {
+            cursor = end;
+            continue;
+        };
+        if !seen.insert(filename.to_owned()) {
+            cursor = end;
+            continue;
+        }
+        let Some(name_start) = filename
+            .find("OptiFine_")
+            .map(|index| index + "OptiFine_".len())
+        else {
+            cursor = end;
+            continue;
+        };
+        let tail = &filename[name_start..filename.len() - ".jar".len()];
+        let Some(build_start) = tail.find("_HD_U") else {
+            cursor = end;
+            continue;
+        };
+        let inherited = normalize_optifine_game_version(&tail[..build_start]);
+        if inherited != game_version {
+            cursor = end;
+            continue;
+        }
+        let build = tail[build_start + "_HD_U".len()..]
+            .trim_start_matches('_')
+            .replace('_', " ");
+        if build.is_empty() {
+            cursor = end;
+            continue;
+        }
+        let preview = filename.starts_with("preview_");
+        let label = format!("HD U {build}");
+        let name = if preview {
+            format!("{} ({})", label, t("create.optifine_preview"))
+        } else {
+            label
+        };
+        versions.push(LoaderVersion {
+            id: versions.len() as u64,
+            name,
+            // The official catalog does not expose a stable numeric build ID. Keep the
+            // validated installer file name here so creation uses the exact selected build.
+            maturity: Some(filename.to_owned()),
+        });
+        cursor = end;
+    }
+    versions
+}
+
+fn normalize_optifine_game_version(version: &str) -> String {
+    if let Some(base) = version.strip_suffix(".0") {
+        if base.matches('.').count() == 1 {
+            return base.to_owned();
+        }
+    }
+    version.to_owned()
 }
 
 pub fn inspect_latest_profile() -> Result<String, String> {
@@ -691,6 +807,766 @@ where
         let _ = fs::remove_dir_all(&stage_dir);
     }
     result
+}
+
+pub fn create_optifine_installation<F>(
+    minecraft_dir: &Path,
+    spec: &CreateSpec,
+    optifine_file: &str,
+    mut progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    validate_pack_name(&spec.name)?;
+    validate_pack_name(&spec.game_version.name)?;
+    if spec.memory_mb < 512 {
+        return Err(t("install.error.memory_too_low").to_owned());
+    }
+    if spec.loader_type.id != 0 {
+        return Err(t("create.optifine_requires_vanilla").to_owned());
+    }
+    validate_optifine_file_name(optifine_file)?;
+    if !optifine_file_matches_game_version(optifine_file, &spec.game_version.name) {
+        return Err(tf!(
+            "create.optifine_version_mismatch",
+            file = optifine_file,
+            game = spec.game_version.name
+        ));
+    }
+
+    let versions_dir = minecraft_dir.join("versions");
+    let final_dir = versions_dir.join(&spec.name);
+    if final_dir.exists() {
+        return Err(tf!("install.error.version_exists", name = spec.name));
+    }
+    fs::create_dir_all(&versions_dir)
+        .map_err(|error| tf!("install.error.open_versions_folder", error = error))?;
+    let stage_dir = versions_dir.join(format!(".{}.installing-{}", spec.name, unique_suffix()));
+    fs::create_dir(&stage_dir)
+        .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
+
+    let result = (|| {
+        let mut vanilla_spec = spec.clone();
+        vanilla_spec.tl_skin_cape = false;
+        create_modpack_inner(minecraft_dir, &stage_dir, &vanilla_spec, &mut progress)?;
+        let staged_metadata_path = stage_dir.join(format!("{}.json", spec.name));
+        let vanilla_metadata: Value = read_json_file(&staged_metadata_path)?;
+        let java_component = vanilla_metadata
+            .get("javaVersion")
+            .and_then(|java| java.get("component"))
+            .and_then(Value::as_str)
+            .unwrap_or("java-runtime-epsilon");
+        let mut runtime_plan = ProfileRepairPlan {
+            version_id: spec.name.clone(),
+            missing_files: 0,
+            download_bytes: 0,
+            files: Vec::new(),
+            native_extractions: Vec::new(),
+            natives_dir: stage_dir.join("natives"),
+            runtime_java: None,
+        };
+        plan_repair_runtime(minecraft_dir, java_component, &mut runtime_plan)?;
+        if runtime_plan.download_bytes > 0 {
+            check_available_disk_space(
+                minecraft_dir,
+                runtime_plan
+                    .download_bytes
+                    .saturating_add(128 * 1024 * 1024),
+            )?;
+        }
+        execute_profile_repair(runtime_plan, &mut progress)?;
+        let java_path = minecraft_dir
+            .join("runtime")
+            .join(java_component)
+            .join("windows")
+            .join(java_component)
+            .join("bin/java.exe");
+
+        let installer_root = minecraft_dir
+            .join(".prplauncher")
+            .join(format!("optifine-install-{}", unique_suffix()));
+        fs::create_dir_all(&installer_root)
+            .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
+        let install_result = (|| {
+            let installer_jar = installer_root.join(optifine_file);
+            let installer_download_url =
+                download_optifine_installer(optifine_file, &installer_jar, &mut progress)?;
+
+            let generated_metadata =
+                if minecraft_version_uses_optifine_installer(&spec.game_version.name) {
+                    let home = installer_root.join("home");
+                    let sandbox_minecraft = home.join(".minecraft");
+                    let inherited_dir = sandbox_minecraft
+                        .join("versions")
+                        .join(&spec.game_version.name);
+                    fs::create_dir_all(&inherited_dir)
+                        .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
+                    let mut inherited_metadata = vanilla_metadata.clone();
+                    inherited_metadata["id"] = Value::String(spec.game_version.name.clone());
+                    inherited_metadata["type"] = Value::String("release".to_owned());
+                    write_json_atomically(
+                        &inherited_dir.join(format!("{}.json", spec.game_version.name)),
+                        &inherited_metadata,
+                    )?;
+                    fs::copy(
+                        stage_dir.join(format!("{}.jar", spec.name)),
+                        inherited_dir.join(format!("{}.jar", spec.game_version.name)),
+                    )
+                    .map_err(|error| {
+                        tf!(
+                            "file.error.write",
+                            path = inherited_dir.display(),
+                            error = error
+                        )
+                    })?;
+                    write_json_atomically(
+                        &sandbox_minecraft.join("launcher_profiles.json"),
+                        &json!({"profiles": {}, "settings": {}, "version": 3}),
+                    )?;
+
+                    let major = vanilla_metadata
+                        .get("javaVersion")
+                        .and_then(|java| java.get("majorVersion"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8);
+                    notify(
+                        &mut progress,
+                        t("progress.stage.optifine_install"),
+                        0,
+                        1,
+                        t("progress.detail.running_optifine_installer"),
+                    );
+                    let installer_log = installer_root.join("optifine-installer.log");
+                    let log_stdout = File::create(&installer_log).map_err(|error| {
+                        tf!(
+                            "file.error.write",
+                            path = installer_log.display(),
+                            error = error
+                        )
+                    })?;
+                    let log_stderr = log_stdout.try_clone().map_err(|error| {
+                        tf!(
+                            "file.error.write",
+                            path = installer_log.display(),
+                            error = error
+                        )
+                    })?;
+                    let mut command = Command::new(&java_path);
+                    if major >= 9 {
+                        command.arg("--add-exports");
+                        command.arg(
+                            "cpw.mods.bootstraplauncher/cpw.mods.bootstraplauncher=ALL-UNNAMED",
+                        );
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x08000000;
+                        command.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let child = command
+                        .arg(format!("-Duser.home={}", home.display()))
+                        .arg("-cp")
+                        .arg(&installer_jar)
+                        .arg("optifine.Installer")
+                        .current_dir(&home)
+                        .env("APPDATA", &home)
+                        .stdout(Stdio::from(log_stdout))
+                        .stderr(Stdio::from(log_stderr))
+                        .spawn()
+                        .map_err(|error| tf!("create.optifine_installer_failed", error = error))?;
+                    let (status, timed_out) = wait_for_optifine_installer(child)?;
+                    if timed_out {
+                        let details = installer_log_tail(&installer_log);
+                        return Err(tf!(
+                            "create.optifine_installer_failed",
+                            error =
+                                format!("{}\n{}", t("create.optifine_installer_timeout"), details)
+                        ));
+                    }
+                    if !status.success() {
+                        return Err(tf!(
+                            "create.optifine_installer_failed",
+                            error = format!(
+                                "exit status {}\n{}",
+                                status.code().unwrap_or(-1),
+                                installer_log_tail(&installer_log)
+                            )
+                        ));
+                    }
+                    let generated = find_generated_optifine_metadata(&sandbox_minecraft)?;
+                    copy_directory_contents(
+                        &sandbox_minecraft.join("libraries"),
+                        &minecraft_dir.join("libraries"),
+                    )?;
+                    generated
+                } else {
+                    let legacy = legacy_optifine_metadata(
+                        optifine_file,
+                        &installer_jar,
+                        &installer_download_url,
+                    )?;
+                    materialize_legacy_optifine_library(minecraft_dir, &legacy, &installer_jar)?;
+                    legacy
+                };
+            let mut metadata = generated_metadata;
+            merge_version_metadata(
+                &mut metadata,
+                vanilla_metadata,
+                &spec.name,
+                &spec.game_version.name,
+            )?;
+            complete_optifine_library_metadata(
+                &mut metadata,
+                &minecraft_dir.join("libraries"),
+                &installer_jar,
+                &installer_download_url,
+            )?;
+            metadata["id"] = Value::String(spec.name.clone());
+            if let Some(object) = metadata.as_object_mut() {
+                object.remove("inheritsFrom");
+                object.remove("jar");
+                object.remove("minecraftArguments");
+            }
+            let libraries = metadata
+                .get("libraries")
+                .and_then(Value::as_array)
+                .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
+            if !libraries.iter().any(|library| {
+                library
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with("optifine:OptiFine:"))
+            }) {
+                return Err(t("create.optifine_installer_no_library").to_owned());
+            }
+            finalize_optifine_metadata(&mut metadata);
+            write_json_atomically(&staged_metadata_path, &metadata)?;
+
+            let staged_additional_path = stage_dir.join("TLauncherAdditional.json");
+            if !staged_additional_path.is_file() {
+                return Err(t("install.error.final_validation").to_owned());
+            }
+            if spec.tl_skin_cape {
+                set_tl_skin_cape_in_pack_dir(&stage_dir, true, false)?;
+            }
+            let jar_path = stage_dir.join(format!("{}.jar", spec.name));
+            if !jar_path.is_file()
+                || !staged_metadata_path.is_file()
+                || !stage_dir.join("natives").is_dir()
+            {
+                return Err(t("install.error.final_validation").to_owned());
+            }
+            fs::rename(&stage_dir, &final_dir)
+                .map_err(|error| tf!("install.error.finalize_pack_folder", error = error))?;
+            progress(InstallProgress {
+                stage: t("progress.stage.complete").to_owned(),
+                completed: 1,
+                total: 1,
+                detail: tf!("progress.detail.installed", name = spec.name),
+                fraction: 1.0,
+            });
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&installer_root);
+        install_result
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    result
+}
+
+fn minecraft_version_uses_optifine_installer(version: &str) -> bool {
+    if version.contains('w') {
+        return true;
+    }
+    let mut components = version.split('.');
+    let Some(major) = components.next().and_then(|part| {
+        part.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+            .ok()
+    }) else {
+        return true;
+    };
+    let minor = components
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse::<u32>()
+        .unwrap_or_default();
+    major > 1 || (major == 1 && minor >= 14)
+}
+
+fn installer_log_tail(path: &Path) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(64 * 1024);
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn wait_for_optifine_installer(
+    mut child: std::process::Child,
+) -> Result<(std::process::ExitStatus, bool), String> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, false)),
+            Ok(None) if started.elapsed() < Duration::from_secs(20 * 60) => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let status = child
+                    .wait()
+                    .map_err(|error| tf!("create.optifine_installer_failed", error = error))?;
+                return Ok((status, true));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(tf!("create.optifine_installer_failed", error = error));
+            }
+        }
+    }
+}
+
+fn materialize_legacy_optifine_library(
+    minecraft_dir: &Path,
+    metadata: &Value,
+    installer_jar: &Path,
+) -> Result<(), String> {
+    let library = metadata
+        .get("libraries")
+        .and_then(Value::as_array)
+        .and_then(|libraries| {
+            libraries.iter().find(|library| {
+                library
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with("optifine:OptiFine:"))
+            })
+        })
+        .ok_or_else(|| t("create.optifine_installer_no_library").to_owned())?;
+    let download = parse_download_info(
+        library
+            .get("downloads")
+            .and_then(|downloads| downloads.get("artifact"))
+            .cloned(),
+    )
+    .ok_or_else(|| t("create.optifine_installer_no_library").to_owned())?;
+    let destination = minecraft_dir
+        .join("libraries")
+        .join(library_relative_path(library, &download)?);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| tf!("download.error.create_folder", error = error))?;
+    }
+    fs::copy(installer_jar, &destination).map_err(|error| {
+        tf!(
+            "file.error.write",
+            path = destination.display(),
+            error = error
+        )
+    })?;
+    Ok(())
+}
+
+fn complete_optifine_library_metadata(
+    metadata: &mut Value,
+    libraries_dir: &Path,
+    installer_jar: &Path,
+    installer_download_url: &str,
+) -> Result<(), String> {
+    let installer_hash = hash_file(installer_jar)?;
+    let libraries = metadata
+        .get_mut("libraries")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
+    for library in libraries {
+        let Some(name) = library.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !name.starts_with("optifine:") {
+            continue;
+        }
+        let Some(name) = library
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let download = parse_download_info(
+            library
+                .get("downloads")
+                .and_then(|downloads| downloads.get("artifact"))
+                .cloned(),
+        )
+        .or_else(|| parse_download_info(library.get("artifact").cloned()))
+        .or_else(|| fallback_library_download(library, None).ok())
+        .ok_or_else(|| tf!("library.error.no_artifact_download", name = name))?;
+        let relative = library_relative_path(library, &download)?;
+        let artifact_path = libraries_dir.join(&relative);
+        let artifact_metadata = fs::symlink_metadata(&artifact_path).map_err(|error| {
+            tf!(
+                "file.error.read",
+                path = artifact_path.display(),
+                error = error
+            )
+        })?;
+        if artifact_metadata.file_type().is_symlink() || !artifact_metadata.is_file() {
+            return Err(tf!(
+                "file.error.read",
+                path = artifact_path.display(),
+                error = "not a regular file"
+            ));
+        }
+        let sha1 = hash_file(&artifact_path)?;
+        let size = artifact_metadata.len();
+        let relative_url_path = relative.to_string_lossy().replace('\\', "/");
+        let url = if name.starts_with("optifine:OptiFine:") && sha1 == installer_hash {
+            installer_download_url.to_owned()
+        } else {
+            format!("https://cdn-res.tlauncher.org/libraries/{relative_url_path}")
+        };
+        if !url.starts_with("https://") {
+            return Err(tf!("file.error.https_only", url = url));
+        }
+        if !library.get("downloads").is_some_and(Value::is_object) {
+            library["downloads"] = json!({});
+        }
+        library["downloads"]["artifact"] = json!({
+            "path": relative_url_path,
+            "url": url,
+            "sha1": sha1,
+            "size": size
+        });
+    }
+    Ok(())
+}
+
+fn legacy_optifine_metadata(
+    file_name: &str,
+    installer_jar: &Path,
+    download_url: &str,
+) -> Result<Value, String> {
+    validate_optifine_file_name(file_name)?;
+    let version = file_name
+        .strip_prefix("preview_")
+        .unwrap_or(file_name)
+        .strip_prefix("OptiFine_")
+        .and_then(|name| name.strip_suffix(".jar"))
+        .ok_or_else(|| t("create.optifine_invalid_file").to_owned())?;
+    let path = format!("optifine/OptiFine/{version}/OptiFine-{version}.jar");
+    let size = fs::metadata(installer_jar)
+        .map_err(|error| {
+            tf!(
+                "file.error.read",
+                path = installer_jar.display(),
+                error = error
+            )
+        })?
+        .len();
+    let sha1 = hash_file(installer_jar)?;
+    Ok(json!({
+        "mainClass": "net.minecraft.launchwrapper.Launch",
+        "libraries": [
+            {
+                "name": format!("optifine:OptiFine:{version}"),
+                "downloads": {
+                    "artifact": {
+                        "path": path,
+                        "url": download_url,
+                        "sha1": sha1,
+                        "size": size
+                    }
+                }
+            },
+            {"name": "net.minecraft:launchwrapper:1.12"}
+        ],
+        "arguments": {
+            "game": ["--tweakClass", "optifine.OptiFineTweaker"],
+            "jvm": []
+        }
+    }))
+}
+
+fn optifine_file_matches_game_version(file_name: &str, game_version: &str) -> bool {
+    file_name
+        .strip_prefix("preview_")
+        .unwrap_or(file_name)
+        .strip_prefix("OptiFine_")
+        .and_then(|name| name.strip_suffix(".jar"))
+        .and_then(|name| name.split_once("_HD_U").map(|(game, _)| game))
+        .is_some_and(|game| normalize_optifine_game_version(game) == game_version)
+}
+
+fn validate_optifine_file_name(file_name: &str) -> Result<(), String> {
+    if !(file_name.starts_with("OptiFine_") || file_name.starts_with("preview_OptiFine_"))
+        || !file_name.ends_with(".jar")
+        || !file_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return Err(t("create.optifine_invalid_file").to_owned());
+    }
+    Ok(())
+}
+
+fn download_optifine_installer<F>(
+    file_name: &str,
+    destination: &Path,
+    progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(InstallProgress),
+{
+    validate_optifine_file_name(file_name)?;
+    notify(
+        progress,
+        t("progress.stage.optifine_installer"),
+        0,
+        1,
+        file_name,
+    );
+    let page_url = format!("https://optifine.net/adloadx?f={file_name}");
+    let page = fetch_optifine_html(&page_url)?.replace("&amp;", "&");
+    let direct = page.find("downloadx?f=").map(|index| {
+        let rest = &page[index..];
+        let end = rest
+            .find(|character: char| {
+                character == '\"'
+                    || character == '\''
+                    || character == '<'
+                    || character.is_whitespace()
+            })
+            .unwrap_or(rest.len());
+        rest[..end].to_owned()
+    });
+    let mut urls = Vec::new();
+    if let Some(direct) = direct {
+        urls.push(format!(
+            "https://optifine.net/{}",
+            direct.trim_start_matches('/')
+        ));
+    }
+    urls.push(format!("https://optifine.net/downloadx?f={file_name}"));
+    urls.dedup();
+
+    let mut errors = Vec::new();
+    for url in urls {
+        let _ = fs::remove_file(destination);
+        match download_to_file(
+            &url,
+            destination,
+            None,
+            None,
+            t("progress.stage.optifine_installer"),
+            0,
+            1,
+            progress,
+        ) {
+            Ok(()) => match File::open(destination) {
+                Ok(file) => match ZipArchive::new(file) {
+                    Ok(mut archive) => {
+                        if archive.by_name("optifine/Installer.class").is_ok() {
+                            return Ok(url);
+                        }
+                        errors.push(t("create.optifine_invalid_installer").to_owned());
+                    }
+                    Err(_) => errors.push(t("create.optifine_invalid_installer").to_owned()),
+                },
+                Err(error) => errors.push(tf!(
+                    "file.error.read",
+                    path = destination.display(),
+                    error = error
+                )),
+            },
+            Err(error) => errors.push(error),
+        }
+    }
+    let _ = fs::remove_file(destination);
+    Err(tf!(
+        "create.optifine_download_failed",
+        error = errors.join("\n")
+    ))
+}
+
+fn find_generated_optifine_metadata(minecraft_dir: &Path) -> Result<Value, String> {
+    let versions_dir = minecraft_dir.join("versions");
+    let entries = fs::read_dir(&versions_dir).map_err(|error| {
+        tf!(
+            "file.error.read",
+            path = versions_dir.display(),
+            error = error
+        )
+    })?;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path().join(format!("{id}.json"));
+        let Ok(metadata) = read_json_file::<Value>(&path) else {
+            continue;
+        };
+        let has_optifine = metadata
+            .get("libraries")
+            .and_then(Value::as_array)
+            .is_some_and(|libraries| {
+                libraries.iter().any(|library| {
+                    library
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name.starts_with("optifine:OptiFine:"))
+                })
+            });
+        if has_optifine {
+            return Ok(metadata);
+        }
+    }
+    Err(t("create.optifine_installer_no_profile").to_owned())
+}
+
+fn copy_directory_contents(source: &Path, destination: &Path) -> Result<(), String> {
+    if !source.exists() {
+        return Ok(());
+    }
+    let source_metadata = fs::symlink_metadata(source)
+        .map_err(|error| tf!("file.error.read", path = source.display(), error = error))?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        return Err(tf!(
+            "file.error.read",
+            path = source.display(),
+            error = "not a regular folder"
+        ));
+    }
+    fs::create_dir_all(destination)
+        .map_err(|error| tf!("download.error.create_folder", error = error))?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| tf!("file.error.read", path = source.display(), error = error))?
+    {
+        let entry = entry
+            .map_err(|error| tf!("file.error.read", path = source.display(), error = error))?;
+        let source_path = entry.path();
+        let target_path = destination.join(entry.file_name());
+        let metadata = fs::symlink_metadata(&source_path).map_err(|error| {
+            tf!(
+                "file.error.read",
+                path = source_path.display(),
+                error = error
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(tf!(
+                "file.error.read",
+                path = source_path.display(),
+                error = "symbolic links are not allowed"
+            ));
+        } else if metadata.is_dir() {
+            copy_directory_contents(&source_path, &target_path)?;
+        } else if metadata.is_file() {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| tf!("download.error.create_folder", error = error))?;
+            }
+            fs::copy(&source_path, &target_path).map_err(|error| {
+                tf!(
+                    "file.error.write",
+                    path = target_path.display(),
+                    error = error
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn finalize_optifine_metadata(metadata: &mut Value) {
+    metadata["mainClass"] = Value::String("net.minecraft.launchwrapper.Launch".to_owned());
+    normalize_metadata_arguments(metadata);
+    ensure_optifine_tweaker_first(metadata);
+}
+
+fn ensure_optifine_tweaker_first(metadata: &mut Value) {
+    let Some(game) = metadata
+        .get_mut("arguments")
+        .and_then(|arguments| arguments.get_mut("game"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut tokens = Vec::new();
+    let mut needs_fallback = false;
+    for argument in game.iter() {
+        if let Some(value) = argument.as_str() {
+            tokens.push(value.to_owned());
+        } else if let Some(values) = argument.get("values").and_then(Value::as_array) {
+            if argument.get("rules").is_some() || !values.iter().all(Value::is_string) {
+                needs_fallback = true;
+                break;
+            }
+            tokens.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
+        } else {
+            needs_fallback = true;
+            break;
+        }
+    }
+    if needs_fallback {
+        game.insert(
+            0,
+            json!({"values": ["--tweakClass", "optifine.OptiFineTweaker"]}),
+        );
+        return;
+    }
+    let mut tweaks = Vec::new();
+    let mut other = Vec::new();
+    let mut insertion = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        if tokens[index] == "--tweakClass" {
+            insertion.get_or_insert(other.len());
+            if let Some(class_name) = tokens.get(index + 1) {
+                if class_name != "net.minecraft.launchwrapper.VanillaTweaker" {
+                    tweaks.push(class_name.clone());
+                }
+                index += 2;
+                continue;
+            }
+        }
+        other.push(tokens[index].clone());
+        index += 1;
+    }
+    tweaks.retain(|class_name| class_name != "optifine.OptiFineTweaker");
+    tweaks.insert(0, "optifine.OptiFineTweaker".to_owned());
+    let mut seen = HashSet::new();
+    tweaks.retain(|class_name| seen.insert(class_name.clone()));
+    let position = insertion.unwrap_or(0).min(other.len());
+    let mut ordered = Vec::with_capacity(other.len() + tweaks.len() * 2);
+    ordered.extend(other.drain(..position));
+    for class_name in tweaks {
+        ordered.push("--tweakClass".to_owned());
+        ordered.push(class_name);
+    }
+    ordered.extend(other);
+    *game = ordered.into_iter().map(Value::String).collect();
 }
 
 fn merge_optifine_profile_libraries(base: &[Value], profile: &[Value]) -> Vec<Value> {
@@ -4037,6 +4913,180 @@ mod tests {
         assert_eq!(info.game_version, "26.2");
         assert_eq!(info.loader, "Vanilla + OptiFine");
         assert_eq!(info.loader_version, "HD_U_K2_pre5");
+    }
+
+    #[test]
+    fn official_optifine_catalog_filters_and_deduplicates_matching_builds() {
+        let html = r#"
+            <a href="https://optifine.net/adloadx?f=OptiFine_1.20.1_HD_U_I6.jar">Download</a>
+            <a href="https://optifine.net/adloadx?f=OptiFine_1.20.1_HD_U_I6.jar">Mirror</a>
+            <a href="https://optifine.net/adloadx?f=preview_OptiFine_1.20.1_HD_U_I7_pre1.jar">Preview</a>
+            <a href="https://optifine.net/adloadx?f=OptiFine_1.19.4_HD_U_I4.jar">Other MC</a>
+        "#;
+
+        let versions = parse_optifine_versions(html, "1.20.1");
+
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].name, "HD U I6");
+        assert_eq!(
+            versions[0].maturity.as_deref(),
+            Some("OptiFine_1.20.1_HD_U_I6.jar")
+        );
+        assert!(versions[1]
+            .maturity
+            .as_deref()
+            .unwrap()
+            .starts_with("preview_"));
+        assert_eq!(
+            versions[1].maturity.as_deref(),
+            Some("preview_OptiFine_1.20.1_HD_U_I7_pre1.jar")
+        );
+    }
+
+    #[test]
+    fn optifine_builds_are_bound_to_their_vanilla_version() {
+        assert!(optifine_file_matches_game_version(
+            "OptiFine_1.20.1_HD_U_I6.jar",
+            "1.20.1"
+        ));
+        assert!(optifine_file_matches_game_version(
+            "OptiFine_1.8.0_HD_U_I7.jar",
+            "1.8"
+        ));
+        assert!(!optifine_file_matches_game_version(
+            "OptiFine_1.19.4_HD_U_I4.jar",
+            "1.20.1"
+        ));
+    }
+
+    #[test]
+    fn optifine_installer_method_matches_minecraft_generation() {
+        assert!(!minecraft_version_uses_optifine_installer("1.13.2"));
+        assert!(minecraft_version_uses_optifine_installer("1.14"));
+        assert!(minecraft_version_uses_optifine_installer("26.2"));
+        assert!(minecraft_version_uses_optifine_installer("24w14a"));
+    }
+
+    #[test]
+    fn legacy_optifine_metadata_points_to_the_downloaded_installer_artifact() {
+        let directory = std::env::temp_dir().join(format!(
+            "prplauncher-optifine-legacy-meta-{}",
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let installer = directory.join("OptiFine.jar");
+        std::fs::write(&installer, b"installer jar bytes").unwrap();
+
+        let metadata = legacy_optifine_metadata(
+            "OptiFine_1.12.2_HD_U_C8.jar",
+            &installer,
+            "https://optifine.net/downloadx?f=OptiFine_1.12.2_HD_U_C8.jar&x=test",
+        )
+        .unwrap();
+
+        assert_eq!(metadata["mainClass"], "net.minecraft.launchwrapper.Launch");
+        assert_eq!(
+            metadata["libraries"][0]["name"],
+            "optifine:OptiFine:1.12.2_HD_U_C8"
+        );
+        assert_eq!(
+            metadata["libraries"][0]["downloads"]["artifact"]["path"],
+            "optifine/OptiFine/1.12.2_HD_U_C8/OptiFine-1.12.2_HD_U_C8.jar"
+        );
+        assert_eq!(
+            metadata["libraries"][0]["downloads"]["artifact"]["size"],
+            19
+        );
+        assert_eq!(
+            metadata["arguments"]["game"],
+            json!(["--tweakClass", "optifine.OptiFineTweaker"])
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn optifine_library_metadata_has_repairable_tlauncher_artifacts() {
+        let directory = std::env::temp_dir().join(format!(
+            "prplauncher-optifine-artifact-meta-{}",
+            unique_suffix()
+        ));
+        let libraries_dir = directory.join("libraries");
+        let installer = directory.join("installer.jar");
+        let optifine_library =
+            libraries_dir.join("optifine/OptiFine/1.20.1_HD_U_I6/OptiFine-1.20.1_HD_U_I6.jar");
+        let launchwrapper_library =
+            libraries_dir.join("optifine/launchwrapper-of/2.3/launchwrapper-of-2.3.jar");
+        std::fs::create_dir_all(optifine_library.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(launchwrapper_library.parent().unwrap()).unwrap();
+        std::fs::write(&installer, b"installer bytes").unwrap();
+        std::fs::write(&optifine_library, b"installer bytes").unwrap();
+        std::fs::write(&launchwrapper_library, b"wrapper bytes").unwrap();
+        let mut metadata = json!({
+            "libraries": [
+                {"name": "optifine:OptiFine:1.20.1_HD_U_I6"},
+                {"name": "optifine:launchwrapper-of:2.3"}
+            ]
+        });
+
+        complete_optifine_library_metadata(
+            &mut metadata,
+            &libraries_dir,
+            &installer,
+            "https://optifine.net/downloadx?f=installer.jar&x=test",
+        )
+        .unwrap();
+
+        assert_eq!(
+            metadata["libraries"][0]["downloads"]["artifact"]["url"],
+            "https://optifine.net/downloadx?f=installer.jar&x=test"
+        );
+        assert_eq!(
+            metadata["libraries"][1]["downloads"]["artifact"]["path"],
+            "optifine/launchwrapper-of/2.3/launchwrapper-of-2.3.jar"
+        );
+        assert_eq!(
+            metadata["libraries"][1]["downloads"]["artifact"]["url"],
+            "https://cdn-res.tlauncher.org/libraries/optifine/launchwrapper-of/2.3/launchwrapper-of-2.3.jar"
+        );
+        assert_eq!(
+            metadata["libraries"][1]["downloads"]["artifact"]["size"],
+            13
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn optifine_metadata_uses_launchwrapper_with_optifine_tweaker_first() {
+        let mut metadata = json!({
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [
+                {"name": "optifine:OptiFine:1.20.1_HD_U_I6"},
+                {"name": "optifine:launchwrapper-of:2.3"}
+            ],
+            "arguments": {
+                "game": [
+                    "--tweakClass", "net.minecraft.launchwrapper.VanillaTweaker",
+                    "--tweakClass", "org.tlauncher.tweaker.Tweaker",
+                    "--username", "test"
+                ],
+                "jvm": []
+            }
+        });
+
+        finalize_optifine_metadata(&mut metadata);
+
+        assert_eq!(metadata["mainClass"], "net.minecraft.launchwrapper.Launch");
+        assert_eq!(
+            metadata["arguments"]["game"],
+            json!([
+                "--tweakClass",
+                "optifine.OptiFineTweaker",
+                "--tweakClass",
+                "org.tlauncher.tweaker.Tweaker",
+                "--username",
+                "test"
+            ])
+        );
     }
 
     #[test]

@@ -1283,13 +1283,14 @@ where
 
     loader_metadata["id"] = Value::String(spec.name.clone());
     loader_metadata["type"] = Value::String("modified".to_owned());
+    let additional_files = take_tlauncher_additional_files(&mut loader_metadata);
     if let Some(object) = loader_metadata.as_object_mut() {
         object.remove("inheritsFrom");
         object.remove("jar");
     }
     let metadata_path = stage_dir.join(format!("{}.json", spec.name));
     write_json_atomically(&metadata_path, &loader_metadata)?;
-    write_tlauncher_additional(stage_dir, spec)?;
+    write_tlauncher_additional(stage_dir, spec, additional_files.as_ref())?;
     write_basic_modpack_files(stage_dir)?;
     notify(
         progress,
@@ -1655,9 +1656,18 @@ fn deduplicate_libraries(libraries: &mut Vec<Value>) {
     libraries.reverse();
 }
 
-fn write_tlauncher_additional(stage_dir: &Path, spec: &CreateSpec) -> Result<(), String> {
+fn take_tlauncher_additional_files(metadata: &mut Value) -> Option<Value> {
+    let object = metadata.as_object_mut()?;
+    if object.get("additionalFiles").is_some_and(Value::is_array) {
+        object.remove("additionalFiles")
+    } else {
+        None
+    }
+}
+
+fn tlauncher_additional_value(spec: &CreateSpec, additional_files: Option<&Value>) -> Value {
     let id = -(unique_suffix().parse::<i64>().unwrap_or(1).abs().max(1));
-    let additional = json!({
+    let mut additional = json!({
         "activateSkinCapeForUserVersion": false,
         "skipHashsumValidation": false,
         "tlauncherVersion": 0,
@@ -1680,7 +1690,7 @@ fn write_tlauncher_additional(stage_dir: &Path, spec: &CreateSpec) -> Result<(),
                 "remove": false,
                 "minecraftVersionTypes": [{"id": spec.loader_type.id, "name": spec.loader_type.name.to_lowercase()}]
             },
-            "userInstall": true,
+            "userInstall": false,
             "populateStatus": false,
             "available": false,
             "parser": false,
@@ -1691,6 +1701,18 @@ fn write_tlauncher_additional(stage_dir: &Path, spec: &CreateSpec) -> Result<(),
         "jar": spec.game_version.name,
         "skinVersion": false
     });
+    if let Some(additional_files) = additional_files {
+        additional["additionalFiles"] = additional_files.clone();
+    }
+    additional
+}
+
+fn write_tlauncher_additional(
+    stage_dir: &Path,
+    spec: &CreateSpec,
+    additional_files: Option<&Value>,
+) -> Result<(), String> {
+    let additional = tlauncher_additional_value(spec, additional_files);
     write_json_atomically(&stage_dir.join("TLauncherAdditional.json"), &additional)
 }
 
@@ -2245,6 +2267,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_tlauncher_metadata_marks_profile_as_modpack() {
+        let spec = CreateSpec {
+            name: "1.20.1-prp".to_owned(),
+            loader_type: LoaderType {
+                id: 1,
+                name: "Forge".to_owned(),
+            },
+            game_version: GameVersion {
+                id: 46,
+                name: "1.20.1".to_owned(),
+            },
+            loader_version: LoaderVersion {
+                id: 4462,
+                name: "47.4.32".to_owned(),
+                maturity: None,
+            },
+            use_launcher_memory: true,
+            memory_mb: 4096,
+        };
+
+        let mut version_metadata = json!({
+            "id": "1.20.1-prp",
+            "additionalFiles": [{"path": "libraries/example.jar"}]
+        });
+        let additional_files = take_tlauncher_additional_files(&mut version_metadata);
+        let additional = tlauncher_additional_value(&spec, additional_files.as_ref());
+
+        assert_eq!(additional["modpack"]["name"], "1.20.1-prp");
+        assert_eq!(additional["modpack"]["userInstall"], false);
+        assert_eq!(
+            additional["modpack"]["version"]["minecraftVersionTypes"][0]["name"],
+            "forge"
+        );
+        assert!(version_metadata.get("additionalFiles").is_none());
+        assert_eq!(
+            additional["additionalFiles"][0]["path"],
+            "libraries/example.jar"
+        );
+    }
 
     #[test]
     fn combines_official_and_fabric_metadata_without_losing_client_download() {

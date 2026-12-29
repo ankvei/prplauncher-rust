@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod lang;
 mod launcher;
 mod ui;
 mod versions;
@@ -12,6 +13,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let settings = launcher::load_settings();
+    lang::set_language(&settings.launcher_language);
     match args.as_slice() {
         [] => match ui::run(settings) {
             Ok(()) => ExitCode::SUCCESS,
@@ -155,7 +157,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: pidorclient2.0 [--check | --check-version <id> | --repair-check <id> | --launch | --launch-version <id> | --installer-check | --catalog-check]");
+            eprintln!("usage: prplauncher [--check | --check-version <id> | --repair-check <id> | --launch | --launch-version <id> | --installer-check | --catalog-check]");
             ExitCode::FAILURE
         }
     }

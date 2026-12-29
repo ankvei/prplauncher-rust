@@ -1,3 +1,4 @@
+use crate::lang::{self, t, tf};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -12,7 +13,6 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const DEFAULT_PACK: &str = "none";
 const DEFAULT_WIDTH: u32 = 800;
 const DEFAULT_HEIGHT: u32 = 450;
 const DEFAULT_MEMORY_MB: u32 = 4096;
@@ -26,7 +26,7 @@ pub struct LauncherSettings {
     pub height: u32,
     pub fullscreen: bool,
     pub use_launcher_language: bool,
-    pub language_code: String,
+    pub launcher_language: String,
     pub minecraft_arguments: String,
     pub java_path: Option<PathBuf>,
     pub memory_mb: u32,
@@ -41,12 +41,12 @@ impl Default for LauncherSettings {
             .join(".minecraft");
         Self {
             minecraft_dir,
-            selected_modpack: DEFAULT_PACK.to_owned(),
+            selected_modpack: String::new(),
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             fullscreen: false,
             use_launcher_language: false,
-            language_code: "ru_ru".to_owned(),
+            launcher_language: lang::detect_system_language().to_owned(),
             minecraft_arguments: String::new(),
             java_path: None,
             memory_mb: DEFAULT_MEMORY_MB,
@@ -255,7 +255,7 @@ pub fn load_settings() -> LauncherSettings {
         settings.selected_modpack = packs
             .last()
             .map(|pack| pack.id.clone())
-            .unwrap_or_else(|| DEFAULT_PACK.to_owned());
+            .unwrap_or_default();
     }
     settings
 }
@@ -264,29 +264,30 @@ pub fn save_settings(settings: &LauncherSettings) -> Result<(), String> {
     let path = settings_path();
     let parent = path
         .parent()
-        .ok_or_else(|| "could not determine pidorclient settings directory".to_owned())?;
+        .ok_or_else(|| t("launcher.error.settings_dir").to_owned())?;
     std::fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create settings directory: {error}"))?;
+        .map_err(|error| tf!("launcher.error.settings_create_dir", error = error))?;
     let bytes = serde_json::to_vec_pretty(settings)
-        .map_err(|error| format!("could not serialize settings: {error}"))?;
-    std::fs::write(&path, bytes).map_err(|error| format!("could not save settings: {error}"))
+        .map_err(|error| tf!("launcher.error.settings_serialize", error = error))?;
+    std::fs::write(&path, bytes)
+        .map_err(|error| tf!("launcher.error.settings_save", error = error))
 }
 
 fn settings_path() -> PathBuf {
     env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_default()
-        .join("pidorclient2.0")
+        .join("prplauncher")
         .join("settings.json")
 }
 
 fn local_profile_path(minecraft_dir: &Path) -> PathBuf {
-    minecraft_dir.join(".pidorclient").join("profile.json")
+    minecraft_dir.join(".prplauncher").join("profile.json")
 }
 
 pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String> {
     let minecraft_dir = &settings.minecraft_dir;
-    let launcher_dir = minecraft_dir.join(".pidorclient");
+    let launcher_dir = minecraft_dir.join(".prplauncher");
     let marker_path = launcher_dir.join("launcher.json");
     let initialized = std::fs::read(&marker_path)
         .ok()
@@ -307,7 +308,11 @@ pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String>
         launcher_dir.clone(),
     ] {
         std::fs::create_dir_all(&directory).map_err(|error| {
-            format!("не удалось создать папку {}: {error}", directory.display())
+            tf!(
+                "launcher.error.create_folder",
+                path = directory.display(),
+                error = error
+            )
         })?;
     }
 
@@ -317,7 +322,7 @@ pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String>
     let profile_path = local_profile_path(minecraft_dir);
     if !profile_path.is_file() {
         let empty_profile = serde_json::to_value(LocalPlayerProfile::default())
-            .map_err(|error| format!("не удалось подготовить локальный профиль: {error}"))?;
+            .map_err(|error| tf!("launcher.error.prepare_local_profile", error = error))?;
         write_json_atomically(&profile_path, &empty_profile)?;
     }
     if !initialized {
@@ -356,16 +361,20 @@ pub fn save_pack_launch_settings(
     version_id: &str,
     settings: &PackLaunchSettings,
 ) -> Result<(), String> {
-    let path = minecraft_dir
-        .join("versions")
-        .join(version_id)
-        .join("TLauncherAdditional.json");
+    if version_id.trim().is_empty() {
+        return Ok(());
+    }
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    if !version_dir.is_dir() {
+        return Ok(());
+    }
+    let path = version_dir.join("TLauncherAdditional.json");
     let mut value = if path.is_file() {
         serde_json::from_slice::<Value>(
             &std::fs::read(&path)
-                .map_err(|error| format!("could not read modpack settings: {error}"))?,
+                .map_err(|error| tf!("launcher.error.read_pack_settings", error = error))?,
         )
-        .map_err(|error| format!("invalid TLauncherAdditional.json: {error}"))?
+        .map_err(|error| tf!("launcher.error.invalid_pack_settings", error = error))?
     } else {
         json!({"modpack": {}})
     };
@@ -378,30 +387,53 @@ pub fn save_pack_launch_settings(
 }
 
 fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
-    let temporary = path.with_extension("json.pidorclient.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
+        tf!(
+            "launcher.error.serialize_json",
+            path = path.display(),
+            error = error
+        )
+    })?;
+    let temporary = path.with_extension("json.prplauncher.tmp");
     std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("could not write temporary settings: {error}"))?;
+        .map_err(|error| tf!("launcher.error.write_temp_json", error = error))?;
     if path.exists() {
-        let backup = path.with_extension("json.pidorclient.bak");
-        std::fs::copy(path, &backup)
-            .map_err(|error| format!("could not back up {}: {error}", path.display()))?;
+        let backup = path.with_extension("json.prplauncher.bak");
+        std::fs::copy(path, &backup).map_err(|error| {
+            tf!(
+                "launcher.error.backup_json",
+                path = path.display(),
+                error = error
+            )
+        })?;
         if let Err(error) = std::fs::remove_file(path) {
             let _ = std::fs::remove_file(&temporary);
             let _ = std::fs::remove_file(&backup);
-            return Err(format!("could not replace {}: {error}", path.display()));
+            return Err(tf!(
+                "launcher.error.replace_json",
+                path = path.display(),
+                error = error
+            ));
         }
         if let Err(error) = std::fs::rename(&temporary, path) {
             let _ = std::fs::copy(&backup, path);
             let _ = std::fs::remove_file(&temporary);
-            return Err(format!("could not update {}: {error}", path.display()));
+            return Err(tf!(
+                "launcher.error.update_json",
+                path = path.display(),
+                error = error
+            ));
         }
         let _ = std::fs::remove_file(backup);
         Ok(())
     } else {
-        std::fs::rename(&temporary, path)
-            .map_err(|error| format!("could not finalize {}: {error}", path.display()))
+        std::fs::rename(&temporary, path).map_err(|error| {
+            tf!(
+                "launcher.error.finalize_json",
+                path = path.display(),
+                error = error
+            )
+        })
     }
 }
 
@@ -472,13 +504,13 @@ fn load_legacy_free_profile(minecraft_dir: &Path) -> Result<FreeProfile, String>
     let account = profiles
         .accounts
         .get(&profile_id)
-        .ok_or_else(|| "free account is missing from TLauncherProfiles.json".to_owned())?;
+        .ok_or_else(|| t("launcher.error.free_account_missing").to_owned())?;
     if account
         .account_type
         .as_deref()
         .is_some_and(|kind| !kind.eq_ignore_ascii_case("free"))
     {
-        return Err("the configured free account is not a free profile".to_owned());
+        return Err(t("launcher.error.account_not_free").to_owned());
     }
     let username = account
         .display_name
@@ -486,12 +518,12 @@ fn load_legacy_free_profile(minecraft_dir: &Path) -> Result<FreeProfile, String>
         .filter(|value| !value.trim().is_empty())
         .or(account.username.as_deref())
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "free profile has no nickname".to_owned())?;
+        .ok_or_else(|| t("launcher.error.profile_no_nickname").to_owned())?;
     let uuid = account
         .uuid
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "free profile has no UUID".to_owned())?;
+        .ok_or_else(|| t("launcher.error.profile_no_uuid").to_owned())?;
     Ok(FreeProfile {
         username: username.to_owned(),
         uuid: uuid.to_owned(),
@@ -506,7 +538,7 @@ pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreePr
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
-        return Err("ник должен содержать 1–16 символов: латинские буквы, цифры или _".to_owned());
+        return Err(t("nickname.invalid").to_owned());
     }
 
     let local_path = local_profile_path(minecraft_dir);
@@ -527,15 +559,19 @@ pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreePr
     };
     let parent = local_path
         .parent()
-        .ok_or_else(|| "не удалось определить папку локального профиля".to_owned())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("не удалось создать папку локального профиля: {error}"))?;
+        .ok_or_else(|| t("launcher.error.local_profile_dir").to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        tf!(
+            "launcher.error.local_profile_create_dir",
+            error = error
+        )
+    })?;
     let profile = LocalPlayerProfile {
         username: nickname.to_owned(),
         uuid: uuid.clone(),
     };
     let value = serde_json::to_value(profile)
-        .map_err(|error| format!("не удалось сохранить локальный профиль: {error}"))?;
+        .map_err(|error| tf!("launcher.error.local_profile_save", error = error))?;
     write_json_atomically(&local_path, &value)?;
     Ok(FreeProfile {
         username: nickname.to_owned(),
@@ -558,10 +594,14 @@ fn offline_uuid(username: &str) -> String {
 fn read_profiles(minecraft_dir: &Path) -> Result<TlauncherProfiles, String> {
     let path = minecraft_dir.join("TLauncherProfiles.json");
     serde_json::from_slice(
-        &std::fs::read(path)
-            .map_err(|error| format!("could not read TLauncher profile: {error}"))?,
+        &std::fs::read(path).map_err(|error| {
+            tf!(
+                "launcher.error.read_tlauncher_profile",
+                error = error
+            )
+        })?,
     )
-    .map_err(|error| format!("could not parse TLauncher profile: {error}"))
+    .map_err(|error| tf!("launcher.error.parse_tlauncher_profile", error = error))
 }
 
 fn free_profile_key(profiles: &TlauncherProfiles) -> Result<String, String> {
@@ -576,7 +616,7 @@ fn free_profile_key(profiles: &TlauncherProfiles) -> Result<String, String> {
     {
         return Ok(profiles.selected_account_uuid.clone());
     }
-    Err("no selected/free profile was found".to_owned())
+    Err(t("launcher.error.no_selected_profile").to_owned())
 }
 
 pub fn check_installation(settings: &LauncherSettings) -> Result<InstallationInfo, String> {
@@ -609,7 +649,7 @@ pub fn spawn_game_timed(settings: &LauncherSettings) -> Result<(Child, LaunchTim
     let spawn_started = Instant::now();
     let child = command
         .spawn()
-        .map_err(|error| format!("не удалось запустить Java: {error}"))?;
+        .map_err(|error| tf!("launch.error.spawn_java", error = error))?;
     let spawn = spawn_started.elapsed();
     Ok((
         child,
@@ -633,7 +673,7 @@ pub fn launch_and_wait(settings: &LauncherSettings) -> Result<u8, String> {
         .map(|stream| spawn_console_reader(stream, true));
     let status: ExitStatus = child
         .wait()
-        .map_err(|error| format!("не удалось дождаться завершения Minecraft: {error}"))?;
+        .map_err(|error| tf!("launch.error.wait_game", error = error))?;
     if let Some(reader) = stdout_reader {
         let _ = reader.join();
     }
@@ -666,23 +706,23 @@ fn spawn_console_reader<R: Read + Send + 'static>(reader: R, is_error: bool) -> 
 
 fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     if !cfg!(target_os = "windows") {
-        return Err("этот прототип сейчас поддерживает только Windows".to_owned());
+        return Err(t("launch.error.only_windows").to_owned());
     }
     let minecraft_dir = &settings.minecraft_dir;
     let version_dir = minecraft_dir
         .join("versions")
         .join(&settings.selected_modpack);
     let version_file = version_dir.join(format!("{}.json", settings.selected_modpack));
-    let version: Version =
-        serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
-            format!(
-                "не удалось прочитать версию {}: {error}",
-                settings.selected_modpack
-            )
-        })?)
-        .map_err(|error| format!("повреждён JSON модпака: {error}"))?;
+    let version: Version = serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
+        tf!(
+            "launch.error.read_version",
+            version = settings.selected_modpack,
+            error = error
+        )
+    })?)
+    .map_err(|error| tf!("launch.error.invalid_version_json", error = error))?;
     if version.id != settings.selected_modpack {
-        return Err("ID версии в JSON не совпадает с выбранным модпаком".to_owned());
+        return Err(t("launch.error.version_id_mismatch").to_owned());
     }
     let java = settings.java_path.clone().unwrap_or_else(|| {
         let component = version
@@ -702,29 +742,33 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
             .java_version
             .as_ref()
             .map(|java| match java.major_version {
-                Some(major) => format!(" Java {major} ({}).", java.component),
-                None => format!(" Runtime {}.", java.component),
+                Some(major) => tf!(
+                    "launch.required.java",
+                    major = major,
+                    component = java.component
+                ),
+                None => tf!("launch.required.runtime", component = java.component),
             })
             .unwrap_or_default();
-        return Err(format!(
-            "Java не найдена:{} Путь: {}. Установи нужный runtime или выбери Java в настройках.",
-            required,
-            java.display()
+        return Err(tf!(
+            "launch.error.java_missing",
+            required = required,
+            path = java.display()
         ));
     }
     if settings.width == 0 || settings.height == 0 {
-        return Err("разрешение должно быть больше нуля".to_owned());
+        return Err(t("launch.error.zero_resolution").to_owned());
     }
     if settings.memory_mb < 512 {
-        return Err("выделение памяти должно быть не меньше 512 МБ".to_owned());
+        return Err(t("launch.error.memory_too_low").to_owned());
     }
 
     let classpath = build_classpath(minecraft_dir, &version)?;
     let natives_dir = version_dir.join("natives");
     if !natives_dir.is_dir() {
-        return Err(format!(
-            "папка natives не найдена: {}",
-            natives_dir.display()
+        return Err(tf!(
+            "launch.error.natives_missing",
+            path = natives_dir.display()
         ));
     }
     let asset_index_id = version
@@ -738,28 +782,28 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
         .join(format!("{asset_index_id}.json"));
     let asset_index: AssetIndexFile = serde_json::from_slice(
         &std::fs::read(&asset_index_path)
-            .map_err(|error| format!("не удалось прочитать индекс ресурсов: {error}"))?,
+            .map_err(|error| tf!("launch.error.read_asset_index", error = error))?,
     )
-    .map_err(|error| format!("повреждён индекс ресурсов: {error}"))?;
+    .map_err(|error| tf!("launch.error.invalid_asset_index", error = error))?;
     let asset_validation_started = Instant::now();
     let missing_assets = count_missing_assets(minecraft_dir, &asset_index);
     let asset_validation = asset_validation_started.elapsed();
     if missing_assets > 0 {
-        return Err(format!("не хватает файлов ресурсов: {missing_assets}"));
+        return Err(tf!("launch.error.missing_assets", count = missing_assets));
     }
     let auth = load_auth(minecraft_dir)?;
     let game_dir = version_dir
         .canonicalize()
-        .map_err(|error| format!("не удалось открыть папку модпака: {error}"))?;
+        .map_err(|error| tf!("launch.error.open_pack_folder", error = error))?;
     let assets_dir = minecraft_dir
         .join("assets")
         .canonicalize()
-        .map_err(|error| format!("не удалось открыть папку assets: {error}"))?;
+        .map_err(|error| tf!("launch.error.open_assets_folder", error = error))?;
     let natives_dir = natives_dir
         .canonicalize()
-        .map_err(|error| format!("не удалось открыть natives: {error}"))?;
+        .map_err(|error| tf!("launch.error.open_natives_folder", error = error))?;
     let classpath_string = std::env::join_paths(&classpath)
-        .map_err(|error| format!("не удалось построить classpath: {error}"))?
+        .map_err(|error| tf!("launch.error.build_classpath", error = error))?
         .to_string_lossy()
         .into_owned();
     let library_dir = minecraft_dir.join("libraries");
@@ -802,7 +846,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     substitutions.insert("${legacyClassPath}", classpath_string.as_str());
     substitutions.insert("${classpath_separator}", ";");
     substitutions.insert("${library_directory}", path_to_str(&library_dir)?);
-    substitutions.insert("${launcher_name}", "pidorclient2.0");
+    substitutions.insert("${launcher_name}", "prplauncher");
     substitutions.insert("${launcher_version}", env!("CARGO_PKG_VERSION"));
     substitutions.insert("${quickPlayPath}", "");
     substitutions.insert("${quickPlaySingleplayer}", "");
@@ -828,7 +872,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     }
     if settings.use_launcher_language {
         game_args.push("--lang".to_owned());
-        game_args.push(settings.language_code.clone());
+        game_args.push(lang::minecraft_code(&settings.launcher_language).to_owned());
     }
     game_args.extend(split_arguments(&settings.minecraft_arguments));
 
@@ -861,23 +905,23 @@ pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Re
             )
         })
     {
-        return Err("Недопустимое имя сборки".to_owned());
+        return Err(t("launcher.error.invalid_pack_name").to_owned());
     }
     let versions_dir = minecraft_dir
         .join("versions")
         .canonicalize()
-        .map_err(|error| format!("Не удалось открыть папку versions: {error}"))?;
+        .map_err(|error| tf!("launcher.error.open_versions", error = error))?;
     let requested_source = versions_dir.join(version_id);
     let source_metadata = std::fs::symlink_metadata(&requested_source)
-        .map_err(|error| format!("Папка сборки не найдена: {error}"))?;
+        .map_err(|error| tf!("launcher.error.pack_folder_missing", error = error))?;
     if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
-        return Err("Папка сборки не является обычной директорией".to_owned());
+        return Err(t("launcher.error.pack_not_directory").to_owned());
     }
     let source = requested_source
         .canonicalize()
-        .map_err(|error| format!("Не удалось проверить путь сборки: {error}"))?;
+        .map_err(|error| tf!("launcher.error.verify_pack_path", error = error))?;
     if source.parent() != Some(versions_dir.as_path()) || !source.is_dir() {
-        return Err("Путь сборки находится вне папки versions".to_owned());
+        return Err(t("launcher.error.pack_outside_versions").to_owned());
     }
 
     #[cfg(windows)]
@@ -921,22 +965,20 @@ pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Re
         // for the duration of the synchronous Windows Shell call.
         let result = unsafe { SHFileOperationW(&mut operation) };
         if result != 0 {
-            return Err(format!(
-                "Windows не смог переместить сборку в Корзину (код {result})"
-            ));
+            return Err(tf!("launcher.error.recycle_failed", code = result));
         }
         if operation.aborted != 0 {
-            return Err("Перемещение сборки в Корзину было отменено".to_owned());
+            return Err(t("launcher.error.recycle_cancelled").to_owned());
         }
         if source.exists() {
-            return Err("Windows завершил операцию, но папка сборки осталась на месте".to_owned());
+            return Err(t("launcher.error.recycle_still_there").to_owned());
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
         let _ = source;
-        Err("Перемещение сборок в Корзину поддерживается только в Windows".to_owned())
+        Err(t("launcher.error.recycle_only_windows").to_owned())
     }
 }
 
@@ -958,13 +1000,16 @@ pub fn open_modpack_folder(settings: &LauncherSettings) -> Result<(), String> {
         .join("versions")
         .join(&settings.selected_modpack);
     if !path.is_dir() {
-        return Err(format!("папка модпака не найдена: {}", path.display()));
+        return Err(tf!(
+            "launcher.error.pack_folder_not_found",
+            path = path.display()
+        ));
     }
     Command::new("explorer.exe")
         .arg(path)
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("не удалось открыть Проводник: {error}"))
+        .map_err(|error| tf!("launcher.error.open_explorer", error = error))
 }
 
 fn load_auth(minecraft_dir: &Path) -> Result<AuthContext, String> {
@@ -974,24 +1019,24 @@ fn load_auth(minecraft_dir: &Path) -> Result<AuthContext, String> {
     if provided_count == env_names.len() {
         let values = provided.map(|value| value.unwrap_or_default());
         if values.iter().any(|value| value.trim().is_empty()) {
-            return Err("одна или несколько переменных MC_* пусты".to_owned());
+            return Err(t("launch.error.mc_env_empty").to_owned());
         }
         return Ok(AuthContext {
             player_name: values[0].clone(),
             player_uuid: values[1].clone(),
             access_token: values[2].clone(),
-            source: "MC_* environment",
+            source: t("launch.auth_source_env"),
         });
     }
     if provided_count != 0 {
-        return Err("для внешней сессии нужны все три переменные MC_PLAYER_NAME, MC_PLAYER_UUID и MC_ACCESS_TOKEN".to_owned());
+        return Err(t("launch.error.mc_env_incomplete").to_owned());
     }
     let profile = load_free_profile(minecraft_dir)?;
     Ok(AuthContext {
         player_name: profile.username,
         player_uuid: profile.uuid,
         access_token: "null".to_owned(),
-        source: "selected free profile",
+        source: t("launch.auth_source_free"),
     })
 }
 
@@ -1006,7 +1051,7 @@ fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBu
         // a `natives` map; LWJGL extracts its DLLs from the classpath jars.
         let jar = minecraft_dir.join(maven_jar_path(&library.name)?);
         if !jar.is_file() {
-            return Err(format!("библиотека не найдена: {}", jar.display()));
+            return Err(tf!("launch.error.library_missing", path = jar.display()));
         }
         classpath.push(jar);
     }
@@ -1015,7 +1060,10 @@ fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBu
         .join(&version.id)
         .join(format!("{}.jar", version.id));
     if !game_jar.is_file() {
-        return Err(format!("JAR модпака не найден: {}", game_jar.display()));
+        return Err(tf!(
+            "launch.error.game_jar_missing",
+            path = game_jar.display()
+        ));
     }
     classpath.push(game_jar);
     Ok(classpath)
@@ -1024,7 +1072,7 @@ fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBu
 fn maven_jar_path(name: &str) -> Result<PathBuf, String> {
     let parts: Vec<&str> = name.split(':').collect();
     if parts.len() < 3 {
-        return Err(format!("неверное имя Maven-библиотеки: {name}"));
+        return Err(tf!("launch.error.invalid_maven_name", name = name));
     }
     let group = parts[0].replace('.', "\\");
     let artifact = parts[1];
@@ -1095,7 +1143,7 @@ fn rules_allow(rules: Option<&[Rule]>, features: &HashMap<String, bool>) -> Resu
             match rule.action.as_str() {
                 "allow" => allowed = true,
                 "disallow" => allowed = false,
-                other => return Err(format!("неподдерживаемое правило запуска: {other}")),
+                other => return Err(tf!("launch.error.unsupported_rule", rule = other)),
             }
         }
     }
@@ -1164,7 +1212,7 @@ fn count_missing_assets(minecraft_dir: &Path, index: &AssetIndexFile) -> usize {
 
 fn path_to_str(path: &Path) -> Result<&str, String> {
     path.to_str()
-        .ok_or_else(|| format!("путь не является корректной строкой: {}", path.display()))
+        .ok_or_else(|| tf!("launch.error.path_not_utf8", path = path.display()))
 }
 
 #[cfg(test)]
@@ -1177,9 +1225,14 @@ mod tests {
             .unwrap()
             .as_nanos();
         env::temp_dir().join(format!(
-            "pidorclient-profile-test-{}-{stamp}",
+            "prplauncher-profile-test-{}-{stamp}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn default_settings_do_not_preselect_a_fake_modpack() {
+        assert!(LauncherSettings::default().selected_modpack.is_empty());
     }
 
     #[test]
@@ -1321,11 +1374,26 @@ mod tests {
     }
 
     #[test]
+    fn saving_pack_memory_without_existing_pack_folder_is_a_noop() {
+        let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings = PackLaunchSettings {
+            use_launcher_memory: false,
+            memory_mb: 6144,
+        };
+        save_pack_launch_settings(&directory, "", &settings).unwrap();
+        save_pack_launch_settings(&directory, "none", &settings).unwrap();
+        assert!(!directory.join("versions").exists());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn missing_assets_are_not_hidden_by_a_stale_success_marker() {
         let directory = temp_directory();
         let assets = directory.join("assets");
         std::fs::create_dir_all(&assets).unwrap();
-        std::fs::write(assets.join(".pidorclient-assets-ok"), "stale marker").unwrap();
+        std::fs::write(assets.join(".prplauncher-assets-ok"), "stale marker").unwrap();
         let index = AssetIndexFile {
             objects: HashMap::from([(
                 "missing".to_owned(),
@@ -1344,13 +1412,13 @@ mod tests {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let mut command = Command::new("cmd.exe");
         command
-            .args(["/C", "echo pidorclient-no-console-probe"])
+            .args(["/C", "echo prplauncher-no-console-probe"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
         let output = command.output().unwrap();
         assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("pidorclient-no-console-probe"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("prplauncher-no-console-probe"));
     }
 
     #[test]

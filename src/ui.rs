@@ -1,3 +1,4 @@
+use crate::lang::{self, t, tf};
 use crate::launcher::{self, LauncherSettings, ModpackInfo, PackLaunchSettings};
 use crate::versions::{
     self, Catalog, CreateSpec, GameVersion, InstallProgress, LoaderType, LoaderVersion,
@@ -86,14 +87,14 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("pidorclient2.0 · by ankvei")
+            .with_title("PRP Launcher · by ankvei")
             .with_icon(icon)
             .with_inner_size([980.0, 700.0])
             .with_min_inner_size([700.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "pidorclient2.0",
+        "PRP Launcher",
         options,
         Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, settings)))),
     )
@@ -214,14 +215,11 @@ impl LauncherApp {
             delete_pack_pending: None,
             pack_delete_busy: false,
         };
-        app.push_console("pidorclient2.0 готов · by ankvei", false);
+        app.push_console(t("app.ready"), false);
         match workspace_status {
-            Ok(true) => app.push_console(
-                "Созданы рабочие папки лаунчера и локальный файл профиля.",
-                false,
-            ),
+            Ok(true) => app.push_console(t("console.workspace_created"), false),
             Ok(false) => {}
-            Err(error) => app.push_console(format!("Ошибка первичной настройки: {error}"), true),
+            Err(error) => app.push_console(tf!("console.workspace_failed", error = error), true),
         }
         app
     }
@@ -275,6 +273,17 @@ impl LauncherApp {
         {
             return;
         }
+        let selected_pack_exists = !self.settings.selected_modpack.trim().is_empty()
+            && self
+                .packs
+                .iter()
+                .any(|pack| pack.id == self.settings.selected_modpack);
+        if !selected_pack_exists {
+            let message = t("status.create_pack_required").to_owned();
+            self.status = Some((message.clone(), true));
+            self.push_console(message, true);
+            return;
+        }
         self.launch_clock = Some(Instant::now());
         match launcher::save_free_nickname(&self.settings.minecraft_dir, &self.nickname) {
             Ok(profile) => self.nickname = profile.username,
@@ -291,9 +300,12 @@ impl LauncherApp {
         self.loading_screen_marker_seen = false;
         self.menu_marker_seen = false;
         self.world_marker_seen = false;
-        self.status = Some(("Подготовка запуска…".to_owned(), false));
+        self.status = Some((t("status.preparing_launch").to_owned(), false));
         self.push_console(
-            format!("Подготовка профиля {}…", self.settings.selected_modpack),
+            tf!(
+                "console.preparing_profile",
+                version = self.settings.selected_modpack
+            ),
             false,
         );
         let settings = self.settings.clone();
@@ -306,9 +318,9 @@ impl LauncherApp {
         };
         self.repair_busy = true;
         self.install_progress = None;
-        self.status = Some(("Восстанавливаю недостающие файлы игры…".to_owned(), false));
+        self.status = Some((t("status.restoring_files").to_owned(), false));
         self.push_console(
-            format!("Восстановление зависимостей для {}…", plan.version_id()),
+            tf!("console.restoring_profile", version = plan.version_id()),
             false,
         );
         let sender = self.sender.clone();
@@ -333,7 +345,7 @@ impl LauncherApp {
         };
         self.pack_delete_busy = true;
         self.status = Some((
-            format!("Перемещаю сборку {version_id} в Корзину Windows…"),
+            tf!("status.moving_to_recycle_bin", version = version_id),
             false,
         ));
         let sender = self.sender.clone();
@@ -405,7 +417,7 @@ impl LauncherApp {
             return;
         }
         let Some((loader_type, game_version)) = self.current_selection() else {
-            self.status = Some(("Выбери загрузчик и версию Minecraft".to_owned(), true));
+            self.status = Some((t("status.select_loader_and_version").to_owned(), true));
             return;
         };
         let Some(loader_version) = self
@@ -413,10 +425,7 @@ impl LauncherApp {
             .get(self.selected_loader_version)
             .cloned()
         else {
-            self.status = Some((
-                "Для выбранной версии нет подходящей версии загрузчика".to_owned(),
-                true,
-            ));
+            self.status = Some((t("status.no_loader_version").to_owned(), true));
             return;
         };
         let name = self.create_name.trim().to_owned();
@@ -433,7 +442,7 @@ impl LauncherApp {
         let ctx = ctx.clone();
         self.install_busy = true;
         self.install_progress = None;
-        self.push_console(format!("Создание новой сборки {name}…"), false);
+        self.push_console(tf!("console.creating_pack", name = name), false);
         thread::spawn(move || {
             let result = versions::create_modpack(&minecraft_dir, &spec, |progress| {
                 let _ = sender.send(AppEvent::InstallProgress(progress));
@@ -458,18 +467,18 @@ impl LauncherApp {
                     asset_validation,
                     spawn,
                 } => {
-                    self.status = Some((format!("Запущена сборка {version}"), false));
+                    self.status = Some((tf!("status.game_started", version = version), false));
                     let click_to_spawn = self
                         .launch_clock
                         .map(|started| started.elapsed())
                         .unwrap_or_default();
                     self.push_console(
-                        format!(
-                            "Замер старта: подготовка {:.0} мс (проверка assets {:.0} мс внутри этапа) · spawn Java {:.0} мс · клик→Java {:.0} мс",
-                            preparation.as_secs_f64() * 1000.0,
-                            asset_validation.as_secs_f64() * 1000.0,
-                            spawn.as_secs_f64() * 1000.0,
-                            click_to_spawn.as_secs_f64() * 1000.0
+                        tf!(
+                            "console.launch_timing",
+                            preparation = format!("{:.0}", preparation.as_secs_f64() * 1000.0),
+                            assets = format!("{:.0}", asset_validation.as_secs_f64() * 1000.0),
+                            spawn = format!("{:.0}", spawn.as_secs_f64() * 1000.0),
+                            total = format!("{:.0}", click_to_spawn.as_secs_f64() * 1000.0)
                         ),
                         false,
                     );
@@ -480,12 +489,8 @@ impl LauncherApp {
                 AppEvent::GameExited(code) => {
                     self.launch_in_progress = false;
                     self.launch_clock = None;
-                    self.status =
-                        Some((format!("Minecraft завершил работу · код {code}"), code != 0));
-                    self.push_console(
-                        format!("Minecraft завершил работу с кодом {code}"),
-                        code != 0,
-                    );
+                    self.status = Some((tf!("status.game_exited", code = code), code != 0));
+                    self.push_console(tf!("console.game_exited", code = code), code != 0);
                     if self.settings.hide_launcher_during_game {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -513,9 +518,9 @@ impl LauncherApp {
                         self.push_console(launch_error, true);
                     } else {
                         self.status = Some((
-                            format!(
-                                "Не хватает игровых файлов; требуется восстановление для {}",
-                                plan.version_id()
+                            tf!(
+                                "status.repair_required",
+                                version = plan.version_id()
                             ),
                             false,
                         ));
@@ -530,10 +535,7 @@ impl LauncherApp {
                     self.install_progress = None;
                     match result {
                         Ok(()) => {
-                            self.push_console(
-                                "Зависимости восстановлены; проверяю готовность профиля…",
-                                false,
-                            );
+                            self.push_console(t("console.repair_complete"), false);
                             spawn_game_process(settings, self.sender.clone(), ctx.clone());
                         }
                         Err(error) => {
@@ -551,11 +553,11 @@ impl LauncherApp {
                         Ok(()) => {
                             self.refresh_packs();
                             self.status = Some((
-                                format!("Сборка {version_id} перемещена в Корзину Windows"),
+                                tf!("status.pack_deleted", version = version_id),
                                 false,
                             ));
                             self.push_console(
-                                format!("Сборка {version_id} отправлена в Корзину Windows"),
+                                tf!("console.pack_deleted", version = version_id),
                                 false,
                             );
                         }
@@ -605,8 +607,8 @@ impl LauncherApp {
                             self.create_open = false;
                             self.refresh_packs();
                             self.set_selected_pack(name.clone());
-                            self.status = Some((format!("Сборка {name} создана"), false));
-                            self.push_console(format!("Сборка {name} успешно создана"), false);
+                            self.status = Some((tf!("status.pack_created", name = name), false));
+                            self.push_console(tf!("console.pack_created", name = name), false);
                         }
                         Err(error) => {
                             self.status = Some((error.clone(), true));
@@ -627,9 +629,9 @@ impl LauncherApp {
         if !self.minecraft_boot_marker_seen && lower.contains("loading minecraft") {
             self.minecraft_boot_marker_seen = true;
             self.push_console(
-                format!(
-                    "Измерение: Java дошла до загрузчика Minecraft через {:.2} с",
-                    elapsed
+                tf!(
+                    "console.measure_minecraft_loader",
+                    seconds = format!("{elapsed:.2}")
                 ),
                 false,
             );
@@ -641,9 +643,9 @@ impl LauncherApp {
         {
             self.first_window_seen = true;
             self.push_console(
-                format!(
-                    "Измерение: первый маркер создания окна через {:.2} с",
-                    elapsed
+                tf!(
+                    "console.measure_window_created",
+                    seconds = format!("{elapsed:.2}")
                 ),
                 false,
             );
@@ -655,9 +657,9 @@ impl LauncherApp {
         {
             self.loading_screen_marker_seen = true;
             self.push_console(
-                format!(
-                    "Измерение: клик→маркер загрузочного экрана (начало ресурсов) через {:.2} с",
-                    elapsed
+                tf!(
+                    "console.measure_loading_screen",
+                    seconds = format!("{elapsed:.2}")
                 ),
                 false,
             );
@@ -669,9 +671,9 @@ impl LauncherApp {
         {
             self.menu_marker_seen = true;
             self.push_console(
-                format!(
-                    "Измерение: маркер инициализации ресурсов/звука через {:.2} с (само меню не подтверждено)",
-                    elapsed
+                tf!(
+                    "console.measure_resources_ready",
+                    seconds = format!("{elapsed:.2}")
                 ),
                 false,
             );
@@ -684,9 +686,9 @@ impl LauncherApp {
         {
             self.world_marker_seen = true;
             self.push_console(
-                format!(
-                    "Измерение: маркер загрузки мира/сервера через {:.2} с",
-                    elapsed
+                tf!(
+                    "console.measure_world_loading",
+                    seconds = format!("{elapsed:.2}")
                 ),
                 false,
             );
@@ -701,7 +703,7 @@ impl LauncherApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new("pidorclient2.0")
+                            RichText::new("PRP Launcher")
                                 .size(23.0)
                                 .strong()
                                 .color(TEXT),
@@ -709,12 +711,17 @@ impl LauncherApp {
                         ui.label(RichText::new("by ankvei").size(12.0).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if draw_icon_action(ui, &self.icons.reload, "Обновить", PANEL_LIGHT)
-                        {
+                        if draw_icon_action(
+                            ui,
+                            &self.icons.reload,
+                            t("header.refresh"),
+                            PANEL_LIGHT,
+                        ) {
                             self.refresh_packs();
-                            self.push_console("Список локальных сборок обновлён", false);
+                            self.push_console(t("console.packs_refreshed"), false);
                         }
-                        if draw_icon_action(ui, &self.icons.folder, "Папка", PANEL_LIGHT) {
+                        if draw_icon_action(ui, &self.icons.folder, t("header.folder"), PANEL_LIGHT)
+                        {
                             match launcher::open_modpack_folder(&self.settings) {
                                 Ok(()) => {}
                                 Err(error) => {
@@ -723,8 +730,12 @@ impl LauncherApp {
                                 }
                             }
                         }
-                        if draw_icon_action(ui, &self.icons.settings, "Настройки", PANEL_LIGHT)
-                        {
+                        if draw_icon_action(
+                            ui,
+                            &self.icons.settings,
+                            t("header.settings"),
+                            PANEL_LIGHT,
+                        ) {
                             self.settings_draft = Some(self.settings.clone());
                             self.directory_edit = self.settings.minecraft_dir.display().to_string();
                             self.pack_launch_settings = launcher::load_pack_launch_settings(
@@ -738,15 +749,32 @@ impl LauncherApp {
             });
         ui.add_space(14.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("НИКНЕЙМ").size(10.0).strong().color(MUTED));
-            ui.add_sized(
-                [ui.available_width().min(205.0), 36.0],
-                egui::TextEdit::singleline(&mut self.nickname)
-                    .text_color(Color32::WHITE)
-                    .hint_text(RichText::new("Никнейм").color(Color32::from_rgb(175, 190, 198))),
+            ui.label(
+                RichText::new(t("main.nickname"))
+                    .size(10.0)
+                    .strong()
+                    .color(MUTED),
             );
+            ui.scope(|ui| {
+                ui.spacing_mut().button_padding.y = 0.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.add_sized(
+                    [ui.available_width().min(205.0), 18.0],
+                    egui::TextEdit::singleline(&mut self.nickname)
+                        .text_color(Color32::WHITE)
+                        .hint_text(
+                            RichText::new(t("main.nickname_hint"))
+                                .color(Color32::from_rgb(175, 190, 198)),
+                        ),
+                );
+            });
             ui.add_space(14.0);
-            ui.label(RichText::new("СБОРКА").size(10.0).strong().color(MUTED));
+            ui.label(
+                RichText::new(t("main.pack"))
+                    .size(10.0)
+                    .strong()
+                    .color(MUTED),
+            );
             let mut selected_pack = self.settings.selected_modpack.clone();
             let remove_requested = draw_pack_combo(ui, &mut selected_pack, &self.packs);
             if selected_pack != self.settings.selected_modpack {
@@ -758,10 +786,7 @@ impl LauncherApp {
                     || self.install_busy
                     || self.pack_delete_busy
                 {
-                    self.status = Some((
-                        "Нельзя убрать сборку во время запуска или установки".to_owned(),
-                        true,
-                    ));
+                    self.status = Some((t("status.cannot_remove_pack_busy").to_owned(), true));
                 } else {
                     self.delete_pack_pending = Some(version_id);
                 }
@@ -782,8 +807,14 @@ impl LauncherApp {
                         && !self.repair_busy
                         && !self.install_busy
                         && !self.pack_delete_busy,
-                    egui::Button::new(RichText::new("Запустить").size(15.0).strong().color(TEXT))
-                        .fill(Color32::from_rgb(30, 123, 148)),
+                    egui::Button::new(
+                        RichText::new(t("main.launch"))
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .min_size(Vec2::new(150.0, 36.0))
+                    .fill(Color32::from_rgb(30, 123, 148)),
                 )
                 .clicked()
             {
@@ -803,28 +834,39 @@ impl LauncherApp {
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("Восстановление файлов игры")
+        egui::Window::new(t("repair.window_title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(510.0)
             .show(ctx, |ui| {
                 set_light_controls(ui);
-                ui.label(format!("Для профиля {version_id} не хватает файлов: {missing_files}."));
-                ui.label(format!(
-                    "Оценка загрузки: {}.",
-                    format_bytes(download_bytes)
+                ui.label(tf!(
+                    "repair.missing_files",
+                    version = version_id,
+                    count = missing_files
+                ));
+                ui.label(tf!(
+                    "repair.download_estimate",
+                    size = format_bytes(download_bytes)
                 ));
                 ui.add_space(6.0);
-                ui.label("Загружаются только недостающие Java Runtime, библиотеки и assets. При необходимости восстанавливаются client JAR и natives выбранной версии; mods, saves, профиль JSON и настройки не перезаписываются.");
+                ui.label(t("repair.description"));
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("Причина проверки: {launch_error}")).size(11.0).color(MUTED));
+                ui.label(
+                    RichText::new(tf!(
+                        "repair.reason",
+                        error = launch_error
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if dialog_button(ui, "Скачать и восстановить", PINK) {
+                    if dialog_button(ui, t("repair.confirm"), PINK) {
                         confirm = true;
                     }
-                    if dialog_button(ui, "Отмена", Color32::from_rgb(34, 103, 126)) {
+                    if dialog_button(ui, t("common.cancel"), Color32::from_rgb(34, 103, 126)) {
                         cancel = true;
                     }
                 });
@@ -835,10 +877,7 @@ impl LauncherApp {
             self.repair_pending = None;
             self.launch_in_progress = false;
             self.launch_clock = None;
-            self.status = Some((
-                "Восстановление отменено; файлы игры не загружались".to_owned(),
-                false,
-            ));
+            self.status = Some((t("status.repair_cancelled").to_owned(), false));
         }
     }
 
@@ -849,7 +888,7 @@ impl LauncherApp {
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new("Убрать сборку")
+        egui::Window::new(t("delete.window_title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -859,18 +898,22 @@ impl LauncherApp {
                 if self.pack_delete_busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Перемещение в Корзину Windows…");
+                        ui.label(t("delete.moving"));
                     });
                 } else {
-                    ui.label(format!("Переместить «{version_id}» в Корзину Windows?"));
+                    ui.label(tf!("delete.question", version = version_id));
                     ui.add_space(5.0);
-                    ui.label(RichText::new("Папка сборки целиком отправится в Корзину. Её можно будет восстановить оттуда.").size(11.0).color(MUTED));
+                    ui.label(
+                        RichText::new(t("delete.description"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if dialog_button(ui, "В Корзину", Color32::from_rgb(177, 52, 70)) {
+                        if dialog_button(ui, t("delete.confirm"), Color32::from_rgb(177, 52, 70)) {
                             confirm = true;
                         }
-                        if dialog_button(ui, "Отмена", Color32::from_rgb(34, 103, 126)) {
+                        if dialog_button(ui, t("common.cancel"), Color32::from_rgb(34, 103, 126)) {
                             cancel = true;
                         }
                     });
@@ -893,7 +936,7 @@ impl LauncherApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("ВНУТРЕННЯЯ КОНСОЛЬ")
+                        RichText::new(t("console.title"))
                             .size(10.0)
                             .strong()
                             .color(MUTED),
@@ -902,18 +945,28 @@ impl LauncherApp {
                     if self.launch_in_progress {
                         ui.spinner();
                         let activity = if self.repair_busy {
-                            "Восстанавливаю файлы игры"
+                            t("console.activity_repairing")
                         } else if self.repair_pending.is_some() {
-                            "Ожидаю подтверждения загрузки"
+                            t("console.activity_awaiting_repair")
                         } else {
-                            "Minecraft запускается / работает"
+                            t("console.activity_running")
                         };
                         ui.label(RichText::new(activity).size(10.0).color(PINK_LIGHT));
                     }
-                    if ui.button("Скопировать все").clicked() {
+                    let console_button_size = Vec2::new(140.0, 24.0);
+                    if ui
+                        .add(
+                            egui::Button::new(t("console.copy_all"))
+                                .min_size(console_button_size),
+                        )
+                        .clicked()
+                    {
                         copy_all = true;
                     }
-                    if ui.small_button("Очистить").clicked() {
+                    if ui
+                        .add(egui::Button::new(t("console.clear")).min_size(console_button_size))
+                        .clicked()
+                    {
                         self.console.clear();
                     }
                 });
@@ -959,7 +1012,7 @@ impl LauncherApp {
                 .collect::<Vec<_>>()
                 .join("\n");
             ui.ctx().copy_text(text);
-            self.clipboard_notice = Some(("Консоль скопирована".to_owned(), Instant::now()));
+            self.clipboard_notice = Some((t("console.copied").to_owned(), Instant::now()));
         }
         if self
             .clipboard_notice
@@ -982,7 +1035,7 @@ impl LauncherApp {
         let mut save = false;
         let mut browse_directory = false;
         let mut browse_java = false;
-        egui::Window::new("Настройки · pidorclient2.0")
+        egui::Window::new(t("settings.window_title"))
             .open(&mut window_open)
             .collapsible(false)
             .resizable(true)
@@ -993,7 +1046,7 @@ impl LauncherApp {
                     return;
                 };
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Игровая папка");
+                    ui.heading(t("settings.section.game_folder"));
                     ui.horizontal_wrapped(|ui| {
                         let response = ui.add_sized(
                             [ui.available_width().min(430.0), 32.0],
@@ -1003,14 +1056,14 @@ impl LauncherApp {
                         if response.changed() {
                             draft.minecraft_dir = PathBuf::from(&self.directory_edit);
                         }
-                        if dialog_button(ui, "Обзор…", Color32::from_rgb(34, 103, 126)) {
+                        if dialog_button(ui, t("common.browse"), Color32::from_rgb(34, 103, 126)) {
                             browse_directory = true;
                         }
                     });
                     ui.separator();
-                    ui.heading("Окно и язык");
+                    ui.heading(t("settings.section.window_language"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Разрешение");
+                        ui.label(t("settings.resolution"));
                         with_white_input(ui, |ui| {
                             ui.add(egui::DragValue::new(&mut draft.width).range(320..=7680));
                         });
@@ -1018,40 +1071,67 @@ impl LauncherApp {
                         with_white_input(ui, |ui| {
                             ui.add(egui::DragValue::new(&mut draft.height).range(240..=4320));
                         });
-                        ui.checkbox(&mut draft.fullscreen, "На весь экран");
+                        ui.checkbox(&mut draft.fullscreen, t("settings.fullscreen"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t("settings.launcher_language"));
+                        let languages = lang::available();
+                        let selected_name = languages
+                            .iter()
+                            .find(|language| language.id == draft.launcher_language)
+                            .map(|language| language.name.clone())
+                            .unwrap_or_else(|| draft.launcher_language.clone());
+                        with_white_input(ui, |ui| {
+                            egui::ComboBox::from_id_salt("settings-launcher-language")
+                                .selected_text(selected_name)
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    set_light_controls(ui);
+                                    for language in &languages {
+                                        ui.selectable_value(
+                                            &mut draft.launcher_language,
+                                            language.id.to_owned(),
+                                            &language.name,
+                                        );
+                                    }
+                                });
+                        });
                     });
                     ui.checkbox(
                         &mut draft.use_launcher_language,
-                        "Использовать русский язык лаунчера в Minecraft",
+                        t("settings.use_launcher_language"),
                     );
                     ui.checkbox(
                         &mut draft.hide_launcher_during_game,
-                        "Скрывать лаунчер, пока запущена игра",
+                        t("settings.hide_launcher"),
                     );
                     ui.separator();
-                    ui.heading("Аргументы запуска");
+                    ui.heading(t("settings.section.arguments"));
                     ui.add_sized(
                         [ui.available_width(), 34.0],
                         egui::TextEdit::singleline(&mut draft.minecraft_arguments)
                             .text_color(Color32::WHITE)
-                            .hint_text("Например: --server example.org"),
+                            .hint_text(t("settings.arguments_hint")),
                     );
                     ui.separator();
-                    ui.heading("Java и память по умолчанию");
+                    ui.heading(t("settings.section.java_memory"));
                     ui.horizontal_wrapped(|ui| {
                         let java = draft
                             .java_path
                             .as_ref()
                             .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| "Java из .minecraft\\runtime".to_owned());
+                            .unwrap_or_else(|| t("settings.java_auto").to_owned());
                         ui.label(RichText::new(java).color(DARK_TEXT));
-                        if dialog_button(ui, "Выбрать Java…", Color32::from_rgb(34, 103, 126))
-                        {
+                        if dialog_button(
+                            ui,
+                            t("settings.browse_java"),
+                            Color32::from_rgb(34, 103, 126),
+                        ) {
                             browse_java = true;
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Память лаунчера");
+                        ui.label(t("settings.launcher_memory"));
                         with_visible_slider(ui, |ui| {
                             ui.add(
                                 egui::Slider::new(&mut draft.memory_mb, 512..=16247)
@@ -1063,22 +1143,22 @@ impl LauncherApp {
                             ui.add(
                                 egui::DragValue::new(&mut draft.memory_mb)
                                     .range(512..=16247)
-                                    .suffix(" МБ"),
+                                    .suffix(t("common.mb_suffix")),
                             );
                         });
                     });
                     ui.separator();
-                    ui.heading(format!(
-                        "Память сборки · {}",
-                        self.settings.selected_modpack
+                    ui.heading(tf!(
+                        "settings.section.pack_memory",
+                        pack = self.settings.selected_modpack
                     ));
                     ui.checkbox(
                         &mut self.pack_launch_settings.use_launcher_memory,
-                        "Использовать общую память лаунчера",
+                        t("settings.use_launcher_memory"),
                     );
                     if !self.pack_launch_settings.use_launcher_memory {
                         ui.horizontal(|ui| {
-                            ui.label("Память сборки");
+                            ui.label(t("settings.pack_memory"));
                             with_visible_slider(ui, |ui| {
                                 ui.add(
                                     egui::Slider::new(
@@ -1093,7 +1173,7 @@ impl LauncherApp {
                                 ui.add(
                                     egui::DragValue::new(&mut self.pack_launch_settings.memory_mb)
                                         .range(512..=16247)
-                                        .suffix(" МБ"),
+                                        .suffix(t("common.mb_suffix")),
                                 );
                             });
                         });
@@ -1103,10 +1183,10 @@ impl LauncherApp {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if dialog_button(ui, "Сохранить", PINK) {
+                        if dialog_button(ui, t("common.save"), PINK) {
                             save = true;
                         }
-                        if dialog_button(ui, "Отмена", Color32::from_rgb(34, 103, 126)) {
+                        if dialog_button(ui, t("common.cancel"), Color32::from_rgb(34, 103, 126)) {
                             close = true;
                         }
                     });
@@ -1120,7 +1200,7 @@ impl LauncherApp {
                 .map(|draft| draft.minecraft_dir.clone())
                 .unwrap_or_default();
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Выбрать папку .minecraft")
+                .set_title(t("settings.pick_game_folder"))
                 .set_directory(current)
                 .pick_folder()
             {
@@ -1149,11 +1229,11 @@ impl LauncherApp {
                 return;
             };
             if !draft.minecraft_dir.is_dir() {
-                self.status = Some(("Указанная папка игры не найдена".to_owned(), true));
+                self.status = Some((t("status.game_folder_not_found").to_owned(), true));
             } else if draft.width < 320 || draft.height < 240 {
-                self.status = Some(("Укажи корректное разрешение".to_owned(), true));
+                self.status = Some((t("status.invalid_resolution").to_owned(), true));
             } else if draft.java_path.as_ref().is_some_and(|path| !path.is_file()) {
-                self.status = Some(("Выбранный java.exe не найден".to_owned(), true));
+                self.status = Some((t("status.java_not_found").to_owned(), true));
             } else if let Err(error) = launcher::save_settings(draft) {
                 self.status = Some((error, true));
             } else if let Err(error) = launcher::save_pack_launch_settings(
@@ -1164,15 +1244,12 @@ impl LauncherApp {
                 self.status = Some((error, true));
             } else {
                 self.settings = draft.clone();
-                self.packs = launcher::discover_modpacks(&self.settings.minecraft_dir);
-                self.pack_launch_settings = launcher::load_pack_launch_settings(
-                    &self.settings.minecraft_dir,
-                    &self.settings.selected_modpack,
-                );
+                lang::set_language(&self.settings.launcher_language);
+                self.refresh_packs();
                 self.settings_draft = None;
                 self.settings_open = false;
-                self.status = Some(("Настройки сохранены".to_owned(), false));
-                self.push_console("Настройки сохранены", false);
+                self.status = Some((t("status.settings_saved").to_owned(), false));
+                self.push_console(t("console.settings_saved"), false);
             }
         }
     }
@@ -1185,7 +1262,7 @@ impl LauncherApp {
         let mut close = false;
         let mut window_open = true;
         let mut create = false;
-        egui::Window::new("Создать сборку")
+        egui::Window::new(t("create.window_title"))
             .open(&mut window_open)
             .collapsible(false)
             .resizable(true)
@@ -1193,29 +1270,27 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 set_light_controls(ui);
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Новая сборка");
+                    ui.heading(t("create.heading"));
                     ui.label(
-                        RichText::new(
-                            "Будет создана отдельная версия; существующие профили не изменяются.",
-                        )
-                        .size(12.0)
-                        .color(MUTED),
+                        RichText::new(t("create.description"))
+                            .size(12.0)
+                            .color(MUTED),
                     );
                     ui.add_sized(
                         [ui.available_width(), 34.0],
                         egui::TextEdit::singleline(&mut self.create_name)
                             .text_color(Color32::WHITE)
-                            .hint_text("Название сборки, например my_modpack"),
+                            .hint_text(t("create.name_hint")),
                     );
                     ui.separator();
                     if let Some(catalog) = self.catalog.as_ref() {
                         let loaders = catalog.loader_types.clone();
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Загрузчик");
+                            ui.label(t("create.loader"));
                             let selected = loaders
                                 .get(self.selected_loader)
                                 .map(|loader| loader.name.as_str())
-                                .unwrap_or("Нет загрузчиков");
+                                .unwrap_or_else(|| t("create.no_loaders"));
                             with_white_input(ui, |ui| {
                                 egui::ComboBox::from_id_salt("create-loader")
                                     .selected_text(selected)
@@ -1247,7 +1322,7 @@ impl LauncherApp {
                             let game_name = games
                                 .get(self.selected_game_version)
                                 .map(|game| game.name.as_str())
-                                .unwrap_or("Нет версий");
+                                .unwrap_or_else(|| t("create.no_versions"));
                             with_white_input(ui, |ui| {
                                 egui::ComboBox::from_id_salt("create-game")
                                     .selected_text(game_name)
@@ -1274,16 +1349,16 @@ impl LauncherApp {
                         if self.loader_versions_loading {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Получаю версии загрузчика…");
+                                ui.label(t("create.loading_loader_versions"));
                             });
                         } else if !self.loader_versions.is_empty() {
                             let selected = self
                                 .loader_versions
                                 .get(self.selected_loader_version)
                                 .map(|version| version.name.as_str())
-                                .unwrap_or("Выбери версию");
+                                .unwrap_or_else(|| t("create.select_version"));
                             ui.horizontal(|ui| {
-                                ui.label("Версия загрузчика");
+                                ui.label(t("create.loader_version"));
                                 with_white_input(ui, |ui| {
                                     egui::ComboBox::from_id_salt("create-loader-version")
                                         .selected_text(selected)
@@ -1297,7 +1372,10 @@ impl LauncherApp {
                                                     if version.maturity.as_deref().is_some_and(
                                                         |value| value.contains("recomme"),
                                                     ) {
-                                                        format!("{} · рекомендуемая", version.name)
+                                                        tf!(
+                                                            "create.recommended",
+                                                            version = version.name
+                                                        )
                                                     } else {
                                                         version.name.clone()
                                                     };
@@ -1314,21 +1392,21 @@ impl LauncherApp {
                     } else if self.catalog_loading {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Загружаю каталог доступных версий…");
+                            ui.label(t("create.loading_catalog"));
                         });
                     }
                     if let Some(error) = &self.catalog_error {
                         ui.colored_label(Color32::DARK_RED, error);
                     }
                     ui.separator();
-                    ui.heading("Память новой сборки");
+                    ui.heading(t("create.memory_heading"));
                     ui.checkbox(
                         &mut self.create_use_launcher_memory,
-                        "Использовать общие настройки памяти лаунчера",
+                        t("create.use_launcher_memory"),
                     );
                     if !self.create_use_launcher_memory {
                         ui.horizontal(|ui| {
-                            ui.label("Память сборки");
+                            ui.label(t("settings.pack_memory"));
                             with_visible_slider(ui, |ui| {
                                 ui.add(
                                     egui::Slider::new(&mut self.create_memory_mb, 512..=16247)
@@ -1340,7 +1418,7 @@ impl LauncherApp {
                                 ui.add(
                                     egui::DragValue::new(&mut self.create_memory_mb)
                                         .range(512..=16247)
-                                        .suffix(" МБ"),
+                                        .suffix(t("common.mb_suffix")),
                                 );
                             });
                         });
@@ -1363,7 +1441,7 @@ impl LauncherApp {
                             .add_enabled(
                                 !self.install_busy,
                                 egui::Button::new(
-                                    RichText::new("Создать сборку")
+                                    RichText::new(t("create.create_button"))
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
@@ -1376,8 +1454,10 @@ impl LauncherApp {
                         if ui
                             .add_enabled(
                                 !self.install_busy,
-                                egui::Button::new(RichText::new("Отмена").color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(34, 103, 126)),
+                                egui::Button::new(
+                                    RichText::new(t("common.cancel")).color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(34, 103, 126)),
                             )
                             .clicked()
                         {
@@ -1451,9 +1531,11 @@ fn spawn_or_offer_repair(settings: LauncherSettings, sender: Sender<AppEvent>, c
                     let _ = sender.send(AppEvent::GameFailed(launch_error));
                 }
                 Err(repair_error) => {
-                    let _ = sender.send(AppEvent::GameFailed(format!(
-                            "{launch_error}\nНе удалось подготовить безопасное восстановление: {repair_error}"
-                        )));
+                    let _ = sender.send(AppEvent::GameFailed(tf!(
+                        "repair.preflight_failed",
+                        launch_error = launch_error,
+                        repair_error = repair_error
+                    )));
                 }
             }
             let _ = ctx.request_repaint();
@@ -1495,8 +1577,9 @@ fn wait_for_game(
     let exit_code = match child.wait() {
         Ok(status) => status.code().unwrap_or(1) as u8,
         Err(error) => {
-            let _ = sender.send(AppEvent::GameFailed(format!(
-                "Не удалось дождаться завершения Minecraft: {error}"
+            let _ = sender.send(AppEvent::GameFailed(tf!(
+                "launch.error.wait_game",
+                error = error
             )));
             let _ = ctx.request_repaint();
             return;
@@ -1615,7 +1698,7 @@ fn draw_create_button(ui: &mut egui::Ui) -> bool {
     ui.painter().text(
         egui::pos2(rect.center().x + 8.0, rect.center().y),
         Align2::CENTER_CENTER,
-        "Создать",
+        t("main.create"),
         egui::FontId::proportional(14.0),
         TEXT,
     );
@@ -1628,7 +1711,7 @@ fn draw_pack_combo(
     packs: &[ModpackInfo],
 ) -> Option<String> {
     let label = if selected.is_empty() {
-        "Нет сборок".to_owned()
+        t("main.no_packs").to_owned()
     } else {
         selected.clone()
     };

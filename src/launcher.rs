@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
@@ -59,7 +59,8 @@ impl Default for LauncherSettings {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PackLaunchSettings {
     pub use_launcher_memory: bool,
     pub memory_mb: u32,
@@ -334,12 +335,55 @@ pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String>
     Ok(!initialized)
 }
 
-pub fn load_pack_launch_settings(minecraft_dir: &Path, version_id: &str) -> PackLaunchSettings {
+fn local_pack_settings_path(minecraft_dir: &Path, version_id: &str) -> PathBuf {
+    minecraft_dir
+        .join("versions")
+        .join(version_id)
+        .join("PRPLauncherSettings.json")
+}
+
+pub fn is_external_tlauncher_profile(minecraft_dir: &Path, version_id: &str) -> bool {
     let path = minecraft_dir
         .join("versions")
         .join(version_id)
         .join("TLauncherAdditional.json");
-    let Ok(bytes) = std::fs::read(path) else {
+    let value = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let Some(value) = value else {
+        return true;
+    };
+    let modpack_name = value
+        .get("modpack")
+        .and_then(|modpack| modpack.get("name"))
+        .and_then(Value::as_str);
+    modpack_name != Some(version_id)
+}
+
+pub fn load_pack_launch_settings(minecraft_dir: &Path, version_id: &str) -> PackLaunchSettings {
+    let external_profile = is_external_tlauncher_profile(minecraft_dir, version_id);
+    let tla_path = minecraft_dir
+        .join("versions")
+        .join(version_id)
+        .join("TLauncherAdditional.json");
+    if external_profile {
+        let mut settings = std::fs::read(local_pack_settings_path(minecraft_dir, version_id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PackLaunchSettings>(&bytes).ok())
+            .unwrap_or_default();
+        settings.tl_skin_cape = std::fs::read(tla_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|value| {
+                value
+                    .get("activateSkinCapeForUserVersion")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || value.get("skinVersion").and_then(Value::as_bool) == Some(true)
+            });
+        return settings;
+    }
+    let Ok(bytes) = std::fs::read(tla_path) else {
         return PackLaunchSettings::default();
     };
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -372,9 +416,21 @@ pub fn save_pack_launch_settings(
     if version_id.trim().is_empty() {
         return Ok(());
     }
+    validate_modpack_id(version_id)?;
     let version_dir = minecraft_dir.join("versions").join(version_id);
     if !version_dir.is_dir() {
         return Ok(());
+    }
+    if is_external_tlauncher_profile(minecraft_dir, version_id) {
+        let path = local_pack_settings_path(minecraft_dir, version_id);
+        let local = serde_json::to_value(settings).map_err(|error| {
+            tf!(
+                "launcher.error.serialize_json",
+                path = path.display(),
+                error = error
+            )
+        })?;
+        return write_json_atomically(&path, &local);
     }
     let path = version_dir.join("TLauncherAdditional.json");
     let mut value = if path.is_file() {
@@ -732,6 +788,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     if version.id != settings.selected_modpack {
         return Err(t("launch.error.version_id_mismatch").to_owned());
     }
+    let main_class = resolved_main_class(&version.main_class, &version.libraries);
     let java = settings.java_path.clone().unwrap_or_else(|| {
         let component = version
             .java_version
@@ -771,7 +828,11 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
         return Err(t("launch.error.memory_too_low").to_owned());
     }
 
-    let classpath = build_classpath(minecraft_dir, &version)?
+    let mut classpath = build_classpath(minecraft_dir, &version)?;
+    classpath.extend(tlauncher_additional_classpath(minecraft_dir, &version_dir)?);
+    let mut seen_classpath = HashSet::new();
+    classpath.retain(|path| seen_classpath.insert(path.clone()));
+    let classpath = classpath
         .iter()
         .map(|path| path_without_windows_extended_prefix(path))
         .collect::<Vec<_>>();
@@ -826,21 +887,14 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     let library_dir = path_without_windows_extended_prefix(&minecraft_dir.join("libraries"));
     let resolution_width = settings.width.to_string();
     let resolution_height = settings.height.to_string();
-    let modpack_memory = version_dir
-        .join("TLauncherAdditional.json")
-        .exists()
-        .then(|| {
-            std::fs::read(version_dir.join("TLauncherAdditional.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|additional| additional.get("modpack").cloned())
-        })
-        .flatten()
-        .filter(|modpack| modpack.get("modpackMemory").and_then(Value::as_bool) == Some(true))
-        .and_then(|modpack| modpack.get("memory").and_then(Value::as_u64))
-        .and_then(|memory| u32::try_from(memory).ok())
-        .filter(|memory| *memory >= 512);
-    let memory = format!("-Xmx{}M", modpack_memory.unwrap_or(settings.memory_mb));
+    let pack_settings = load_pack_launch_settings(minecraft_dir, &settings.selected_modpack);
+    let memory = if pack_settings.use_launcher_memory {
+        settings.memory_mb
+    } else {
+        pack_settings.memory_mb
+    }
+    .clamp(512, 16384);
+    let memory = format!("-Xmx{}M", memory);
 
     let mut substitutions = HashMap::new();
     substitutions.insert("${auth_player_name}", auth.player_name.as_str());
@@ -889,6 +943,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     }
     let mut game_args = select_arguments(&version.arguments.game, &features)?;
     replace_all(&mut game_args, &substitutions);
+    ensure_optifine_tweaker(main_class, &version.libraries, &mut game_args);
     if settings.fullscreen && !game_args.iter().any(|arg| arg == "--fullscreen") {
         game_args.push("--fullscreen".to_owned());
     }
@@ -897,7 +952,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     Ok(LaunchPlan {
         info: InstallationInfo {
             version_id: version.id,
-            main_class: version.main_class,
+            main_class: main_class.to_owned(),
             java,
             natives: natives_dir,
             game_dir,
@@ -989,6 +1044,7 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
         .map(|bytes| serde_json::from_slice::<Value>(bytes))
         .transpose()
         .map_err(|error| tf!("launcher.error.invalid_pack_settings", error = error))?;
+    let mut additional_changed = false;
 
     version["id"] = Value::String(new_id.to_owned());
     if version.get("jar").and_then(Value::as_str) == Some(old_id) {
@@ -1002,6 +1058,7 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
             == Some(old_id)
         {
             additional["modpack"]["name"] = Value::String(new_id.to_owned());
+            additional_changed = true;
         }
     }
 
@@ -1053,8 +1110,10 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
                 error = error
             )
         })?;
-        if let Some(additional) = additional.as_ref() {
-            write_json_atomically(&target.join("TLauncherAdditional.json"), additional)?;
+        if additional_changed {
+            if let Some(additional) = additional.as_ref() {
+                write_json_atomically(&target.join("TLauncherAdditional.json"), additional)?;
+            }
         }
         Ok(())
     })();
@@ -1062,8 +1121,10 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
         let _ = std::fs::write(&old_json_in_target, &old_json_bytes);
         let _ = std::fs::remove_file(&new_json);
         let _ = std::fs::rename(&new_jar, &old_jar_in_target);
-        if let (Some(bytes), Some(_)) = (additional_bytes.as_ref(), additional.as_ref()) {
-            let _ = std::fs::write(target.join("TLauncherAdditional.json"), bytes);
+        if additional_changed {
+            if let Some(bytes) = additional_bytes.as_ref() {
+                let _ = std::fs::write(target.join("TLauncherAdditional.json"), bytes);
+            }
         }
         let _ = std::fs::remove_file(&temporary_in_target);
         let _ = std::fs::rename(&target, &source);
@@ -1349,6 +1410,136 @@ fn options_with_language(existing: Option<&str>, code: &str) -> String {
     result
 }
 
+fn tlauncher_additional_classpath(
+    minecraft_dir: &Path,
+    version_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let Ok(bytes) = std::fs::read(additional_path) else {
+        return Ok(Vec::new());
+    };
+    let Ok(additional) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(Vec::new());
+    };
+    let Some(files) = additional.get("additionalFiles").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::new();
+    for entry in files {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let relative = Path::new(path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            || relative.components().next()
+                != Some(std::path::Component::Normal(std::ffi::OsStr::new(
+                    "libraries",
+                )))
+            || !relative
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("jar"))
+        {
+            continue;
+        }
+        let library = minecraft_dir.join(relative);
+        if !library.is_file() {
+            return Err(tf!(
+                "launch.error.library_missing",
+                path = library.display()
+            ));
+        }
+        if !result.contains(&library) {
+            result.push(library);
+        }
+    }
+    Ok(result)
+}
+
+fn optifine_launchwrapper_present(libraries: &[Library]) -> bool {
+    libraries
+        .iter()
+        .any(|library| library.name.starts_with("optifine:launchwrapper-of:"))
+}
+
+fn resolved_main_class<'a>(main_class: &'a str, libraries: &[Library]) -> &'a str {
+    if optifine_launchwrapper_present(libraries) {
+        "net.minecraft.launchwrapper.Launch"
+    } else {
+        main_class
+    }
+}
+
+fn ensure_optifine_tweaker(main_class: &str, libraries: &[Library], game_args: &mut Vec<String>) {
+    if main_class != "net.minecraft.launchwrapper.Launch"
+        || !libraries.iter().any(|library| {
+            library.name.starts_with("optifine:OptiFine:")
+                || library.name.starts_with("optifine:launchwrapper-of:")
+        })
+    {
+        return;
+    }
+    const OPTIFINE_TWEAKER: &str = "optifine.OptiFineTweaker";
+    const VANILLA_TWEAKER: &str = "net.minecraft.launchwrapper.VanillaTweaker";
+    // OptiFine must be the primary LaunchWrapper tweaker so its class-name remapper
+    // is registered before TLauncher tweaks attempt to load the game's rendering classes.
+
+    let mut tweak_classes = Vec::new();
+    let mut non_tweak_arguments = Vec::with_capacity(game_args.len());
+    let mut first_tweak_position = None;
+    let mut index = 0;
+    while index < game_args.len() {
+        if game_args[index] == "--tweakClass" {
+            first_tweak_position.get_or_insert(non_tweak_arguments.len());
+            if let Some(class_name) = game_args.get(index + 1) {
+                tweak_classes.push(class_name.clone());
+                index += 2;
+                continue;
+            }
+        }
+        non_tweak_arguments.push(game_args[index].clone());
+        index += 1;
+    }
+
+    if tweak_classes.iter().any(|class| class == OPTIFINE_TWEAKER) {
+        tweak_classes.retain(|class| class != VANILLA_TWEAKER);
+    } else if let Some(vanilla_index) = tweak_classes
+        .iter()
+        .position(|class| class == VANILLA_TWEAKER)
+    {
+        tweak_classes[vanilla_index] = OPTIFINE_TWEAKER.to_owned();
+    } else {
+        tweak_classes.push(OPTIFINE_TWEAKER.to_owned());
+    }
+    let mut seen = HashSet::new();
+    tweak_classes.retain(|class| seen.insert(class.clone()));
+    let Some(optifine_index) = tweak_classes
+        .iter()
+        .position(|class| class == OPTIFINE_TWEAKER)
+    else {
+        return;
+    };
+    if optifine_index != 0 {
+        let optifine_tweaker = tweak_classes.remove(optifine_index);
+        tweak_classes.insert(0, optifine_tweaker);
+    }
+
+    let insertion = first_tweak_position
+        .unwrap_or(0)
+        .min(non_tweak_arguments.len());
+    let mut ordered_arguments =
+        Vec::with_capacity(non_tweak_arguments.len() + tweak_classes.len() * 2);
+    ordered_arguments.extend(non_tweak_arguments.drain(..insertion));
+    for class_name in tweak_classes {
+        ordered_arguments.push("--tweakClass".to_owned());
+        ordered_arguments.push(class_name);
+    }
+    ordered_arguments.extend(non_tweak_arguments);
+    *game_args = ordered_arguments;
+}
+
 fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBuf>, String> {
     let mut classpath = Vec::new();
     for library in &version.libraries {
@@ -1596,6 +1787,177 @@ mod tests {
         assert_eq!(additional["custom"], "preserve");
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn renaming_native_tlauncher_profile_keeps_additional_json_bytes_unchanged() {
+        let directory = temp_directory();
+        let old_dir = directory.join("versions").join("OptiFine 26.2");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("OptiFine 26.2.jar"), b"optifine client").unwrap();
+        std::fs::write(
+            old_dir.join("OptiFine 26.2.json"),
+            br#"{"id":"OptiFine 26.2","type":"modified","mainClass":"net.minecraft.launchwrapper.Launch"}"#,
+        )
+        .unwrap();
+        let original_additional = br#"{
+  "source": "local_version_repo",
+  "activateSkinCapeForUserVersion": false,
+  "updatedTime": "keep-exact-bytes"
+}"#;
+        let additional_path = old_dir.join("TLauncherAdditional.json");
+        std::fs::write(&additional_path, original_additional).unwrap();
+
+        rename_modpack(&directory, "OptiFine 26.2", "OptiFine renamed").unwrap();
+
+        assert_eq!(
+            std::fs::read(
+                directory
+                    .join("versions")
+                    .join("OptiFine renamed")
+                    .join("TLauncherAdditional.json")
+            )
+            .unwrap(),
+            original_additional
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn native_tlauncher_pack_settings_are_saved_locally_without_touching_additional_json() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("OptiFine 26.2");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let additional_path = version_dir.join("TLauncherAdditional.json");
+        let original_additional = br#"{"source":"local_version_repo","updatedTime":"keep","activateSkinCapeForUserVersion":true}"#;
+        std::fs::write(&additional_path, original_additional).unwrap();
+        assert!(is_external_tlauncher_profile(&directory, "OptiFine 26.2"));
+
+        let requested = PackLaunchSettings {
+            use_launcher_memory: false,
+            memory_mb: 6144,
+            tl_skin_cape: false,
+        };
+        save_pack_launch_settings(&directory, "OptiFine 26.2", &requested).unwrap();
+
+        assert_eq!(
+            std::fs::read(&additional_path).unwrap(),
+            original_additional
+        );
+        let loaded = load_pack_launch_settings(&directory, "OptiFine 26.2");
+        assert_eq!(loaded.memory_mb, 6144);
+        assert!(loaded.tl_skin_cape);
+        assert!(local_pack_settings_path(&directory, "OptiFine 26.2").is_file());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn additional_jar_files_are_added_to_classpath_without_non_jars_or_unsafe_paths() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("native-profile");
+        let library = directory
+            .join("libraries")
+            .join("net/minecraftforge/bootstrap/2.1.8/bootstrap-2.1.8.jar");
+        std::fs::create_dir_all(version_dir.as_path()).unwrap();
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::write(&library, b"bootstrap jar").unwrap();
+        std::fs::write(
+            version_dir.join("TLauncherAdditional.json"),
+            serde_json::to_vec(&json!({"additionalFiles": [
+                {"path": "libraries/net/minecraftforge/bootstrap/2.1.8/bootstrap-2.1.8.jar"},
+                {"path": "libraries/net/minecraft/client/26.2/client-mappings.tsrg"},
+                {"path": "libraries/../../outside.jar"}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let classpath = tlauncher_additional_classpath(&directory, &version_dir).unwrap();
+
+        assert_eq!(classpath, vec![library]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn integrated_optifine_profiles_use_the_launchwrapper_entrypoint() {
+        let optifine_libraries = vec![Library {
+            name: "optifine:launchwrapper-of:2.3".to_owned(),
+            rules: None,
+        }];
+        assert_eq!(
+            resolved_main_class("net.minecraft.client.main.Main", &optifine_libraries),
+            "net.minecraft.launchwrapper.Launch"
+        );
+        assert_eq!(
+            resolved_main_class("net.minecraft.client.main.Main", &[]),
+            "net.minecraft.client.main.Main"
+        );
+    }
+
+    #[test]
+    fn optifine_profiles_replace_or_add_the_optifine_tweaker() {
+        let libraries = vec![Library {
+            name: "optifine:launchwrapper-of:2.3".to_owned(),
+            rules: None,
+        }];
+        let mut vanilla_tweaker = vec![
+            "--tweakClass".to_owned(),
+            "net.minecraft.launchwrapper.VanillaTweaker".to_owned(),
+        ];
+        ensure_optifine_tweaker(
+            "net.minecraft.launchwrapper.Launch",
+            &libraries,
+            &mut vanilla_tweaker,
+        );
+        assert_eq!(vanilla_tweaker[1], "optifine.OptiFineTweaker");
+
+        let mut no_tweaker = Vec::new();
+        ensure_optifine_tweaker(
+            "net.minecraft.launchwrapper.Launch",
+            &libraries,
+            &mut no_tweaker,
+        );
+        assert_eq!(no_tweaker, vec!["--tweakClass", "optifine.OptiFineTweaker"]);
+
+        let mut tlauncher_first = vec![
+            "--tweakClass".to_owned(),
+            "org.tlauncher.tweaker.Tweaker".to_owned(),
+            "--username".to_owned(),
+            "player".to_owned(),
+            "--tweakClass".to_owned(),
+            "optifine.OptiFineTweaker".to_owned(),
+        ];
+        ensure_optifine_tweaker(
+            "net.minecraft.launchwrapper.Launch",
+            &libraries,
+            &mut tlauncher_first,
+        );
+        assert_eq!(
+            &tlauncher_first[..4],
+            [
+                "--tweakClass",
+                "optifine.OptiFineTweaker",
+                "--tweakClass",
+                "org.tlauncher.tweaker.Tweaker"
+            ]
+        );
+        assert_eq!(&tlauncher_first[4..], ["--username", "player"]);
+
+        let mut vanilla_and_optifine = vec![
+            "--tweakClass".to_owned(),
+            "net.minecraft.launchwrapper.VanillaTweaker".to_owned(),
+            "--tweakClass".to_owned(),
+            "optifine.OptiFineTweaker".to_owned(),
+        ];
+        ensure_optifine_tweaker(
+            "net.minecraft.launchwrapper.Launch",
+            &libraries,
+            &mut vanilla_and_optifine,
+        );
+        assert_eq!(
+            vanilla_and_optifine,
+            vec!["--tweakClass", "optifine.OptiFineTweaker"]
+        );
     }
 
     #[test]

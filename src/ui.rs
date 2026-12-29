@@ -156,6 +156,7 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
 struct PackSettingsDraft {
     version_id: String,
     name: String,
+    tlauncher_native_profile: bool,
     version_info: versions::ModpackVersionInfo,
     loader_versions: Vec<LoaderVersion>,
     selected_loader_version: usize,
@@ -638,8 +639,11 @@ impl LauncherApp {
         let version_info =
             versions::inspect_modpack_version(&self.settings.minecraft_dir, &version_id)
                 .unwrap_or_default();
+        let tlauncher_native_profile =
+            launcher::is_external_tlauncher_profile(&self.settings.minecraft_dir, &version_id);
         self.pack_settings_draft = Some(PackSettingsDraft {
             name: version_id.clone(),
+            tlauncher_native_profile,
             version_info,
             loader_versions: Vec::new(),
             selected_loader_version: 0,
@@ -720,8 +724,14 @@ impl LauncherApp {
                     let current = launcher::load_pack_launch_settings(&minecraft_dir, &previous_id);
                     let vanilla_needs_setup = requested_settings.tl_skin_cape
                         && versions::vanilla_tl_skin_cape_needs_setup(&minecraft_dir, &previous_id);
+                    let vanilla_needs_cleanup = !requested_settings.tl_skin_cape
+                        && versions::vanilla_tl_skin_cape_needs_cleanup(
+                            &minecraft_dir,
+                            &previous_id,
+                        );
                     if current.tl_skin_cape != requested_settings.tl_skin_cape
                         || vanilla_needs_setup
+                        || vanilla_needs_cleanup
                     {
                         versions::set_tl_skin_cape(
                             &minecraft_dir,
@@ -860,8 +870,10 @@ impl LauncherApp {
         self.catalog_loading = true;
         self.catalog_error = None;
         let sender = self.sender.clone();
+        let minecraft_dir = self.settings.minecraft_dir.clone();
         thread::spawn(move || {
-            let result = versions::load_catalog().map(with_vanilla_entry);
+            let result = versions::load_catalog()
+                .map(|catalog| with_optifine_profiles(with_vanilla_entry(catalog), &minecraft_dir));
             let _ = sender.send(AppEvent::CatalogLoaded(result));
         });
     }
@@ -888,6 +900,15 @@ impl LauncherApp {
         self.loader_versions_loading = true;
         self.loader_versions.clear();
         self.loader_versions_key = Some(key);
+        if loader.id == versions::OPTIFINE_PROFILE_LOADER_ID {
+            self.loader_versions = vec![LoaderVersion {
+                id: 0,
+                name: t("create.optifine_integrated").to_owned(),
+                maturity: None,
+            }];
+            self.loader_versions_loading = false;
+            return;
+        }
         if loader.id == 0 {
             self.loader_versions = vec![LoaderVersion {
                 id: 0,
@@ -930,11 +951,37 @@ impl LauncherApp {
             return;
         };
         let name = self.create_name.trim().to_owned();
+        let optifine_profile = if loader_type.id == versions::OPTIFINE_PROFILE_LOADER_ID {
+            let Some(profile_id) = game_version.local_profile_id.clone() else {
+                self.status = Some((t("create.optifine_profile_missing").to_owned(), true));
+                return;
+            };
+            Some(profile_id)
+        } else {
+            None
+        };
+        let pack_loader_type = if optifine_profile.is_some() {
+            LoaderType {
+                id: 0,
+                name: "Vanilla".to_owned(),
+            }
+        } else {
+            loader_type
+        };
+        let pack_loader_version = if optifine_profile.is_some() {
+            LoaderVersion {
+                id: 0,
+                name: "Vanilla".to_owned(),
+                maturity: None,
+            }
+        } else {
+            loader_version
+        };
         let spec = CreateSpec {
             name: name.clone(),
-            loader_type,
+            loader_type: pack_loader_type,
             game_version,
-            loader_version,
+            loader_version: pack_loader_version,
             use_launcher_memory: self.create_use_launcher_memory,
             memory_mb: self.create_memory_mb,
             tl_skin_cape: self.create_tl_skin_cape,
@@ -946,11 +993,21 @@ impl LauncherApp {
         self.install_progress = None;
         self.push_console(tf!("console.creating_pack", name = name), false);
         thread::spawn(move || {
-            let result = versions::create_modpack(&minecraft_dir, &spec, |progress| {
+            let mut progress = |progress| {
                 let _ = sender.send(AppEvent::InstallProgress(progress));
                 let _ = ctx.request_repaint();
-            })
-            .map(|()| name);
+            };
+            let created = if let Some(source_profile) = optifine_profile.as_deref() {
+                versions::create_optifine_modpack(
+                    &minecraft_dir,
+                    source_profile,
+                    &spec,
+                    &mut progress,
+                )
+            } else {
+                versions::create_modpack(&minecraft_dir, &spec, &mut progress)
+            };
+            let result = created.map(|()| name);
             let _ = sender.send(AppEvent::InstallFinished(result));
             let _ = ctx.request_repaint();
         });
@@ -2440,7 +2497,13 @@ impl LauncherApp {
                                 &draft.version_info.loader_version
                             }
                         ));
-                        if draft.version_info.loader.eq_ignore_ascii_case("vanilla") {
+                        if draft.tlauncher_native_profile {
+                            ui.label(
+                                RichText::new(t("pack.settings.tlauncher_native_profile_info"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        } else if draft.version_info.loader.eq_ignore_ascii_case("vanilla") {
                             ui.label(
                                 RichText::new(t("pack.settings.vanilla_loader_no_updates"))
                                     .size(11.0)
@@ -2550,9 +2613,13 @@ impl LauncherApp {
                             t("pack.settings.enable_tl_skin_cape"),
                         );
                         ui.label(
-                            RichText::new(t("pack.settings.skin_help"))
-                                .size(11.0)
-                                .color(MUTED),
+                            RichText::new(if draft.tlauncher_native_profile {
+                                t("pack.settings.tlauncher_native_skin_shared")
+                            } else {
+                                t("pack.settings.skin_help")
+                            })
+                            .size(11.0)
+                            .color(MUTED),
                         );
                         if draft.launch.tl_skin_cape && ely_active {
                             ui.colored_label(
@@ -2700,8 +2767,8 @@ impl LauncherApp {
                                         ui.label("Minecraft");
                                         let game_name = games
                                             .get(self.selected_game_version)
-                                            .map(|game| game.name.as_str())
-                                            .unwrap_or_else(|| t("create.no_versions"));
+                                            .map(game_selection_label)
+                                            .unwrap_or_else(|| t("create.no_versions").to_owned());
                                         with_white_input(ui, |ui| {
                                             egui::ComboBox::from_id_salt("create-game")
                                                 .selected_text(game_name)
@@ -2713,7 +2780,7 @@ impl LauncherApp {
                                                             .selectable_value(
                                                                 &mut self.selected_game_version,
                                                                 index,
-                                                                &game.name,
+                                                                game_selection_label(game),
                                                             )
                                                             .changed()
                                                         {
@@ -2725,6 +2792,15 @@ impl LauncherApp {
                                                 });
                                         });
                                     });
+                                    if catalog.loader_types.get(self.selected_loader).is_some_and(
+                                        |loader| loader.id == versions::OPTIFINE_PROFILE_LOADER_ID,
+                                    ) {
+                                        ui.label(
+                                            RichText::new(t("create.optifine_profile_help"))
+                                                .size(11.0)
+                                                .color(MUTED),
+                                        );
+                                    }
                                     if self.loader_versions_loading {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
@@ -3404,28 +3480,78 @@ fn selected_games(catalog: &Catalog, loader_index: usize) -> Vec<GameVersion> {
 }
 
 fn with_vanilla_entry(mut catalog: Catalog) -> Catalog {
-    if catalog.loader_types.iter().any(|loader| loader.id == 0) {
-        return catalog;
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut games = Vec::new();
-    for versions in catalog.game_versions.values() {
-        for version in versions {
-            if seen.insert(version.name.clone()) {
-                games.push(version.clone());
+    if !catalog.loader_types.iter().any(|loader| loader.id == 0) {
+        let mut seen = std::collections::HashSet::new();
+        let mut games = Vec::new();
+        for versions in catalog.game_versions.values() {
+            for version in versions {
+                if seen.insert(version.name.clone()) {
+                    games.push(version.clone());
+                }
             }
         }
+        games.sort_by(|left, right| right.name.cmp(&left.name));
+        catalog.loader_types.insert(
+            0,
+            LoaderType {
+                id: 0,
+                name: "Vanilla".to_owned(),
+            },
+        );
+        catalog.game_versions.insert(0, games);
     }
-    games.sort_by(|left, right| right.name.cmp(&left.name));
-    catalog.loader_types.insert(
-        0,
-        LoaderType {
-            id: 0,
-            name: "Vanilla".to_owned(),
-        },
-    );
-    catalog.game_versions.insert(0, games);
     catalog
+}
+
+fn with_optifine_profiles(mut catalog: Catalog, minecraft_dir: &std::path::Path) -> Catalog {
+    if catalog
+        .loader_types
+        .iter()
+        .any(|loader| loader.id == versions::OPTIFINE_PROFILE_LOADER_ID)
+    {
+        return catalog;
+    }
+    let profiles = versions::discover_optifine_profiles(minecraft_dir);
+    if profiles.is_empty() {
+        return catalog;
+    }
+    let vanilla_versions = catalog.game_versions.get(&0).cloned().unwrap_or_default();
+    let games = profiles
+        .into_iter()
+        .enumerate()
+        .map(|(index, profile)| {
+            let id = vanilla_versions
+                .iter()
+                .find(|version| version.name == profile.game_version)
+                .map(|version| version.id)
+                .unwrap_or(index as u64 + 1);
+            GameVersion {
+                id,
+                name: profile.game_version,
+                local_profile_id: Some(profile.version_id.clone()),
+                local_profile_label: Some(if profile.build.is_empty() {
+                    profile.version_id
+                } else {
+                    format!("{} · {}", profile.version_id, profile.build)
+                }),
+            }
+        })
+        .collect();
+    catalog.loader_types.push(LoaderType {
+        id: versions::OPTIFINE_PROFILE_LOADER_ID,
+        name: t("create.optifine_profile_loader").to_owned(),
+    });
+    catalog
+        .game_versions
+        .insert(versions::OPTIFINE_PROFILE_LOADER_ID, games);
+    catalog
+}
+
+fn game_selection_label(game: &GameVersion) -> String {
+    match game.local_profile_label.as_deref() {
+        Some(profile) => format!("{} · {}", game.name, profile),
+        None => game.name.clone(),
+    }
 }
 
 fn dialog_button(ui: &mut egui::Ui, label: &str, fill: Color32) -> bool {

@@ -6,9 +6,11 @@ PRP Launcher is a lightweight desktop launcher for Minecraft on Windows, written
 
 - **Modpack management** — scans `<game folder>\versions` for installed profiles (`<id>.json` + `<id>.jar`), lets you pick the active modpack, refreshes the list, opens the modpack folder in Explorer, and removes a modpack by moving its entire folder to the Windows Recycle Bin (with confirmation and path validation).
 - **Create modpack** — builds a self-contained version folder from vanilla or a loader from the TLauncher catalog. Choose the loader, Minecraft version, loader version, name, and memory (shared launcher memory or a per-pack override). The launcher downloads the client JAR, Windows libraries, natives, and assets over HTTPS with SHA-1 and size verification, writes `TLauncherAdditional.json`, and creates the standard folders (`mods`, `config`, `resourcepacks`, `shaderpacks`, `saves`, `logs`, `screenshots`). Installation runs in a temporary staging folder and is moved into place only after validation; existing profiles are not modified.
-- **Launch and repair** — resolves Java from `<game folder>\runtime` (or a custom `java.exe`), validates the classpath, natives, and assets before launch, and passes resolution, fullscreen, language, and extra arguments. If files are missing, it offers to repair the profile by downloading only the missing Java runtime files, libraries, assets, client JAR, and natives, without overwriting mods, saves, profile JSON, or settings. The repair dialog shows the missing file count and estimated download size and checks free disk space first.
-- **Accounts** — offline nickname (1–16 characters: Latin letters, digits, `_`) stored in `.minecraft\.prplauncher\profile.json`; changing the nickname preserves the existing UUID. If no local profile exists yet, the free account from `TLauncherProfiles.json` is used as a fallback. For an external session, set all three environment variables `MC_PLAYER_NAME`, `MC_PLAYER_UUID`, and `MC_ACCESS_TOKEN`.
-- **Settings** — game folder, launcher language (Russian/English), use the launcher language in-game (`--lang`), hide the launcher while the game is running, resolution and fullscreen, extra launch arguments, custom Java executable, default memory allocation (512–16247 MB), and per-modpack memory override.
+- **Launch and repair** — resolves Java from `<game folder>\runtime` (or a custom `java.exe`), validates the classpath, natives, and assets before launch, and passes resolution, fullscreen, language, and extra arguments. If **Use launcher language in game** is enabled, the launcher writes the `lang:<code>` line into the modpack's `options.txt` (`versions\<name>\options.txt`) right before launch, preserving all other lines and line endings; when disabled, `options.txt` is never touched. If files are missing, it offers to repair the profile by downloading only the missing Java runtime files, libraries, assets, client JAR, and natives, without overwriting mods, saves, profile JSON, or settings. The repair dialog shows the missing file count and estimated download size and checks free disk space first.
+- **Accounts** — offline nickname (1–16 characters: Latin letters, digits, `_`) stored in `.minecraft\.prplauncher\profile.json`; changing the nickname preserves the existing UUID, and a valid nickname is saved when the field loses focus, on Enter, before launch, and when the launcher is closed without launching. If no local profile exists yet, the free account from `TLauncherProfiles.json` is used as a fallback. For an external session, set all three environment variables `MC_PLAYER_NAME`, `MC_PLAYER_UUID`, and `MC_ACCESS_TOKEN` (these override ely.by and the offline profile).
+- **ely.by accounts** — the green **E** button next to the nickname field opens the ely.by account manager in its own window. Sign in with an ely.by login (or email) and password; if the account is protected with two-factor authentication, the launcher asks for the 2FA code and sends it together with the password. The password is never stored. You can keep several accounts, switch the active one, refresh the session and skin, open <https://ely.by/skins> to change the skin in the browser, remove an account (with confirmation and best-effort session invalidation), or choose **Play without ely.by**. The active account locks the nickname field and is used for launch: the launcher refreshes the session token, downloads and verifies `authlib-injector` v1.2.8 (SHA-256), passes the ely.by profile and access token, and adds `-javaagent:<jar>=ely.by`. A refresh failure aborts the launch instead of silently falling back to an offline profile. Skins are downloaded from `skinsystem.ely.by` on a background thread, cached locally, and shown as a 2D front preview (with a built-in fallback skin). ely.by accounts do not work on official Mojang online-mode servers.
+- **Detachable windows** — **Settings**, **Create modpack**, and the **ely.by account manager** open as separate native windows that can be moved, resized, and placed outside the main launcher window. Clicking the header buttons (or the green **E** button) again focuses the existing window instead of opening a duplicate; when the launcher is hidden during the game, these windows are hidden too and restored afterwards. Confirmation dialogs (profile repair and modpack removal) stay inside the main launcher window.
+- **Settings** — game folder, launcher language (Russian/English), use the launcher language in-game (via `options.txt`), hide the launcher while the game is running, resolution and fullscreen, extra launch arguments, custom Java executable, default memory allocation (512–16247 MB), and per-modpack memory override.
 - **Built-in console** — selectable log text, **Copy all** and **Clear** buttons, launch preparation timings, Java spawn time, and Minecraft loading milestones.
 
 ## Requirements
@@ -53,7 +55,10 @@ Pass these through `.\run.ps1 <option>` or run the built `prplauncher.exe` direc
 
 ## Files and locations
 
-- **Launcher settings:** `%APPDATA%\prplauncher\settings.json`.
+- **Launcher settings:** `%APPDATA%\prplauncher\settings.json` (includes the selected `active_ely_account`, if any).
+- **ely.by accounts:** `%APPDATA%\prplauncher\ely_accounts.json` — stored profiles (account id/UUID, username, login, client token, access token). Passwords and 2FA codes are never saved. The file contains live session tokens, so keep it private.
+- **authlib-injector:** `%APPDATA%\prplauncher\authlib-injector\1.2.8\authlib-injector.jar`, downloaded on demand before launching with an ely.by account and verified against a pinned SHA-256 hash (with a mirror and a GitHub release fallback).
+- **Skin cache:** `%APPDATA%\prplauncher\skins\<sha1(account id)>.png`.
 - **Game folder:** `%APPDATA%\.minecraft` by default; can be changed in Settings.
 - **Launcher workspace:** `<game folder>\.prplauncher\` containing `launcher.json` (workspace schema marker) and `profile.json` (offline nickname and UUID).
 - **Modpacks:** `<game folder>\versions\<name>\` with `<name>.json`, `<name>.jar`, `natives\`, and `TLauncherAdditional.json` (modpack metadata and per-pack memory settings).
@@ -63,13 +68,14 @@ Selecting another modpack in the main window loads its memory override from `TLa
 
 ## Localization
 
-Translations live in `src/lang/*.json` (`ru.json` and `en.json` currently) and are embedded into the binary at build time by `build.rs`, which scans the folder and generates the language table. The initial language is detected from the Windows display language, defaulting to English. Each file contains `meta.name`, `meta.minecraft` (the Minecraft language code passed via `--lang` when enabled), and a `strings` map. All language files must have the same keys; this is enforced by a unit test. To add a language, copy an existing JSON file, translate the values, and rebuild.
+Translations live in `src/lang/*.json` (`ru.json` and `en.json` currently) and are embedded into the binary at build time by `build.rs`, which scans the folder and generates the language table. The initial language is detected from the Windows display language, defaulting to English. Each file contains `meta.name`, `meta.minecraft` (the Minecraft language code written into `options.txt` as `lang:<code>` when the setting is enabled), and a `strings` map. All language files must have the same keys; this is enforced by a unit test. To add a language, copy an existing JSON file, translate the values, and rebuild.
 
 ## Project layout
 
 - `src/main.rs` — entry point and command-line handling.
-- `src/ui.rs` — `egui` interface, dialogs, and application state.
-- `src/launcher.rs` — settings, workspace initialization, modpack discovery, authentication, launch arguments, and Recycle Bin removal.
+- `src/ui.rs` — `egui` interface, detachable Settings/Create windows, dialogs, and application state.
+- `src/launcher.rs` — settings, workspace initialization, modpack discovery, authentication, launch arguments (including `options.txt` language), and Recycle Bin removal.
+- `src/ely.rs` — ely.by authentication, account storage, session refresh/invalidation, authlib-injector download/verification, and skin fetching/preview composition.
 - `src/versions.rs` — catalog loading, modpack creation, download verification, and repair planning/execution.
 - `src/lang/mod.rs`, `src/lang/*.json` — localization runtime and translation files.
 - `build.rs`, `prplauncher.rc` — build script (language table and Windows icon embedding).
@@ -78,10 +84,11 @@ Translations live in `src/lang/*.json` (`ru.json` and `en.json` currently) and a
 ## Current limitations
 
 - Windows only.
-- No Microsoft/Mojang account login: only offline/free profiles or an externally provided `MC_*` session are supported.
+- No Microsoft/Mojang account login: only offline/free profiles, ely.by accounts, or an externally provided `MC_*` session are supported.
+- ely.by accounts do not work on official Mojang online-mode servers; ely.by is used through `authlib-injector`, which requires Java 8+ and network access to ely.by at launch.
 - **Refresh** scans locally installed versions only; there is no public modpack browser or mod downloader.
 - Creating a modpack installs the base game and loader only; mods must be added to its `mods` folder manually.
 - Automatic file repair requires `TLauncherAdditional.json` with modpack metadata (profiles created by the launcher include it).
-- Skin and cape management is not implemented.
+- Skins are shown as a 2D front preview and managed on <https://ely.by/skins> in the browser; uploading skins/capes inside the launcher is not implemented.
 
-PRP Launcher is not affiliated with Mojang, Microsoft, or TLauncher.
+PRP Launcher is not affiliated with Mojang, Microsoft, TLauncher, or ely.by.

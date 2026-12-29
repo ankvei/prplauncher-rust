@@ -22,6 +22,8 @@ const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_NATIVE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 pub const OPTIFINE_INSTALLER_LOADER_ID: u64 = u64::MAX - 1;
 
+static DOWNLOAD_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Clone, Debug)]
 pub struct Catalog {
     pub loader_types: Vec<LoaderType>,
@@ -211,13 +213,36 @@ pub fn load_catalog() -> Result<Catalog, String> {
     if loader_types.is_empty() {
         return Err(t("catalog.error.no_loader_types").to_owned());
     }
-    let mut game_versions = HashMap::new();
-    for loader in &loader_types {
-        let versions: Vec<GameVersion> = get_json(&format!(
-            "{MPS_API}gameversions?minecraftVersionType={}&lv={TLAUNCHER_VERSION}",
-            loader.id
-        ))?;
-        game_versions.insert(loader.id, versions);
+    let worker_count = loader_types.len().min(8);
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = mpsc::channel();
+    let mut responses = Vec::with_capacity(loader_types.len());
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let loaders = &loader_types;
+            let next = &next;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(loader) = loaders.get(index) else {
+                    break;
+                };
+                let url = format!(
+                    "{MPS_API}gameversions?minecraftVersionType={}&lv={TLAUNCHER_VERSION}",
+                    loader.id
+                );
+                let result = get_json::<Vec<GameVersion>>(&url);
+                if sender.send((loader.id, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+        responses.extend(receiver);
+    });
+    let mut game_versions = HashMap::with_capacity(responses.len());
+    for (loader_id, versions) in responses {
+        game_versions.insert(loader_id, versions?);
     }
     Ok(Catalog {
         loader_types,
@@ -4297,6 +4322,10 @@ where
     })
 }
 
+fn finalize_download_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(temporary, destination)
+}
+
 fn download_to_file<F>(
     url: &str,
     destination: &Path,
@@ -4339,12 +4368,15 @@ where
         .ok_or_else(|| t("download.error.no_parent_folder").to_owned())?;
     fs::create_dir_all(parent)
         .map_err(|error| tf!("download.error.create_folder", error = error))?;
-    let temporary = destination.with_extension(format!(
-        "{}.part",
+    let temporary = destination.with_file_name(format!(
+        ".{}.prplauncher.{}.{}.{}.part",
         destination
-            .extension()
+            .file_name()
             .unwrap_or_default()
-            .to_string_lossy()
+            .to_string_lossy(),
+        std::process::id(),
+        unique_suffix(),
+        DOWNLOAD_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let url = require_https_url(url)?;
     let mut response = http_agent()
@@ -4426,11 +4458,7 @@ where
             ));
         }
     }
-    if destination.exists() {
-        fs::remove_file(destination)
-            .map_err(|error| tf!("download.error.replace_existing", error = error))?;
-    }
-    fs::rename(&temporary, destination)
+    finalize_download_file(&temporary, destination)
         .map_err(|error| tf!("download.error.finalize", error = error))?;
     notify(
         progress,
@@ -4729,6 +4757,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_finalization_replaces_existing_file_without_a_delete_gap() {
+        let root = std::env::temp_dir().join(format!(
+            "prplauncher-download-replace-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let temporary = root.join("download.part");
+        let destination = root.join("client.jar");
+        fs::write(&temporary, b"new file").unwrap();
+        fs::write(&destination, b"old file").unwrap();
+
+        finalize_download_file(&temporary, &destination).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"new file");
+        assert!(!temporary.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn repair_detects_partially_missing_native_extractions() {

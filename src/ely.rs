@@ -170,13 +170,17 @@ fn load_accounts_from(path: &Path) -> Result<Vec<ElyAccount>, String> {
             ));
         }
     };
-    let file: AccountsFile = serde_json::from_slice(&bytes).map_err(|error| {
+    let mut file: AccountsFile = serde_json::from_slice(&bytes).map_err(|error| {
         tf!(
             "ely.error.accounts_parse",
             path = path.display(),
             error = error
         )
     })?;
+    for account in &mut file.accounts {
+        account.client_token = unprotect_account_secret(&account.client_token)?;
+        account.access_token = unprotect_account_secret(&account.access_token)?;
+    }
     Ok(file.accounts)
 }
 
@@ -185,8 +189,13 @@ pub fn save_accounts(accounts: &[ElyAccount]) -> Result<(), String> {
 }
 
 fn save_accounts_to(path: &Path, accounts: &[ElyAccount]) -> Result<(), String> {
+    let mut stored_accounts = accounts.to_vec();
+    for account in &mut stored_accounts {
+        account.client_token = protect_account_secret(&account.client_token)?;
+        account.access_token = protect_account_secret(&account.access_token)?;
+    }
     let file = AccountsFile {
-        accounts: accounts.to_vec(),
+        accounts: stored_accounts,
     };
     let bytes = serde_json::to_vec_pretty(&file)
         .map_err(|error| tf!("ely.error.accounts_save", error = error))?;
@@ -197,6 +206,168 @@ fn save_accounts_to(path: &Path, accounts: &[ElyAccount]) -> Result<(), String> 
             error = error
         )
     })
+}
+
+const PROTECTED_SECRET_PREFIX: &str = "dpapi:v1:";
+
+fn protect_account_secret(secret: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let encrypted = dpapi_transform(secret.as_bytes(), true)
+            .map_err(|error| tf!("ely.error.token_protect", error = error))?;
+        let encoded = encrypted
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(format!("{PROTECTED_SECRET_PREFIX}{encoded}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(secret.to_owned())
+    }
+}
+
+fn unprotect_account_secret(secret: &str) -> Result<String, String> {
+    let Some(encoded) = secret.strip_prefix(PROTECTED_SECRET_PREFIX) else {
+        // Existing account files contain plaintext tokens; they remain readable
+        // and will be protected the next time the account list is saved.
+        return Ok(secret.to_owned());
+    };
+    let encrypted = decode_hex(encoded).ok_or_else(|| t("ely.error.token_unprotect").to_owned())?;
+    #[cfg(windows)]
+    {
+        let decrypted = dpapi_transform(&encrypted, false)
+            .map_err(|error| tf!("ely.error.token_unprotect_detail", error = error))?;
+        String::from_utf8(decrypted)
+            .map_err(|error| tf!("ely.error.token_unprotect_detail", error = error))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = encrypted;
+        Err(t("ely.error.token_unprotect").to_owned())
+    }
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 2 != 0 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(digits, 16).ok()
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn dpapi_transform(bytes: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        size: u32,
+        data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            input: *const DataBlob,
+            description: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            output: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            input: *const DataBlob,
+            description: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            output: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    let size = u32::try_from(bytes.len())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let input = DataBlob {
+        size,
+        data: bytes.as_ptr() as *mut u8,
+    };
+    let mut output = DataBlob {
+        size: 0,
+        data: ptr::null_mut(),
+    };
+    let mut description = ptr::null_mut();
+    // CRYPTPROTECT_UI_FORBIDDEN prevents Windows from showing unexpected dialogs.
+    let succeeded = unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0x1,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                &mut description,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0x1,
+                &mut output,
+            )
+        }
+    };
+    if !description.is_null() {
+        // SAFETY: DPAPI allocated this description and LocalFree releases it.
+        unsafe {
+            LocalFree(description.cast());
+        }
+    }
+    if succeeded == 0 {
+        if !output.data.is_null() {
+            // SAFETY: DPAPI allocated this output buffer even though the call failed.
+            unsafe {
+                LocalFree(output.data.cast());
+            }
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    if output.size > 0 && output.data.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DPAPI returned an empty output pointer",
+        ));
+    }
+    let result = if output.size == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: DPAPI returned a readable buffer of `output.size` bytes.
+        unsafe { std::slice::from_raw_parts(output.data, output.size as usize).to_vec() }
+    };
+    if !output.data.is_null() {
+        // SAFETY: DPAPI allocated this output buffer and LocalFree releases it.
+        unsafe {
+            LocalFree(output.data.cast());
+        }
+    }
+    Ok(result)
 }
 
 pub fn find_account<'a>(accounts: &'a [ElyAccount], id: &str) -> Option<&'a ElyAccount> {
@@ -1187,8 +1358,31 @@ mod tests {
             },
         ];
         save_accounts_to(&path, &accounts).unwrap();
+        #[cfg(windows)]
+        {
+            let stored = std::fs::read_to_string(&path).unwrap();
+            assert!(stored.contains(PROTECTED_SECRET_PREFIX));
+            assert!(!stored.contains("access-one"));
+            assert!(!stored.contains("client-one"));
+        }
         let loaded = load_accounts_from(&path).unwrap();
         assert_eq!(loaded, accounts);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_plaintext_account_tokens_remain_readable() {
+        let path = temp_path("legacy-accounts.json");
+        std::fs::write(
+            &path,
+            br#"{"accounts":[{"id":"0123456789abcdef0123456789abcdef","username":"Player","client_token":"legacy-client","access_token":"legacy-access"}]}"#,
+        )
+        .unwrap();
+
+        let loaded = load_accounts_from(&path).unwrap();
+
+        assert_eq!(loaded[0].client_token, "legacy-client");
+        assert_eq!(loaded[0].access_token, "legacy-access");
         let _ = std::fs::remove_file(path);
     }
 

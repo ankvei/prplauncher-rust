@@ -59,7 +59,7 @@ Pass these through `.\run.ps1 <option>` or run the built `prplauncher.exe` direc
 ## Files and locations
 
 - **Launcher settings:** `%APPDATA%\prplauncher\settings.json` (includes the selected `active_ely_account`, if any).
-- **ely.by accounts:** `%APPDATA%\prplauncher\ely_accounts.json` — stored profiles (account id/UUID, username, login, client token, access token). Passwords and 2FA codes are never saved. The file contains live session tokens, so keep it private.
+- **ely.by accounts:** `%APPDATA%\prplauncher\ely_accounts.json` — stored profiles (account id/UUID, username, login, client token, access token). On Windows, session tokens are protected with DPAPI for the current Windows user; legacy plaintext token fields are read and protected the next time the account file is saved. Passwords and 2FA codes are never saved.
 - **authlib-injector:** `%APPDATA%\prplauncher\authlib-injector\1.2.8\authlib-injector.jar`, downloaded on demand before launching with an ely.by account and verified against a pinned SHA-256 hash (with a mirror and a GitHub release fallback).
 - **Skin cache:** `%APPDATA%\prplauncher\skins\<sha1(account id)>.png`.
 - **Game folder:** `%APPDATA%\.minecraft` by default; can be changed in Settings.

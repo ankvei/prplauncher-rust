@@ -61,7 +61,10 @@ fn fallback() -> &'static LoadedLanguage {
 }
 
 pub fn available() -> Vec<LanguageInfo> {
-    loaded().iter().map(|language| language.info.clone()).collect()
+    loaded()
+        .iter()
+        .map(|language| language.info.clone())
+        .collect()
 }
 
 pub fn set_language(id: &str) {
@@ -116,10 +119,7 @@ pub fn minecraft_code(id: &str) -> &'static str {
 /// process locale on other platforms), defaulting to English.
 pub fn detect_system_language() -> &'static str {
     if let Some(prefix) = system_locale_prefix() {
-        if let Some(language) = loaded()
-            .iter()
-            .find(|language| language.info.id == prefix)
-        {
+        if let Some(language) = loaded().iter().find(|language| language.info.id == prefix) {
             return language.info.id;
         }
     }

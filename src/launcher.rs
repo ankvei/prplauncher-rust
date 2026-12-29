@@ -15,6 +15,26 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod accounts;
+mod launch;
+mod modpacks;
+pub(crate) use accounts::write_json_atomically;
+pub use accounts::{
+    discover_modpacks, initialize_workspace, is_external_tlauncher_profile, load_free_profile,
+    load_pack_launch_settings, load_settings, save_free_nickname, save_pack_launch_settings,
+    save_settings,
+};
+#[cfg(test)]
+use accounts::{local_pack_settings_path, local_profile_path, offline_uuid};
+pub use launch::{check_installation, launch_and_wait, spawn_game_timed};
+#[cfg(test)]
+use launch::{ensure_classpath_argument, ensure_natives_argument};
+pub use modpacks::{move_modpack_to_recycle_bin, open_modpack_folder, rename_modpack};
+use modpacks::{path_without_windows_extended_prefix, validate_modpack_id};
+
+pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
+    launch::spawn_game_timed(settings).map(|(child, _)| child)
+}
 const DEFAULT_WIDTH: u32 = 800;
 const DEFAULT_HEIGHT: u32 = 450;
 const DEFAULT_MEMORY_MB: u32 = 4096;
@@ -134,6 +154,7 @@ struct Version {
     asset_index: AssetIndex,
     java_version: Option<JavaVersion>,
     arguments: Arguments,
+    minecraft_arguments: Option<String>,
     libraries: Vec<Library>,
 }
 
@@ -198,6 +219,21 @@ struct LaunchArgumentDetails {
 struct Library {
     name: String,
     rules: Option<Vec<Rule>>,
+    natives: Option<HashMap<String, String>>,
+    downloads: Option<Value>,
+}
+
+impl Library {
+    fn has_only_native_classifier(&self) -> bool {
+        self.natives
+            .as_ref()
+            .is_some_and(|natives| natives.contains_key("windows"))
+            && self
+                .downloads
+                .as_ref()
+                .and_then(|downloads| downloads.get("artifact"))
+                .is_none()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,1037 +286,6 @@ struct AssetIndexFile {
 struct AssetObject {
     hash: String,
     size: Option<u64>,
-}
-
-pub fn load_settings() -> LauncherSettings {
-    let path = settings_path();
-    let mut settings = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<LauncherSettings>(&bytes).ok())
-        .unwrap_or_default();
-    let packs = discover_modpacks(&settings.minecraft_dir);
-    if !packs
-        .iter()
-        .any(|pack| pack.id == settings.selected_modpack)
-    {
-        settings.selected_modpack = packs.last().map(|pack| pack.id.clone()).unwrap_or_default();
-    }
-    settings
-}
-
-pub fn save_settings(settings: &LauncherSettings) -> Result<(), String> {
-    let path = settings_path();
-    let parent = path
-        .parent()
-        .ok_or_else(|| t("launcher.error.settings_dir").to_owned())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| tf!("launcher.error.settings_create_dir", error = error))?;
-    let bytes = serde_json::to_vec_pretty(settings)
-        .map_err(|error| tf!("launcher.error.settings_serialize", error = error))?;
-    std::fs::write(&path, bytes).map_err(|error| tf!("launcher.error.settings_save", error = error))
-}
-
-fn settings_path() -> PathBuf {
-    env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("prplauncher")
-        .join("settings.json")
-}
-
-fn local_profile_path(minecraft_dir: &Path) -> PathBuf {
-    minecraft_dir.join(".prplauncher").join("profile.json")
-}
-
-pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String> {
-    let minecraft_dir = &settings.minecraft_dir;
-    let launcher_dir = minecraft_dir.join(".prplauncher");
-    let marker_path = launcher_dir.join("launcher.json");
-    let initialized = std::fs::read(&marker_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| value["schemaVersion"].as_u64() == Some(1));
-
-    for directory in [
-        minecraft_dir.to_path_buf(),
-        minecraft_dir.join("versions"),
-        minecraft_dir.join("libraries"),
-        minecraft_dir.join("assets"),
-        minecraft_dir.join("assets/indexes"),
-        minecraft_dir.join("assets/objects"),
-        minecraft_dir.join("runtime"),
-        minecraft_dir.join("logs"),
-        minecraft_dir.join("saves"),
-        minecraft_dir.join("resourcepacks"),
-        launcher_dir.clone(),
-    ] {
-        std::fs::create_dir_all(&directory).map_err(|error| {
-            tf!(
-                "launcher.error.create_folder",
-                path = directory.display(),
-                error = error
-            )
-        })?;
-    }
-
-    if !settings_path().is_file() {
-        save_settings(settings)?;
-    }
-    let profile_path = local_profile_path(minecraft_dir);
-    if !profile_path.is_file() {
-        let empty_profile = serde_json::to_value(LocalPlayerProfile::default())
-            .map_err(|error| tf!("launcher.error.prepare_local_profile", error = error))?;
-        write_json_atomically(&profile_path, &empty_profile)?;
-    }
-    if !initialized {
-        write_json_atomically(&marker_path, &json!({"schemaVersion": 1}))?;
-    }
-    Ok(!initialized)
-}
-
-fn local_pack_settings_path(minecraft_dir: &Path, version_id: &str) -> PathBuf {
-    minecraft_dir
-        .join("versions")
-        .join(version_id)
-        .join("PRPLauncherSettings.json")
-}
-
-pub fn is_external_tlauncher_profile(minecraft_dir: &Path, version_id: &str) -> bool {
-    let path = minecraft_dir
-        .join("versions")
-        .join(version_id)
-        .join("TLauncherAdditional.json");
-    let value = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let Some(value) = value else {
-        return true;
-    };
-    let modpack_name = value
-        .get("modpack")
-        .and_then(|modpack| modpack.get("name"))
-        .and_then(Value::as_str);
-    modpack_name != Some(version_id)
-}
-
-pub fn load_pack_launch_settings(minecraft_dir: &Path, version_id: &str) -> PackLaunchSettings {
-    let external_profile = is_external_tlauncher_profile(minecraft_dir, version_id);
-    let tla_path = minecraft_dir
-        .join("versions")
-        .join(version_id)
-        .join("TLauncherAdditional.json");
-    if external_profile {
-        let mut settings = std::fs::read(local_pack_settings_path(minecraft_dir, version_id))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PackLaunchSettings>(&bytes).ok())
-            .unwrap_or_default();
-        settings.tl_skin_cape = std::fs::read(tla_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|value| {
-                value
-                    .get("activateSkinCapeForUserVersion")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                    || value.get("skinVersion").and_then(Value::as_bool) == Some(true)
-            });
-        return settings;
-    }
-    let Ok(bytes) = std::fs::read(tla_path) else {
-        return PackLaunchSettings::default();
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return PackLaunchSettings::default();
-    };
-    let modpack = &value["modpack"];
-    let use_launcher_memory = modpack.get("modpackMemory").and_then(Value::as_bool) != Some(true);
-    let memory_mb = modpack
-        .get("memory")
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value >= 512)
-        .unwrap_or(DEFAULT_MEMORY_MB);
-    PackLaunchSettings {
-        use_launcher_memory,
-        memory_mb,
-        tl_skin_cape: value.get("skinVersion").and_then(Value::as_bool) == Some(true)
-            || value
-                .get("activateSkinCapeForUserVersion")
-                .and_then(Value::as_bool)
-                == Some(true),
-    }
-}
-
-pub fn save_pack_launch_settings(
-    minecraft_dir: &Path,
-    version_id: &str,
-    settings: &PackLaunchSettings,
-) -> Result<(), String> {
-    if version_id.trim().is_empty() {
-        return Ok(());
-    }
-    validate_modpack_id(version_id)?;
-    let version_dir = minecraft_dir.join("versions").join(version_id);
-    if !version_dir.is_dir() {
-        return Ok(());
-    }
-    if is_external_tlauncher_profile(minecraft_dir, version_id) {
-        let path = local_pack_settings_path(minecraft_dir, version_id);
-        let local = serde_json::to_value(settings).map_err(|error| {
-            tf!(
-                "launcher.error.serialize_json",
-                path = path.display(),
-                error = error
-            )
-        })?;
-        return write_json_atomically(&path, &local);
-    }
-    let path = version_dir.join("TLauncherAdditional.json");
-    let mut value = if path.is_file() {
-        serde_json::from_slice::<Value>(
-            &std::fs::read(&path)
-                .map_err(|error| tf!("launcher.error.read_pack_settings", error = error))?,
-        )
-        .map_err(|error| tf!("launcher.error.invalid_pack_settings", error = error))?
-    } else {
-        json!({"modpack": {}})
-    };
-    if !value.get("modpack").is_some_and(Value::is_object) {
-        value["modpack"] = Value::Object(serde_json::Map::new());
-    }
-    value["modpack"]["modpackMemory"] = Value::Bool(!settings.use_launcher_memory);
-    value["modpack"]["memory"] = Value::Number(settings.memory_mb.into());
-    let vanilla = value["modpack"]["version"]["minecraftVersionTypes"][0]["id"].as_u64() == Some(0);
-    value["activateSkinCapeForUserVersion"] = Value::Bool(settings.tl_skin_cape && vanilla);
-    value["skinVersion"] = Value::Bool(settings.tl_skin_cape && !vanilla);
-    write_json_atomically(&path, &value)
-}
-
-pub(crate) fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
-        tf!(
-            "launcher.error.serialize_json",
-            path = path.display(),
-            error = error
-        )
-    })?;
-    let temporary = path.with_extension("json.prplauncher.tmp");
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| tf!("launcher.error.write_temp_json", error = error))?;
-    if path.exists() {
-        let backup = path.with_extension("json.prplauncher.bak");
-        std::fs::copy(path, &backup).map_err(|error| {
-            tf!(
-                "launcher.error.backup_json",
-                path = path.display(),
-                error = error
-            )
-        })?;
-        if let Err(error) = std::fs::remove_file(path) {
-            let _ = std::fs::remove_file(&temporary);
-            let _ = std::fs::remove_file(&backup);
-            return Err(tf!(
-                "launcher.error.replace_json",
-                path = path.display(),
-                error = error
-            ));
-        }
-        if let Err(error) = std::fs::rename(&temporary, path) {
-            let _ = std::fs::copy(&backup, path);
-            let _ = std::fs::remove_file(&temporary);
-            return Err(tf!(
-                "launcher.error.update_json",
-                path = path.display(),
-                error = error
-            ));
-        }
-        let _ = std::fs::remove_file(backup);
-        Ok(())
-    } else {
-        std::fs::rename(&temporary, path).map_err(|error| {
-            tf!(
-                "launcher.error.finalize_json",
-                path = path.display(),
-                error = error
-            )
-        })
-    }
-}
-
-pub fn discover_modpacks(minecraft_dir: &Path) -> Vec<ModpackInfo> {
-    let versions_dir = minecraft_dir.join("versions");
-    let Ok(entries) = std::fs::read_dir(versions_dir) else {
-        return Vec::new();
-    };
-    let mut packs = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().into_owned();
-        let folder = entry.path();
-        let metadata_path = folder.join(format!("{id}.json"));
-        let jar_path = folder.join(format!("{id}.jar"));
-        if !jar_path.is_file() {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(metadata_path) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_slice::<PackSummary>(&bytes) else {
-            continue;
-        };
-        if meta.id != id
-            || !meta.version_type.eq_ignore_ascii_case("modified")
-            || meta.main_class.trim().is_empty()
-        {
-            continue;
-        }
-        packs.push(ModpackInfo { id });
-    }
-    packs.sort_by(|left, right| natural_pack_order(&left.id, &right.id));
-    packs
-}
-
-fn natural_pack_order(left: &str, right: &str) -> std::cmp::Ordering {
-    let number = |id: &str| id.strip_prefix("modpack").unwrap_or(id).parse::<f32>();
-    match (number(left), number(right)) {
-        (Ok(left), Ok(right)) => left.total_cmp(&right),
-        _ => left.cmp(right),
-    }
-}
-
-pub fn load_free_profile(minecraft_dir: &Path) -> Result<FreeProfile, String> {
-    let local_path = local_profile_path(minecraft_dir);
-    if let Ok(bytes) = std::fs::read(&local_path) {
-        if let Ok(profile) = serde_json::from_slice::<LocalPlayerProfile>(&bytes) {
-            if !profile.username.trim().is_empty() && !profile.uuid.trim().is_empty() {
-                return Ok(FreeProfile {
-                    username: profile.username,
-                    uuid: profile.uuid,
-                });
-            }
-        }
-    }
-    load_legacy_free_profile(minecraft_dir)
-}
-
-fn load_legacy_free_profile(minecraft_dir: &Path) -> Result<FreeProfile, String> {
-    let profiles = read_profiles(minecraft_dir)?;
-    let profile_id = free_profile_key(&profiles)?;
-    let account = profiles
-        .accounts
-        .get(&profile_id)
-        .ok_or_else(|| t("launcher.error.free_account_missing").to_owned())?;
-    if account
-        .account_type
-        .as_deref()
-        .is_some_and(|kind| !kind.eq_ignore_ascii_case("free"))
-    {
-        return Err(t("launcher.error.account_not_free").to_owned());
-    }
-    let username = account
-        .display_name
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or(account.username.as_deref())
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| t("launcher.error.profile_no_nickname").to_owned())?;
-    let uuid = account
-        .uuid
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| t("launcher.error.profile_no_uuid").to_owned())?;
-    Ok(FreeProfile {
-        username: username.to_owned(),
-        uuid: uuid.to_owned(),
-    })
-}
-
-pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreeProfile, String> {
-    let nickname = nickname.trim();
-    if nickname.is_empty()
-        || nickname.len() > 16
-        || !nickname
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(t("nickname.invalid").to_owned());
-    }
-
-    let local_path = local_profile_path(minecraft_dir);
-    if let Ok(bytes) = std::fs::read(&local_path) {
-        if let Ok(profile) = serde_json::from_slice::<LocalPlayerProfile>(&bytes) {
-            if profile.username == nickname && !profile.uuid.trim().is_empty() {
-                return Ok(FreeProfile {
-                    username: profile.username,
-                    uuid: profile.uuid,
-                });
-            }
-        }
-    }
-
-    let uuid = match load_free_profile(minecraft_dir) {
-        Ok(profile) if !profile.uuid.trim().is_empty() => profile.uuid,
-        _ => offline_uuid(nickname),
-    };
-    let parent = local_path
-        .parent()
-        .ok_or_else(|| t("launcher.error.local_profile_dir").to_owned())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| tf!("launcher.error.local_profile_create_dir", error = error))?;
-    let profile = LocalPlayerProfile {
-        username: nickname.to_owned(),
-        uuid: uuid.clone(),
-    };
-    let value = serde_json::to_value(profile)
-        .map_err(|error| tf!("launcher.error.local_profile_save", error = error))?;
-    write_json_atomically(&local_path, &value)?;
-    Ok(FreeProfile {
-        username: nickname.to_owned(),
-        uuid,
-    })
-}
-
-fn offline_uuid(username: &str) -> String {
-    let mut digest = Md5::new();
-    digest.update(b"OfflinePlayer:");
-    digest.update(username.as_bytes());
-    let mut bytes: [u8; 16] = digest.finalize().into();
-    bytes[6] = (bytes[6] & 0x0f) | 0x30;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn read_profiles(minecraft_dir: &Path) -> Result<TlauncherProfiles, String> {
-    let path = minecraft_dir.join("TLauncherProfiles.json");
-    serde_json::from_slice(
-        &std::fs::read(path)
-            .map_err(|error| tf!("launcher.error.read_tlauncher_profile", error = error))?,
-    )
-    .map_err(|error| tf!("launcher.error.parse_tlauncher_profile", error = error))
-}
-
-fn free_profile_key(profiles: &TlauncherProfiles) -> Result<String, String> {
-    if let Some(id) = profiles.free_account_uuid.as_ref() {
-        if profiles.accounts.contains_key(id) {
-            return Ok(id.clone());
-        }
-    }
-    if profiles
-        .accounts
-        .contains_key(&profiles.selected_account_uuid)
-    {
-        return Ok(profiles.selected_account_uuid.clone());
-    }
-    Err(t("launcher.error.no_selected_profile").to_owned())
-}
-
-pub fn check_installation(settings: &LauncherSettings) -> Result<InstallationInfo, String> {
-    build_plan(settings).map(|plan| plan.info)
-}
-
-pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
-    spawn_game_timed(settings).map(|(child, _)| child)
-}
-
-pub fn spawn_game_timed(settings: &LauncherSettings) -> Result<(Child, LaunchTimings), String> {
-    let preparation_started = Instant::now();
-    let offline_skin_server = prepare_ely_launch(settings)?;
-    let plan = build_plan_with_offline_skin(settings, offline_skin_server.as_deref())?;
-    if settings.use_launcher_language {
-        apply_game_language(&plan.info.game_dir, &settings.launcher_language)?;
-    }
-    let preparation = preparation_started.elapsed();
-    let asset_validation = plan.asset_validation;
-
-    let mut command = Command::new(&plan.info.java);
-    command
-        .args(&plan.java_args)
-        .arg(&plan.info.main_class)
-        .args(&plan.game_args)
-        .current_dir(&plan.info.game_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let spawn_started = Instant::now();
-    let child = command
-        .spawn()
-        .map_err(|error| tf!("launch.error.spawn_java", error = error))?;
-    let spawn = spawn_started.elapsed();
-    Ok((
-        child,
-        LaunchTimings {
-            preparation,
-            asset_validation,
-            spawn,
-            used_cached_ely_skin: offline_skin_server.is_some(),
-        },
-    ))
-}
-
-pub fn launch_and_wait(settings: &LauncherSettings) -> Result<u8, String> {
-    let mut child = spawn_game(settings)?;
-    let stdout_reader = child
-        .stdout
-        .take()
-        .map(|stream| spawn_console_reader(stream, false));
-    let stderr_reader = child
-        .stderr
-        .take()
-        .map(|stream| spawn_console_reader(stream, true));
-    let status: ExitStatus = child
-        .wait()
-        .map_err(|error| tf!("launch.error.wait_game", error = error))?;
-    if let Some(reader) = stdout_reader {
-        let _ = reader.join();
-    }
-    if let Some(reader) = stderr_reader {
-        let _ = reader.join();
-    }
-    Ok(status.code().unwrap_or(1) as u8)
-}
-
-fn spawn_console_reader<R: Read + Send + 'static>(reader: R, is_error: bool) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut reader = BufReader::new(reader);
-        let mut bytes = Vec::new();
-        loop {
-            bytes.clear();
-            match reader.read_until(b'\n', &mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&bytes);
-                    if is_error {
-                        let _ = std::io::stderr().lock().write_all(line.as_bytes());
-                    } else {
-                        let _ = std::io::stdout().lock().write_all(line.as_bytes());
-                    }
-                }
-            }
-        }
-    })
-}
-
-fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
-    build_plan_with_offline_skin(settings, None)
-}
-
-fn build_plan_with_offline_skin(
-    settings: &LauncherSettings,
-    offline_skin_server: Option<&str>,
-) -> Result<LaunchPlan, String> {
-    if !cfg!(target_os = "windows") {
-        return Err(t("launch.error.only_windows").to_owned());
-    }
-    let minecraft_dir = &settings.minecraft_dir;
-    let version_dir = minecraft_dir
-        .join("versions")
-        .join(&settings.selected_modpack);
-    let version_file = version_dir.join(format!("{}.json", settings.selected_modpack));
-    let version: Version =
-        serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
-            tf!(
-                "launch.error.read_version",
-                version = settings.selected_modpack,
-                error = error
-            )
-        })?)
-        .map_err(|error| tf!("launch.error.invalid_version_json", error = error))?;
-    if version.id != settings.selected_modpack {
-        return Err(t("launch.error.version_id_mismatch").to_owned());
-    }
-    let main_class = resolved_main_class(&version.main_class, &version.libraries);
-    let java = settings.java_path.clone().unwrap_or_else(|| {
-        let component = version
-            .java_version
-            .as_ref()
-            .map(|java| java.component.as_str())
-            .unwrap_or("java-runtime-epsilon");
-        minecraft_dir
-            .join("runtime")
-            .join(component)
-            .join("windows")
-            .join(component)
-            .join("bin/java.exe")
-    });
-    if !java.is_file() {
-        let required = version
-            .java_version
-            .as_ref()
-            .map(|java| match java.major_version {
-                Some(major) => tf!(
-                    "launch.required.java",
-                    major = major,
-                    component = java.component
-                ),
-                None => tf!("launch.required.runtime", component = java.component),
-            })
-            .unwrap_or_default();
-        return Err(tf!(
-            "launch.error.java_missing",
-            required = required,
-            path = java.display()
-        ));
-    }
-    if settings.width == 0 || settings.height == 0 {
-        return Err(t("launch.error.zero_resolution").to_owned());
-    }
-    if settings.memory_mb < 512 {
-        return Err(t("launch.error.memory_too_low").to_owned());
-    }
-
-    let mut classpath = build_classpath(minecraft_dir, &version)?;
-    classpath.extend(tlauncher_additional_classpath(minecraft_dir, &version_dir)?);
-    let mut seen_classpath = HashSet::new();
-    classpath.retain(|path| seen_classpath.insert(path.clone()));
-    let classpath = classpath
-        .iter()
-        .map(|path| path_without_windows_extended_prefix(path))
-        .collect::<Vec<_>>();
-    let natives_dir = version_dir.join("natives");
-    if !natives_dir.is_dir()
-        || crate::versions::missing_profile_native_files(minecraft_dir, &settings.selected_modpack)?
-            > 0
-    {
-        return Err(tf!(
-            "launch.error.natives_missing",
-            path = natives_dir.display()
-        ));
-    }
-    let asset_index_id = version
-        .assets
-        .as_deref()
-        .unwrap_or(&version.asset_index.id)
-        .to_owned();
-    let asset_index_path = minecraft_dir
-        .join("assets")
-        .join("indexes")
-        .join(format!("{asset_index_id}.json"));
-    let asset_index: AssetIndexFile = serde_json::from_slice(
-        &std::fs::read(&asset_index_path)
-            .map_err(|error| tf!("launch.error.read_asset_index", error = error))?,
-    )
-    .map_err(|error| tf!("launch.error.invalid_asset_index", error = error))?;
-    let asset_validation_started = Instant::now();
-    let missing_assets = count_missing_assets(minecraft_dir, &asset_index);
-    let asset_validation = asset_validation_started.elapsed();
-    if missing_assets > 0 {
-        return Err(tf!("launch.error.missing_assets", count = missing_assets));
-    }
-    let auth = load_auth(settings, offline_skin_server)?;
-    let game_dir = path_without_windows_extended_prefix(
-        &version_dir
-            .canonicalize()
-            .map_err(|error| tf!("launch.error.open_pack_folder", error = error))?,
-    );
-    let assets_dir = path_without_windows_extended_prefix(
-        &minecraft_dir
-            .join("assets")
-            .canonicalize()
-            .map_err(|error| tf!("launch.error.open_assets_folder", error = error))?,
-    );
-    let natives_dir = path_without_windows_extended_prefix(
-        &natives_dir
-            .canonicalize()
-            .map_err(|error| tf!("launch.error.open_natives_folder", error = error))?,
-    );
-    let classpath_string = std::env::join_paths(&classpath)
-        .map_err(|error| tf!("launch.error.build_classpath", error = error))?
-        .to_string_lossy()
-        .into_owned();
-    let library_dir = path_without_windows_extended_prefix(&minecraft_dir.join("libraries"));
-    let resolution_width = settings.width.to_string();
-    let resolution_height = settings.height.to_string();
-    let pack_settings = load_pack_launch_settings(minecraft_dir, &settings.selected_modpack);
-    let memory = if pack_settings.use_launcher_memory {
-        settings.memory_mb
-    } else {
-        pack_settings.memory_mb
-    }
-    .clamp(512, 16384);
-    let memory = format!("-Xmx{}M", memory);
-
-    let mut substitutions = HashMap::new();
-    substitutions.insert("${auth_player_name}", auth.player_name.as_str());
-    substitutions.insert("${auth_uuid}", auth.player_uuid.as_str());
-    substitutions.insert("${auth_access_token}", auth.access_token.as_str());
-    substitutions.insert("${clientid}", "null");
-    substitutions.insert("${auth_xuid}", "null");
-    substitutions.insert("${version_name}", version.id.as_str());
-    substitutions.insert(
-        "${version_type}",
-        version.version_type.as_deref().unwrap_or("release"),
-    );
-    substitutions.insert("${game_directory}", path_to_str(&game_dir)?);
-    substitutions.insert("${assets_root}", path_to_str(&assets_dir)?);
-    substitutions.insert("${assets_index_name}", asset_index_id.as_str());
-    substitutions.insert("${resolution_width}", resolution_width.as_str());
-    substitutions.insert("${resolution_height}", resolution_height.as_str());
-    substitutions.insert("${natives_directory}", path_to_str(&natives_dir)?);
-    substitutions.insert("${classpath}", classpath_string.as_str());
-    substitutions.insert("${legacyClassPath}", classpath_string.as_str());
-    substitutions.insert("${classpath_separator}", ";");
-    substitutions.insert("${library_directory}", path_to_str(&library_dir)?);
-    substitutions.insert("${launcher_name}", "prplauncher");
-    substitutions.insert("${launcher_version}", env!("CARGO_PKG_VERSION"));
-    substitutions.insert("${quickPlayPath}", "");
-    substitutions.insert("${quickPlaySingleplayer}", "");
-    substitutions.insert("${quickPlayMultiplayer}", "");
-    substitutions.insert("${quickPlayRealms}", "");
-
-    let features = HashMap::from([
-        ("is_demo_user".to_string(), false),
-        ("has_custom_resolution".to_string(), true),
-        ("has_quick_plays_support".to_string(), false),
-        ("is_quick_play_singleplayer".to_string(), false),
-        ("is_quick_play_multiplayer".to_string(), false),
-        ("is_quick_play_realms".to_string(), false),
-    ]);
-    let mut java_args = select_arguments(&version.arguments.jvm, &features)?;
-    java_args.retain(|argument| !argument.starts_with("-Xmx"));
-    java_args.push(memory);
-    replace_all(&mut java_args, &substitutions);
-    if let Some((agent, server)) = &auth.java_agent {
-        let agent = path_without_windows_extended_prefix(agent);
-        let agent = path_to_str(&agent)?;
-        java_args.push(format!("-javaagent:{agent}={server}"));
-    }
-    let mut game_args = select_arguments(&version.arguments.game, &features)?;
-    replace_all(&mut game_args, &substitutions);
-    ensure_optifine_tweaker(main_class, &version.libraries, &mut game_args);
-    if settings.fullscreen && !game_args.iter().any(|arg| arg == "--fullscreen") {
-        game_args.push("--fullscreen".to_owned());
-    }
-    game_args.extend(split_arguments(&settings.minecraft_arguments));
-
-    Ok(LaunchPlan {
-        info: InstallationInfo {
-            version_id: version.id,
-            main_class: main_class.to_owned(),
-            java,
-            natives: natives_dir,
-            game_dir,
-            classpath_entries: classpath.len(),
-            asset_index_id,
-            asset_count: asset_index.objects.len(),
-            auth_source: auth.source,
-        },
-        java_args,
-        game_args,
-        asset_validation,
-    })
-}
-
-pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Result<(), String> {
-    validate_modpack_id(old_id)?;
-    validate_modpack_id(new_id)?;
-    if old_id == new_id {
-        return Ok(());
-    }
-
-    let versions_dir = minecraft_dir
-        .join("versions")
-        .canonicalize()
-        .map_err(|error| tf!("launcher.error.open_versions", error = error))?;
-    let source_path = versions_dir.join(old_id);
-    let source_metadata = std::fs::symlink_metadata(&source_path)
-        .map_err(|error| tf!("launcher.error.pack_folder_missing", error = error))?;
-    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
-        return Err(t("launcher.error.pack_not_directory").to_owned());
-    }
-    let source = source_path
-        .canonicalize()
-        .map_err(|error| tf!("launcher.error.verify_pack_path", error = error))?;
-    if source.parent() != Some(versions_dir.as_path()) {
-        return Err(t("launcher.error.pack_outside_versions").to_owned());
-    }
-    let target = versions_dir.join(new_id);
-    if std::fs::symlink_metadata(&target).is_ok() {
-        return Err(tf!("install.error.version_exists", name = new_id));
-    }
-
-    let old_json = source.join(format!("{old_id}.json"));
-    let old_json_metadata = std::fs::symlink_metadata(&old_json)
-        .map_err(|error| tf!("file.error.read", path = old_json.display(), error = error))?;
-    if old_json_metadata.file_type().is_symlink() || !old_json_metadata.is_file() {
-        return Err(tf!(
-            "file.error.read",
-            path = old_json.display(),
-            error = "not a regular file"
-        ));
-    }
-    let old_jar = source.join(format!("{old_id}.jar"));
-    let old_json_bytes = std::fs::read(&old_json)
-        .map_err(|error| tf!("file.error.read", path = old_json.display(), error = error))?;
-    let mut version: Value = serde_json::from_slice(&old_json_bytes).map_err(|error| {
-        tf!(
-            "file.error.invalid_json",
-            path = old_json.display(),
-            error = error
-        )
-    })?;
-    if version.get("id").and_then(Value::as_str) != Some(old_id) {
-        return Err(t("launch.error.version_id_mismatch").to_owned());
-    }
-    let jar_metadata = std::fs::symlink_metadata(&old_jar)
-        .map_err(|error| tf!("file.error.read", path = old_jar.display(), error = error))?;
-    if jar_metadata.file_type().is_symlink() || !jar_metadata.is_file() {
-        return Err(t("launcher.error.pack_not_directory").to_owned());
-    }
-
-    let additional_path = source.join("TLauncherAdditional.json");
-    let additional_bytes = match std::fs::symlink_metadata(&additional_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(tf!(
-                "launcher.error.invalid_pack_settings",
-                error = "not a regular file"
-            ));
-        }
-        Ok(_) => Some(
-            std::fs::read(&additional_path)
-                .map_err(|error| tf!("launcher.error.read_pack_settings", error = error))?,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(tf!("launcher.error.read_pack_settings", error = error)),
-    };
-    let mut additional = additional_bytes
-        .as_ref()
-        .map(|bytes| serde_json::from_slice::<Value>(bytes))
-        .transpose()
-        .map_err(|error| tf!("launcher.error.invalid_pack_settings", error = error))?;
-    let mut additional_changed = false;
-
-    version["id"] = Value::String(new_id.to_owned());
-    if version.get("jar").and_then(Value::as_str) == Some(old_id) {
-        version["jar"] = Value::String(new_id.to_owned());
-    }
-    if let Some(additional) = additional.as_mut() {
-        if additional
-            .get("modpack")
-            .and_then(|modpack| modpack.get("name"))
-            .and_then(Value::as_str)
-            == Some(old_id)
-        {
-            additional["modpack"]["name"] = Value::String(new_id.to_owned());
-            additional_changed = true;
-        }
-    }
-
-    let rename_stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary_json = source.join(format!(".{new_id}.rename-{rename_stamp}.json"));
-    let bytes = serde_json::to_vec_pretty(&version)
-        .map_err(|error| tf!("file.error.encode_json", error = error))?;
-    if let Err(error) = std::fs::write(&temporary_json, bytes) {
-        let _ = std::fs::remove_file(&temporary_json);
-        return Err(tf!(
-            "file.error.write",
-            path = temporary_json.display(),
-            error = error
-        ));
-    }
-
-    if let Err(error) = std::fs::rename(&source, &target) {
-        let _ = std::fs::remove_file(&temporary_json);
-        return Err(tf!("install.error.finalize_pack_folder", error = error));
-    }
-
-    let new_json = target.join(format!("{new_id}.json"));
-    let new_jar = target.join(format!("{new_id}.jar"));
-    let old_json_in_target = target.join(format!("{old_id}.json"));
-    let old_jar_in_target = target.join(format!("{old_id}.jar"));
-    let temporary_in_target = target.join(temporary_json.file_name().unwrap_or_default());
-    let result = (|| {
-        std::fs::rename(&old_jar_in_target, &new_jar).map_err(|error| {
-            tf!(
-                "file.error.finalize",
-                path = new_jar.display(),
-                error = error
-            )
-        })?;
-        std::fs::rename(&temporary_in_target, &new_json).map_err(|error| {
-            tf!(
-                "file.error.finalize",
-                path = new_json.display(),
-                error = error
-            )
-        })?;
-        std::fs::remove_file(&old_json_in_target).map_err(|error| {
-            tf!(
-                "file.error.write",
-                path = old_json_in_target.display(),
-                error = error
-            )
-        })?;
-        if additional_changed {
-            if let Some(additional) = additional.as_ref() {
-                write_json_atomically(&target.join("TLauncherAdditional.json"), additional)?;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::write(&old_json_in_target, &old_json_bytes);
-        let _ = std::fs::remove_file(&new_json);
-        let _ = std::fs::rename(&new_jar, &old_jar_in_target);
-        if additional_changed {
-            if let Some(bytes) = additional_bytes.as_ref() {
-                let _ = std::fs::write(target.join("TLauncherAdditional.json"), bytes);
-            }
-        }
-        let _ = std::fs::remove_file(&temporary_in_target);
-        let _ = std::fs::rename(&target, &source);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn validate_modpack_id(name: &str) -> Result<(), String> {
-    if name.trim() != name
-        || name.is_empty()
-        || name.len() > 48
-        || name.starts_with('.')
-        || name.chars().any(|character| {
-            character.is_control()
-                || matches!(
-                    character,
-                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-                )
-        })
-        || Path::new(name)
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        return Err(t("launcher.error.invalid_pack_name").to_owned());
-    }
-    Ok(())
-}
-
-pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Result<(), String> {
-    if version_id.is_empty()
-        || version_id == "."
-        || version_id == ".."
-        || version_id.bytes().any(|byte| {
-            matches!(
-                byte,
-                b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
-            )
-        })
-    {
-        return Err(t("launcher.error.invalid_pack_name").to_owned());
-    }
-    let versions_dir = minecraft_dir
-        .join("versions")
-        .canonicalize()
-        .map_err(|error| tf!("launcher.error.open_versions", error = error))?;
-    let requested_source = versions_dir.join(version_id);
-    let source_metadata = std::fs::symlink_metadata(&requested_source)
-        .map_err(|error| tf!("launcher.error.pack_folder_missing", error = error))?;
-    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
-        return Err(t("launcher.error.pack_not_directory").to_owned());
-    }
-    let source = requested_source
-        .canonicalize()
-        .map_err(|error| tf!("launcher.error.verify_pack_path", error = error))?;
-    if source.parent() != Some(versions_dir.as_path()) || !source.is_dir() {
-        return Err(t("launcher.error.pack_outside_versions").to_owned());
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use std::ptr;
-
-        #[repr(C)]
-        struct ShellFileOperation {
-            hwnd: *mut std::ffi::c_void,
-            operation: u32,
-            from: *const u16,
-            to: *const u16,
-            flags: u16,
-            aborted: i32,
-            name_mappings: *mut std::ffi::c_void,
-            progress_title: *const u16,
-        }
-
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn SHFileOperationW(operation: *mut ShellFileOperation) -> i32;
-        }
-
-        const FO_DELETE: u32 = 3;
-        const FOF_ALLOWUNDO: u16 = 0x0040;
-        let shell_source = path_without_windows_extended_prefix(&source);
-        let mut source_wide: Vec<u16> = shell_source.as_os_str().encode_wide().collect();
-        source_wide.extend([0, 0]);
-        let mut operation = ShellFileOperation {
-            hwnd: ptr::null_mut(),
-            operation: FO_DELETE,
-            from: source_wide.as_ptr(),
-            to: ptr::null(),
-            flags: FOF_ALLOWUNDO,
-            aborted: 0,
-            name_mappings: ptr::null_mut(),
-            progress_title: ptr::null(),
-        };
-        // SAFETY: all pointers in the operation refer to live, NUL-terminated buffers
-        // for the duration of the synchronous Windows Shell call.
-        let result = unsafe { SHFileOperationW(&mut operation) };
-        if result != 0 {
-            return Err(tf!("launcher.error.recycle_failed", code = result));
-        }
-        if operation.aborted != 0 {
-            return Err(t("launcher.error.recycle_cancelled").to_owned());
-        }
-        if source.exists() {
-            return Err(t("launcher.error.recycle_still_there").to_owned());
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = source;
-        Err(t("launcher.error.recycle_only_windows").to_owned())
-    }
-}
-
-fn path_without_windows_extended_prefix(path: &Path) -> PathBuf {
-    let path_text = path.to_string_lossy();
-    if let Some(unc_path) = path_text.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc_path}"))
-    } else if let Some(dos_path) = path_text.strip_prefix(r"\\?\") {
-        PathBuf::from(dos_path)
-    } else {
-        path.to_owned()
-    }
-}
-
-pub fn open_modpack_folder(settings: &LauncherSettings) -> Result<(), String> {
-    let path = settings
-        .minecraft_dir
-        .join("versions")
-        .join(&settings.selected_modpack);
-    if !path.is_dir() {
-        return Err(tf!(
-            "launcher.error.pack_folder_not_found",
-            path = path.display()
-        ));
-    }
-    Command::new("explorer.exe")
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| tf!("launcher.error.open_explorer", error = error))
 }
 
 fn env_auth_values() -> Result<Option<(String, String, String)>, String> {
@@ -1446,10 +451,302 @@ fn options_with_language(existing: Option<&str>, code: &str) -> String {
     result
 }
 
-fn tlauncher_additional_classpath(
-    minecraft_dir: &Path,
-    version_dir: &Path,
-) -> Result<Vec<PathBuf>, String> {
+fn tlauncher_has_neoforge_client_artifacts(version_dir: &Path) -> bool {
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let Ok(bytes) = std::fs::read(additional_path) else {
+        return false;
+    };
+    let Ok(additional) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    additional
+        .get("additionalFiles")
+        .and_then(Value::as_array)
+        .is_some_and(|files| {
+            files.iter().any(|entry| {
+                entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| {
+                        let relative = Path::new(path);
+                        is_neoforge_client_patch(relative)
+                            || is_neoforge_patched_minecraft(relative)
+                            || is_neoforge_universal(relative)
+                    })
+            })
+        })
+}
+
+fn tlauncher_has_transformed_client(version_dir: &Path) -> bool {
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let Ok(bytes) = std::fs::read(additional_path) else {
+        return false;
+    };
+    let Ok(additional) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    additional
+        .get("additionalFiles")
+        .and_then(Value::as_array)
+        .is_some_and(|files| {
+            files.iter().any(|entry| {
+                let Some(path) = entry.get("path").and_then(Value::as_str) else {
+                    return false;
+                };
+                let relative = Path::new(path);
+                is_minecraft_client_srg(relative) || is_neoforge_patched_minecraft(relative)
+            })
+        })
+}
+
+fn is_neoforge_client_extra(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("client-") && name.ends_with("-extra.jar"))
+        && path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("/net/minecraft/client/")
+}
+
+#[cfg(test)]
+fn is_jar_signature_file(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    let upper = normalized.to_ascii_uppercase();
+    if !upper.starts_with("META-INF/") {
+        return false;
+    }
+    let file_name = upper.rsplit('/').next().unwrap_or_default();
+    file_name.starts_with("SIG-")
+        || [".SF", ".RSA", ".DSA", ".EC"]
+            .iter()
+            .any(|extension| file_name.ends_with(extension))
+}
+
+#[cfg(test)]
+fn neoforge_manifest_dists(manifest: &str) -> Option<&str> {
+    manifest.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("Minecraft-Dists")
+            .then_some(value.trim())
+    })
+}
+
+#[cfg(test)]
+fn manifest_has_neoforge_client_dist(manifest: &str) -> bool {
+    neoforge_manifest_dists(manifest).is_some_and(|dists| {
+        dists
+            .split_whitespace()
+            .any(|dist| dist.eq_ignore_ascii_case("client"))
+    })
+}
+
+#[cfg(test)]
+fn neoforge_client_extra_manifest(manifest: Option<&str>) -> Result<String, String> {
+    let Some(manifest) = manifest else {
+        return Ok("Manifest-Version: 1.0\r\nMinecraft-Dists: client\r\n\r\n".to_owned());
+    };
+    if neoforge_manifest_dists(manifest).is_some() {
+        return Err(t("launch.error.neoforge_extra_wrong_dist").to_owned());
+    }
+
+    let normalized = manifest.replace("\r\n", "\n");
+    let (main_section, remaining_sections) = normalized
+        .split_once("\n\n")
+        .unwrap_or((normalized.trim_end_matches('\n'), ""));
+    Ok(format!(
+        "{}\r\nMinecraft-Dists: client\r\n\r\n{}",
+        main_section.replace('\n', "\r\n"),
+        remaining_sections.replace('\n', "\r\n")
+    ))
+}
+
+#[cfg(test)]
+fn patch_neoforge_client_extra(source: &Path, version_dir: &Path) -> Result<PathBuf, String> {
+    let file = std::fs::File::open(source)
+        .map_err(|error| tf!("launch.error.read_neoforge_client_extra", error = error))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| tf!("launch.error.read_neoforge_client_extra", error = error))?;
+    let manifest = match archive.by_name("META-INF/MANIFEST.MF") {
+        Ok(mut entry) => {
+            let mut manifest = String::new();
+            entry
+                .read_to_string(&mut manifest)
+                .map_err(|error| tf!("launch.error.read_neoforge_client_extra", error = error))?;
+            Some(manifest)
+        }
+        Err(zip::result::ZipError::FileNotFound) => None,
+        Err(error) => {
+            return Err(tf!(
+                "launch.error.read_neoforge_client_extra",
+                error = error
+            ));
+        }
+    };
+    if let Some(manifest) = manifest.as_deref() {
+        if neoforge_manifest_dists(manifest).is_some() {
+            return if manifest_has_neoforge_client_dist(manifest) {
+                Ok(source.to_owned())
+            } else {
+                Err(t("launch.error.neoforge_extra_wrong_dist").to_owned())
+            };
+        }
+    }
+    let has_classes = (0..archive.len()).any(|index| {
+        archive
+            .by_index(index)
+            .is_ok_and(|entry| entry.name().ends_with(".class"))
+    });
+    if has_classes {
+        return Err(t("launch.error.neoforge_extra_has_classes").to_owned());
+    }
+    let manifest = neoforge_client_extra_manifest(manifest.as_deref())?;
+
+    let source_bytes = std::fs::read(source)
+        .map_err(|error| tf!("launch.error.read_neoforge_client_extra", error = error))?;
+    let source_hash = Sha1::digest(&source_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    drop(source_bytes);
+    let patch_dir = version_dir.join(".prplauncher");
+    std::fs::create_dir_all(&patch_dir)
+        .map_err(|error| tf!("launch.error.write_neoforge_client_extra", error = error))?;
+    let destination = patch_dir.join(format!("client-extra-{source_hash}.prplauncher.jar"));
+    if destination.exists() {
+        if destination.is_file() {
+            if let Ok(file) = std::fs::File::open(&destination) {
+                if let Ok(mut archive) = zip::ZipArchive::new(file) {
+                    if let Ok(mut entry) = archive.by_name("META-INF/MANIFEST.MF") {
+                        let mut manifest = String::new();
+                        if entry.read_to_string(&mut manifest).is_ok()
+                            && manifest_has_neoforge_client_dist(&manifest)
+                        {
+                            return Ok(destination);
+                        }
+                    }
+                }
+            }
+        }
+        return Err(t("launch.error.neoforge_extra_cache_invalid").to_owned());
+    }
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = patch_dir.join(format!("client-extra-{suffix}.tmp"));
+    let result = (|| {
+        let output = std::fs::File::create(&temporary)
+            .map_err(|error| tf!("launch.error.write_neoforge_client_extra", error = error))?;
+        let mut writer = zip::ZipWriter::new(output);
+        let options = zip::write::SimpleFileOptions::default();
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|error| tf!("launch.error.read_neoforge_client_extra", error = error))?;
+            let name = entry.name().to_owned();
+            if name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") || is_jar_signature_file(&name) {
+                continue;
+            }
+            if entry.is_dir() {
+                writer.add_directory(name, options).map_err(|error| {
+                    tf!("launch.error.write_neoforge_client_extra", error = error)
+                })?;
+            } else {
+                writer.start_file(name, options).map_err(|error| {
+                    tf!("launch.error.write_neoforge_client_extra", error = error)
+                })?;
+                std::io::copy(&mut entry, &mut writer).map_err(|error| {
+                    tf!("launch.error.write_neoforge_client_extra", error = error)
+                })?;
+            }
+        }
+        writer
+            .start_file("META-INF/MANIFEST.MF", options)
+            .map_err(|error| tf!("launch.error.write_neoforge_client_extra", error = error))?;
+        writer
+            .write_all(manifest.as_bytes())
+            .map_err(|error| tf!("launch.error.write_neoforge_client_extra", error = error))?;
+        writer
+            .finish()
+            .map_err(|error| tf!("launch.error.write_neoforge_client_extra", error = error))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    std::fs::rename(&temporary, &destination)
+        .map_err(|error| tf!("launch.error.write_neoforge_client_extra", error = error))?;
+    Ok(destination)
+}
+
+fn normalized_library_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn is_minecraft_client_srg(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/minecraft/client/")
+        && normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("client-") && name.ends_with("-srg.jar"))
+}
+
+fn is_minecraft_client_slim(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/minecraft/client/")
+        && normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("client-") && name.ends_with("-slim.jar"))
+}
+
+fn is_neoforge_client_patch(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/neoforged/neoforge/")
+        && normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("neoforge-") && name.ends_with("-client.jar"))
+}
+
+fn is_neoforge_universal(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/neoforged/neoforge/")
+        && normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("neoforge-") && name.ends_with("-universal.jar"))
+}
+
+fn is_neoforge_patched_minecraft(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/neoforged/minecraft-client-patched/")
+        && normalized.rsplit('/').next().is_some_and(|name| {
+            name.starts_with("minecraft-client-patched-") && name.ends_with(".jar")
+        })
+}
+
+fn is_neoforge_installer_artifact(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/neoforged/installertools/")
+        || normalized.starts_with("libraries/net/neoforged/javadoctor/")
+        || normalized.starts_with("libraries/net/neoforged/AutoRenamingTool/")
+        || normalized.starts_with("libraries/net/neoforged/srgutils/")
+}
+
+fn is_neoforge_game_artifact(path: &Path) -> bool {
+    is_minecraft_client_srg(path)
+        || is_minecraft_client_slim(path)
+        || is_neoforge_client_extra(path)
+        || is_neoforge_client_patch(path)
+        || is_neoforge_universal(path)
+        || is_neoforge_patched_minecraft(path)
+}
+
+fn additional_jar_paths(version_dir: &Path, minecraft_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let additional_path = version_dir.join("TLauncherAdditional.json");
     let Ok(bytes) = std::fs::read(additional_path) else {
         return Ok(Vec::new());
@@ -1489,6 +786,34 @@ fn tlauncher_additional_classpath(
         }
         if !result.contains(&library) {
             result.push(library);
+        }
+    }
+    Ok(result)
+}
+
+fn tlauncher_additional_classpath(
+    minecraft_dir: &Path,
+    version_dir: &Path,
+    neoforge_runtime: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let additional = additional_jar_paths(version_dir, minecraft_dir)?;
+    let has_transformed_client = tlauncher_has_transformed_client(version_dir);
+    let mut result = Vec::new();
+    for path in additional {
+        let relative = path.strip_prefix(minecraft_dir).unwrap_or(&path);
+        if neoforge_runtime
+            && (is_neoforge_game_artifact(relative) || is_neoforge_installer_artifact(relative))
+        {
+            // NeoForge's GameLocator loads these files directly from libraries/. Putting them on
+            // the bootstrap classpath either duplicates the Minecraft module or triggers dev-mode
+            // distribution cleaning for an installed production profile.
+            continue;
+        }
+        if has_transformed_client && is_minecraft_client_slim(relative) {
+            continue;
+        }
+        if !result.contains(&path) {
+            result.push(path);
         }
     }
     Ok(result)
@@ -1576,7 +901,278 @@ fn ensure_optifine_tweaker(main_class: &str, libraries: &[Library], game_args: &
     *game_args = ordered_arguments;
 }
 
-fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBuf>, String> {
+fn read_class_u16(bytes: &[u8], offset: &mut usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let value = u16::from_be_bytes(bytes.get(*offset..end)?.try_into().ok()?);
+    *offset = end;
+    Some(value)
+}
+
+fn module_name_from_descriptor(bytes: &[u8]) -> Option<String> {
+    if bytes.get(..4)? != [0xca, 0xfe, 0xba, 0xbe] {
+        return None;
+    }
+    let mut offset = 8;
+    let constant_pool_count = read_class_u16(bytes, &mut offset)?;
+    let mut utf8 = HashMap::<u16, String>::new();
+    let mut module_name_indices = Vec::new();
+    let mut index = 1;
+    while index < constant_pool_count {
+        let tag = *bytes.get(offset)?;
+        offset += 1;
+        match tag {
+            1 => {
+                let length = usize::from(read_class_u16(bytes, &mut offset)?);
+                let end = offset.checked_add(length)?;
+                let text = std::str::from_utf8(bytes.get(offset..end)?)
+                    .ok()?
+                    .to_owned();
+                utf8.insert(index, text);
+                offset = end;
+            }
+            3 | 4 => offset = offset.checked_add(4)?,
+            5 | 6 => {
+                offset = offset.checked_add(8)?;
+                index += 1;
+            }
+            7 | 8 | 16 | 20 => {
+                read_class_u16(bytes, &mut offset)?;
+            }
+            19 => module_name_indices.push(read_class_u16(bytes, &mut offset)?),
+            9 | 10 | 11 | 12 | 17 | 18 => offset = offset.checked_add(4)?,
+            15 => offset = offset.checked_add(3)?,
+            _ => return None,
+        }
+        if offset > bytes.len() {
+            return None;
+        }
+        index += 1;
+    }
+    module_name_indices
+        .into_iter()
+        .find_map(|name_index| utf8.remove(&name_index))
+}
+
+fn automatic_module_name_from_manifest(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut current = String::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(continuation) = line.strip_prefix(' ') {
+            current.push_str(continuation);
+            continue;
+        }
+        if let Some((key, value)) = current.split_once(':') {
+            if key.eq_ignore_ascii_case("Automatic-Module-Name") {
+                return Some(value.trim().to_owned());
+            }
+        }
+        current.clear();
+        current.push_str(line);
+    }
+    current.split_once(':').and_then(|(key, value)| {
+        key.eq_ignore_ascii_case("Automatic-Module-Name")
+            .then(|| value.trim().to_owned())
+    })
+}
+
+fn derived_automatic_module_name(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?.strip_suffix(".jar")?;
+    let stem = file_name
+        .char_indices()
+        .find_map(|(index, character)| {
+            (character == '-')
+                .then(|| file_name.get(index + 1..))
+                .flatten()
+                .filter(|suffix| suffix.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                .map(|_| &file_name[..index])
+        })
+        .unwrap_or(file_name);
+    let mut normalized = String::new();
+    for character in stem.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' {
+            normalized.push(character);
+        } else if !normalized.ends_with('.') {
+            normalized.push('.');
+        }
+    }
+    let normalized = normalized.trim_matches('.');
+    (!normalized.is_empty()).then(|| normalized.to_owned())
+}
+
+fn module_name_from_jar(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    for descriptor_path in ["module-info.class", "META-INF/versions/9/module-info.class"] {
+        if let Ok(mut entry) = archive.by_name(descriptor_path) {
+            let mut bytes = Vec::new();
+            if entry.read_to_end(&mut bytes).is_ok() {
+                if let Some(name) = module_name_from_descriptor(&bytes) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    if let Ok(mut entry) = archive.by_name("META-INF/MANIFEST.MF") {
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_ok() {
+            if let Some(name) = automatic_module_name_from_manifest(&bytes) {
+                return Some(name);
+            }
+        }
+    }
+    derived_automatic_module_name(path)
+}
+
+fn maven_artifact_key(path: &Path) -> Option<String> {
+    let components = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let library_root = components
+        .iter()
+        .rposition(|component| component == "libraries")?;
+    let maven = components.get(library_root + 1..)?;
+    if maven.len() < 4 {
+        return None;
+    }
+    let artifact_index = maven.len() - 3;
+    let group = maven[..artifact_index].join(".");
+    Some(format!("{group}:{}", maven[artifact_index]))
+}
+
+pub(super) fn filter_classpath_by_module_path(
+    classpath: Vec<PathBuf>,
+    module_path: &[PathBuf],
+) -> Vec<PathBuf> {
+    if module_path.is_empty() {
+        return classpath;
+    }
+    let mut module_names = HashMap::<String, PathBuf>::new();
+    let mut module_artifacts = HashMap::<String, PathBuf>::new();
+    for path in module_path {
+        if let Some(name) = module_name_from_jar(path) {
+            module_names.entry(name).or_insert_with(|| path.clone());
+        }
+        if let Some(artifact) = maven_artifact_key(path) {
+            module_artifacts
+                .entry(artifact)
+                .or_insert_with(|| path.clone());
+        }
+    }
+
+    classpath
+        .into_iter()
+        .filter(|path| {
+            let module_provider = module_name_from_jar(path)
+                .and_then(|name| module_names.get(&name).map(|provider| (name, provider)))
+                .filter(|(_, provider)| provider.as_path() != path.as_path());
+            let artifact_provider = maven_artifact_key(path)
+                .and_then(|artifact| {
+                    module_artifacts
+                        .get(&artifact)
+                        .map(|provider| (artifact, provider))
+                })
+                .filter(|(_, provider)| provider.as_path() != path.as_path());
+            let Some((reason, provider)) = module_provider
+                .map(|(name, provider)| (format!("module {name}"), provider))
+                .or(artifact_provider)
+            else {
+                return true;
+            };
+            eprintln!(
+                "Skipping classpath JAR {}: {reason} is already supplied by module path JAR {}",
+                path.display(),
+                provider.display()
+            );
+            false
+        })
+        .collect()
+}
+
+fn minecraft_package_conflicts(classpath: &[PathBuf]) -> Vec<String> {
+    let mut providers = HashMap::<String, HashSet<String>>::new();
+    for path in classpath {
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            continue;
+        };
+        let mut packages = HashSet::new();
+        for index in 0..archive.len() {
+            let Ok(entry) = archive.by_index(index) else {
+                continue;
+            };
+            let name = entry.name();
+            if !name.starts_with("net/minecraft/") || !name.ends_with(".class") {
+                continue;
+            }
+            if let Some((package, _)) = name.rsplit_once('/') {
+                packages.insert(package.replace('/', "."));
+            }
+        }
+        let provider = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        for package in packages {
+            providers
+                .entry(package)
+                .or_default()
+                .insert(provider.clone());
+        }
+    }
+
+    let mut conflicts = providers
+        .into_iter()
+        .filter_map(|(package, mut files)| {
+            if files.len() < 2 {
+                return None;
+            }
+            let mut files = files.drain().collect::<Vec<_>>();
+            files.sort();
+            Some(format!("{package}: {}", files.join(", ")))
+        })
+        .collect::<Vec<_>>();
+    conflicts.sort();
+    conflicts
+}
+
+fn build_profile_classpath(
+    minecraft_dir: &Path,
+    version_dir: &Path,
+    version: &Version,
+    patch_neoforge_extra: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let include_vanilla_client = !tlauncher_has_transformed_client(version_dir);
+    let mut classpath = build_classpath(minecraft_dir, version, include_vanilla_client)?;
+    classpath.extend(tlauncher_additional_classpath(
+        minecraft_dir,
+        version_dir,
+        patch_neoforge_extra,
+    )?);
+    let mut seen = HashSet::new();
+    classpath.retain(|path| seen.insert(path.clone()));
+    Ok(classpath)
+}
+
+fn build_classpath(
+    minecraft_dir: &Path,
+    version: &Version,
+    include_vanilla_client: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let has_tlauncher_skin_cape = version.libraries.iter().any(|library| {
+        library.name.starts_with("org.tlauncher:tl_skin_cape_")
+            || library.name.starts_with("org.tlauncher:tlskincape_")
+    });
+    let mut skin_cape_compatibility_libraries = Vec::new();
     let mut classpath = Vec::new();
     for library in &version.libraries {
         if !rules_allow(library.rules.as_deref(), &HashMap::new())? {
@@ -1587,10 +1183,23 @@ fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBu
         // a `natives` map; LWJGL extracts its DLLs from the classpath jars.
         let jar = minecraft_dir.join(maven_jar_path(&library.name)?);
         if !jar.is_file() {
+            if library.has_only_native_classifier() {
+                continue;
+            }
             return Err(tf!("launch.error.library_missing", path = jar.display()));
         }
-        classpath.push(jar);
+        if has_tlauncher_skin_cape
+            && library
+                .name
+                .starts_with("net.sf.jopt-simple:jopt-simple:5.")
+        {
+            skin_cape_compatibility_libraries.push(jar);
+        } else {
+            classpath.push(jar);
+        }
     }
+    skin_cape_compatibility_libraries.append(&mut classpath);
+    let mut classpath = skin_cape_compatibility_libraries;
     let game_jar = minecraft_dir
         .join("versions")
         .join(&version.id)
@@ -1601,7 +1210,9 @@ fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBu
             path = game_jar.display()
         ));
     }
-    classpath.push(game_jar);
+    if include_vanilla_client {
+        classpath.push(game_jar);
+    }
     Ok(classpath)
 }
 
@@ -1689,7 +1300,7 @@ fn rules_allow(rules: Option<&[Rule]>, features: &HashMap<String, bool>) -> Resu
 fn replace_all(arguments: &mut [String], substitutions: &HashMap<&str, &str>) {
     for argument in arguments {
         for (placeholder, value) in substitutions {
-            *argument = argument.replace(*placeholder, *value);
+            *argument = argument.replace(*placeholder, value);
         }
     }
 }
@@ -1729,6 +1340,59 @@ fn split_arguments(input: &str) -> Vec<String> {
         result.push(current);
     }
     result
+}
+
+fn argument_groups(tokens: &[String]) -> Vec<Vec<String>> {
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let mut group = vec![tokens[index].clone()];
+        if tokens[index].starts_with("--")
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| !next.starts_with("--"))
+        {
+            group.push(tokens[index + 1].clone());
+            index += 1;
+        }
+        groups.push(group);
+        index += 1;
+    }
+    groups
+}
+
+pub(crate) fn legacy_argument_additions(base: &[String], loader: &[String]) -> Vec<String> {
+    let base_groups = argument_groups(base);
+    let loader_groups = argument_groups(loader);
+    let mut lcs = vec![vec![0usize; loader_groups.len() + 1]; base_groups.len() + 1];
+    for base_index in (0..base_groups.len()).rev() {
+        for loader_index in (0..loader_groups.len()).rev() {
+            lcs[base_index][loader_index] =
+                if base_groups[base_index] == loader_groups[loader_index] {
+                    lcs[base_index + 1][loader_index + 1] + 1
+                } else {
+                    lcs[base_index + 1][loader_index].max(lcs[base_index][loader_index + 1])
+                };
+        }
+    }
+
+    let mut additions = Vec::new();
+    let (mut base_index, mut loader_index) = (0, 0);
+    while loader_index < loader_groups.len() {
+        if base_index < base_groups.len() && base_groups[base_index] == loader_groups[loader_index]
+        {
+            base_index += 1;
+            loader_index += 1;
+        } else if base_index < base_groups.len()
+            && lcs[base_index + 1][loader_index] > lcs[base_index][loader_index + 1]
+        {
+            base_index += 1;
+        } else {
+            additions.extend(loader_groups[loader_index].iter().cloned());
+            loader_index += 1;
+        }
+    }
+    additions
 }
 
 fn count_missing_assets(minecraft_dir: &Path, index: &AssetIndexFile) -> usize {
@@ -1797,6 +1461,19 @@ mod tests {
             "prplauncher-profile-test-{}-{stamp}",
             std::process::id()
         ))
+    }
+
+    fn write_test_archive(path: &Path, entries: &[(&str, &[u8])]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        for (name, bytes) in entries {
+            archive
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
     }
 
     #[test]
@@ -1941,9 +1618,247 @@ mod tests {
         )
         .unwrap();
 
-        let classpath = tlauncher_additional_classpath(&directory, &version_dir).unwrap();
+        let classpath = tlauncher_additional_classpath(&directory, &version_dir, false).unwrap();
 
         assert_eq!(classpath, vec![library]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn neoforge_classpath_leaves_minecraft_artifacts_for_the_game_locator() {
+        let minecraft_dir = temp_directory();
+        let version_dir = minecraft_dir.join("versions").join("neoforge-test");
+        let runtime_relative = PathBuf::from("libraries/net/neoforged/bus/7.2.0/bus-7.2.0.jar");
+        let artifacts = [
+            "libraries/net/minecraft/client/1.20.4-20240627.114801/client-1.20.4-20240627.114801-srg.jar",
+            "libraries/net/minecraft/client/1.20.4-20240627.114801/client-1.20.4-20240627.114801-slim.jar",
+            "libraries/net/minecraft/client/1.20.4-20240627.114801/client-1.20.4-20240627.114801-extra.jar",
+            "libraries/net/neoforged/neoforge/20.4.253/neoforge-20.4.253-client.jar",
+            "libraries/net/neoforged/neoforge/20.4.253/neoforge-20.4.253-universal.jar",
+            "libraries/net/neoforged/minecraft-client-patched/21.11.48/minecraft-client-patched-21.11.48.jar",
+            "libraries/net/neoforged/installertools/installertools/2.1.2/installertools-2.1.2.jar",
+            "libraries/net/neoforged/javadoctor/spec/2.0.0/spec-2.0.0.jar"
+        ];
+        let mut additional_files = Vec::new();
+        for path in artifacts {
+            let relative = PathBuf::from(path);
+            let absolute = minecraft_dir.join(&relative);
+            std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+            std::fs::write(&absolute, b"artifact").unwrap();
+            additional_files.push(json!({"path":relative.to_string_lossy()}));
+        }
+        let runtime_library = minecraft_dir.join(&runtime_relative);
+        std::fs::create_dir_all(runtime_library.parent().unwrap()).unwrap();
+        std::fs::write(&runtime_library, b"runtime library").unwrap();
+        additional_files.push(json!({"path":runtime_relative.to_string_lossy()}));
+        std::fs::create_dir_all(&version_dir).unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":additional_files}),
+        )
+        .unwrap();
+
+        let classpath = tlauncher_additional_classpath(&minecraft_dir, &version_dir, true).unwrap();
+
+        assert_eq!(classpath, vec![runtime_library]);
+        assert!(tlauncher_has_neoforge_client_artifacts(&version_dir));
+        assert!(tlauncher_has_transformed_client(&version_dir));
+        assert!(minecraft_package_conflicts(&classpath).is_empty());
+        std::fs::remove_dir_all(minecraft_dir).unwrap();
+    }
+
+    #[test]
+    fn modern_neoforge_patched_client_is_not_a_classpath_module_or_vanilla_client_fallback() {
+        let minecraft_dir = temp_directory();
+        let version_dir = minecraft_dir.join("versions").join("neoforge-modern");
+        let patched_relative = PathBuf::from(
+            "libraries/net/neoforged/minecraft-client-patched/21.11.48/minecraft-client-patched-21.11.48.jar",
+        );
+        let patched = minecraft_dir.join(&patched_relative);
+        std::fs::create_dir_all(patched.parent().unwrap()).unwrap();
+        std::fs::write(&patched, b"official patched client").unwrap();
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("neoforge-modern.jar"), b"vanilla client").unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[{"path":patched_relative.to_string_lossy()}]}),
+        )
+        .unwrap();
+        let version = Version {
+            id: "neoforge-modern".to_owned(),
+            version_type: Some("modified".to_owned()),
+            main_class: "net.neoforged.fml.startup.Client".to_owned(),
+            assets: Some("test".to_owned()),
+            asset_index: AssetIndex {
+                id: "test".to_owned(),
+            },
+            java_version: None,
+            arguments: Arguments {
+                game: Vec::new(),
+                jvm: Vec::new(),
+            },
+            minecraft_arguments: None,
+            libraries: Vec::new(),
+        };
+
+        let classpath =
+            build_profile_classpath(&minecraft_dir, &version_dir, &version, true).unwrap();
+
+        assert!(tlauncher_has_transformed_client(&version_dir));
+        assert!(tlauncher_has_neoforge_client_artifacts(&version_dir));
+        assert!(!classpath.contains(&patched));
+        assert!(!classpath.contains(&version_dir.join("neoforge-modern.jar")));
+        std::fs::remove_dir_all(minecraft_dir).unwrap();
+    }
+
+    #[test]
+    fn forge_additional_jars_are_not_filtered_by_neoforge_role_rules() {
+        let minecraft_dir = temp_directory();
+        let version_dir = minecraft_dir.join("versions").join("forge-test");
+        let client =
+            minecraft_dir.join("libraries/net/minecraft/client/1.20.1/client-1.20.1-srg.jar");
+        let forge_client = minecraft_dir.join(
+            "libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-client.jar",
+        );
+        let install_tool = minecraft_dir
+            .join("libraries/net/minecraftforge/installertools/1.0/installertools-1.0.jar");
+        for path in [&client, &forge_client, &install_tool] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"archive").unwrap();
+        }
+        std::fs::create_dir_all(&version_dir).unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[
+                {"path":"libraries/net/minecraft/client/1.20.1/client-1.20.1-srg.jar"},
+                {"path":"libraries/net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-client.jar"},
+                {"path":"libraries/net/minecraftforge/installertools/1.0/installertools-1.0.jar"}
+            ]}),
+        )
+        .unwrap();
+
+        let classpath =
+            tlauncher_additional_classpath(&minecraft_dir, &version_dir, false).unwrap();
+
+        assert_eq!(classpath, vec![client, forge_client, install_tool]);
+        std::fs::remove_dir_all(minecraft_dir).unwrap();
+    }
+
+    #[test]
+    fn classpath_jars_already_supplied_by_module_path_are_removed_by_module_name() {
+        let root = temp_directory();
+        let module_asm = root.join("libraries/org/ow2/asm/asm/9.8/asm-9.8.jar");
+        let classpath_asm = root.join("libraries/org/ow2/asm/asm/9.6/asm-9.6.jar");
+        let unrelated = root.join("libraries/org/example/runtime/1.0/runtime-1.0.jar");
+        let fabric_loader =
+            root.join("libraries/net/fabricmc/fabric-loader/0.16.0/fabric-loader-0.16.0.jar");
+        for (path, module_name) in [
+            (&module_asm, "org.objectweb.asm"),
+            (&classpath_asm, "org.objectweb.asm"),
+            (&unrelated, "org.example.runtime"),
+            (&fabric_loader, "net.fabricmc.loader"),
+        ] {
+            write_test_archive(
+                path,
+                &[
+                    (
+                        "META-INF/MANIFEST.MF",
+                        format!(
+                            "Manifest-Version: 1.0\r\nAutomatic-Module-Name: {module_name}\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    ),
+                    ("example/Library.class", b"class bytes"),
+                ],
+            );
+        }
+
+        let module_path = vec![module_asm.clone()];
+        let filtered = filter_classpath_by_module_path(
+            vec![
+                classpath_asm.clone(),
+                module_asm.clone(),
+                unrelated.clone(),
+                fabric_loader.clone(),
+            ],
+            &module_path,
+        );
+
+        assert_eq!(
+            filtered,
+            vec![module_path[0].clone(), unrelated, fabric_loader]
+        );
+        assert!(classpath_asm.is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn module_name_is_read_from_a_modular_jar_descriptor() {
+        let name = b"org.example.module";
+        let mut class_file = vec![
+            0xca, 0xfe, 0xba, 0xbe, // magic
+            0, 0, // minor version
+            0, 53, // major version
+            0, 3, // constant pool count
+            1, // CONSTANT_Utf8
+        ];
+        class_file.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        class_file.extend_from_slice(name);
+        class_file.extend_from_slice(&[19, 0, 1]); // CONSTANT_Module -> UTF8 #1
+
+        assert_eq!(
+            module_name_from_descriptor(&class_file).as_deref(),
+            Some("org.example.module")
+        );
+    }
+
+    #[test]
+    fn windows_paths_with_forward_and_backward_separators_compare_equal() {
+        assert_eq!(
+            Path::new(r"C:\game\libraries\asm.jar"),
+            Path::new("C:/game/libraries/asm.jar")
+        );
+    }
+
+    #[test]
+    fn module_path_parser_supports_short_long_and_upgrade_options() {
+        let module_path = PathBuf::from(r"C:\game\libraries\asm.jar");
+        let upgrade_path = PathBuf::from(r"C:\game\libraries\upgrade.jar");
+        let long_path = PathBuf::from(r"C:\game\libraries\long-path.jar");
+        let java_args = vec![
+            "-p".to_owned(),
+            module_path.to_string_lossy().into_owned(),
+            format!("--module-path={}", long_path.display()),
+            format!("--upgrade-module-path={}", upgrade_path.display()),
+        ];
+
+        assert_eq!(
+            launch::module_path_entries(&java_args),
+            vec![module_path, long_path, upgrade_path]
+        );
+    }
+
+    #[test]
+    fn minecraft_module_conflict_diagnostic_lists_package_and_jar_providers_only() {
+        let directory = temp_directory();
+        let first = directory.join("client-srg.jar");
+        let second = directory.join("neoforge-client.jar");
+        write_test_archive(
+            &first,
+            &[("net/minecraft/recipebook/Book.class", b"client")],
+        );
+        write_test_archive(
+            &second,
+            &[("net/minecraft/recipebook/Book.class", b"patch")],
+        );
+
+        let conflicts = minecraft_package_conflicts(&[first, second]);
+
+        assert_eq!(
+            conflicts,
+            vec!["net.minecraft.recipebook: client-srg.jar, neoforge-client.jar"]
+        );
+        assert!(!conflicts.join(" ").contains("access_token"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1952,6 +1867,8 @@ mod tests {
         let optifine_libraries = vec![Library {
             name: "optifine:launchwrapper-of:2.3".to_owned(),
             rules: None,
+            natives: None,
+            downloads: None,
         }];
         assert_eq!(
             resolved_main_class("net.minecraft.client.main.Main", &optifine_libraries),
@@ -1968,6 +1885,8 @@ mod tests {
         let libraries = vec![Library {
             name: "optifine:launchwrapper-of:2.3".to_owned(),
             rules: None,
+            natives: None,
+            downloads: None,
         }];
         let mut vanilla_tweaker = vec![
             "--tweakClass".to_owned(),
@@ -2139,6 +2058,7 @@ mod tests {
                 game: Vec::new(),
                 jvm: Vec::new(),
             },
+            minecraft_arguments: None,
             libraries: vec![Library {
                 name: "org.lwjgl:lwjgl:3.4.3:natives-windows".to_owned(),
                 rules: Some(vec![Rule {
@@ -2149,13 +2069,303 @@ mod tests {
                     }),
                     features: None,
                 }]),
+                natives: None,
+                downloads: None,
             }],
         };
 
-        let classpath = build_classpath(&directory, &version).unwrap();
+        let classpath = build_classpath(&directory, &version, true).unwrap();
         assert!(classpath.contains(&native_jar));
         assert_eq!(classpath.len(), 2);
 
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn neoforge_transformed_client_metadata_is_detected_without_version_specific_rules() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("neoforge-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[
+                {"path":"libraries/net/minecraft/client/1.20.4/client-1.20.4-srg.jar"},
+                {"path":"libraries/net/minecraft/client/1.20.4/client-1.20.4-extra.jar"}
+            ]}),
+        )
+        .unwrap();
+
+        assert!(tlauncher_has_transformed_client(&version_dir));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn client_extra_manifest_patch_is_profile_local_and_preserves_resources() {
+        let directory = temp_directory();
+        let source = directory.join("client-1.21.7-client-extra.jar");
+        std::fs::create_dir_all(&directory).unwrap();
+        let source_file = std::fs::File::create(&source).unwrap();
+        let mut archive = zip::ZipWriter::new(source_file);
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("META-INF/MANIFEST.MF", options).unwrap();
+        archive
+            .write_all(b"Manifest-Version: 1.0\r\nMain-Class: net.minecraft.client.Main\r\n\r\n")
+            .unwrap();
+        archive.start_file("META-INF/MOJANGCS.SF", options).unwrap();
+        archive.write_all(b"signature metadata").unwrap();
+        archive
+            .start_file("assets/minecraft/test.txt", options)
+            .unwrap();
+        archive.write_all(b"client resources").unwrap();
+        archive.finish().unwrap();
+
+        let version_dir = directory.join("versions").join("neoforge-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let patched = patch_neoforge_client_extra(&source, &version_dir).unwrap();
+
+        assert_ne!(patched, source);
+        assert!(source.is_file());
+        let file = std::fs::File::open(&patched).unwrap();
+        let mut patched_archive = zip::ZipArchive::new(file).unwrap();
+        let mut manifest = String::new();
+        patched_archive
+            .by_name("META-INF/MANIFEST.MF")
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        assert!(manifest_has_neoforge_client_dist(&manifest));
+        assert!(patched_archive.by_name("META-INF/MOJANGCS.SF").is_err());
+        let mut resource = String::new();
+        patched_archive
+            .by_name("assets/minecraft/test.txt")
+            .unwrap()
+            .read_to_string(&mut resource)
+            .unwrap();
+        assert_eq!(resource, "client resources");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn invalid_existing_client_extra_compatibility_copy_is_never_overwritten() {
+        let directory = temp_directory();
+        let source = directory.join("client-extra.jar");
+        write_test_archive(&source, &[("assets/minecraft/lang/en_us.json", b"{}")]);
+        let version_dir = directory.join("versions").join("neoforge-test");
+        let patch_dir = version_dir.join(".prplauncher");
+        std::fs::create_dir_all(&patch_dir).unwrap();
+        let source_bytes = std::fs::read(&source).unwrap();
+        let source_hash = Sha1::digest(source_bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let destination = patch_dir.join(format!("client-extra-{source_hash}.prplauncher.jar"));
+        let existing = b"preserve existing profile data";
+        std::fs::write(&destination, existing).unwrap();
+
+        assert!(patch_neoforge_client_extra(&source, &version_dir).is_err());
+        assert_eq!(std::fs::read(destination).unwrap(), existing);
+        assert!(source.is_file());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn neoforge_client_extra_with_classes_is_not_silently_relabelled() {
+        let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("client-extra.jar");
+        let file = std::fs::File::create(&source).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        archive
+            .start_file(
+                "net/minecraft/client/Test.class",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(b"class bytes").unwrap();
+        archive.finish().unwrap();
+        let version_dir = directory.join("versions").join("neoforge-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+
+        assert!(patch_neoforge_client_extra(&source, &version_dir).is_err());
+        assert!(!version_dir.join(".prplauncher").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn transformed_client_classpath_excludes_intermediate_slim_jar() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("neoforge-test");
+        let srg_relative =
+            PathBuf::from("libraries/net/minecraft/client/1.20.4/client-1.20.4-srg.jar");
+        let slim_relative =
+            PathBuf::from("libraries/net/minecraft/client/1.20.4/client-1.20.4-slim.jar");
+        for relative in [&srg_relative, &slim_relative] {
+            let path = directory.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"client artifact").unwrap();
+        }
+        std::fs::create_dir_all(&version_dir).unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[
+                {"path":srg_relative.to_string_lossy()},
+                {"path":slim_relative.to_string_lossy()}
+            ]}),
+        )
+        .unwrap();
+
+        let classpath = tlauncher_additional_classpath(&directory, &version_dir, false).unwrap();
+
+        assert_eq!(classpath, vec![directory.join(srg_relative)]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn neoforge_runtime_is_detected_from_client_additional_artifacts() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("neoforge-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[
+                {"path":"libraries/net/neoforged/neoforge/20.4.253/neoforge-20.4.253-client.jar"},
+                {"path":"libraries/net/neoforged/neoforge/20.4.253/neoforge-20.4.253-universal.jar"}
+            ]}),
+        )
+        .unwrap();
+
+        assert!(tlauncher_has_neoforge_client_artifacts(&version_dir));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unrelated_additional_jars_do_not_mark_a_transformed_client() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("other-loader");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[
+                {"path":"libraries/org/example/library/1.0/library-1.0.jar"},
+                {"path":"libraries/net/minecraft/client/1.20.4/client-1.20.4-extra.jar"}
+            ]}),
+        )
+        .unwrap();
+
+        assert!(!tlauncher_has_transformed_client(&version_dir));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn build_classpath_can_omit_vanilla_client_when_a_loader_supplies_a_transformed_client() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("neoforge-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("neoforge-test.jar"), b"vanilla client jar").unwrap();
+        let version = Version {
+            id: "neoforge-test".to_owned(),
+            version_type: Some("modified".to_owned()),
+            main_class: "cpw.mods.bootstraplauncher.BootstrapLauncher".to_owned(),
+            assets: Some("test".to_owned()),
+            asset_index: AssetIndex {
+                id: "test".to_owned(),
+            },
+            java_version: None,
+            arguments: Arguments {
+                game: Vec::new(),
+                jvm: Vec::new(),
+            },
+            minecraft_arguments: None,
+            libraries: Vec::new(),
+        };
+
+        let classpath = build_classpath(&directory, &version, false).unwrap();
+
+        assert!(classpath.is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn profile_classpath_uses_transformed_client_instead_of_vanilla_client_jar() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("neoforge-test");
+        let vanilla_jar = version_dir.join("neoforge-test.jar");
+        let srg_relative =
+            PathBuf::from("libraries/net/minecraft/client/1.20.4/client-1.20.4-srg.jar");
+        let srg_jar = directory.join(&srg_relative);
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::create_dir_all(srg_jar.parent().unwrap()).unwrap();
+        std::fs::write(&vanilla_jar, b"vanilla client jar").unwrap();
+        std::fs::write(&srg_jar, b"transformed client jar").unwrap();
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[{"path":srg_relative.to_string_lossy()}]}),
+        )
+        .unwrap();
+        let version = Version {
+            id: "neoforge-test".to_owned(),
+            version_type: Some("modified".to_owned()),
+            main_class: "cpw.mods.bootstraplauncher.BootstrapLauncher".to_owned(),
+            assets: Some("test".to_owned()),
+            asset_index: AssetIndex {
+                id: "test".to_owned(),
+            },
+            java_version: None,
+            arguments: Arguments {
+                game: Vec::new(),
+                jvm: Vec::new(),
+            },
+            minecraft_arguments: None,
+            libraries: Vec::new(),
+        };
+
+        let classpath = build_profile_classpath(&directory, &version_dir, &version, false).unwrap();
+
+        assert!(classpath.contains(&srg_jar));
+        assert!(!classpath.contains(&vanilla_jar));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_native_only_library_does_not_require_a_missing_main_artifact() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(version_dir.join("test.jar"), b"client jar").unwrap();
+        let version = Version {
+            id: "test".to_owned(),
+            version_type: Some("modified".to_owned()),
+            main_class: "net.minecraft.launchwrapper.Launch".to_owned(),
+            assets: Some("test".to_owned()),
+            asset_index: AssetIndex {
+                id: "test".to_owned(),
+            },
+            java_version: None,
+            arguments: Arguments {
+                game: Vec::new(),
+                jvm: Vec::new(),
+            },
+            minecraft_arguments: None,
+            libraries: vec![Library {
+                name: "net.java.jinput:jinput-platform:2.0.5".to_owned(),
+                rules: None,
+                natives: Some(HashMap::from([(
+                    "windows".to_owned(),
+                    "natives-windows".to_owned(),
+                )])),
+                downloads: Some(json!({
+                    "classifiers": {
+                        "natives-windows": {
+                            "path": "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-windows.jar"
+                        }
+                    }
+                })),
+            }],
+        };
+
+        let classpath = build_classpath(&directory, &version, true).unwrap();
+
+        assert_eq!(classpath, vec![version_dir.join("test.jar")]);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2318,6 +2528,141 @@ mod tests {
                 "--demo",
                 "--version",
                 "${version_name}"
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_user_properties_placeholders_resolve_to_empty_json_maps() {
+        let substitutions = HashMap::from([
+            ("${user_properties}", "{}"),
+            ("${profile_properties}", "{}"),
+        ]);
+        let mut arguments = vec![
+            "--userProperties".to_owned(),
+            "${user_properties}".to_owned(),
+            "--profileProperties".to_owned(),
+            "${profile_properties}".to_owned(),
+        ];
+
+        replace_all(&mut arguments, &substitutions);
+
+        assert_eq!(
+            arguments,
+            vec!["--userProperties", "{}", "--profileProperties", "{}"]
+        );
+    }
+
+    #[test]
+    fn legacy_jvm_metadata_gets_native_library_path() {
+        let mut java_args = Vec::new();
+
+        ensure_natives_argument(&mut java_args, "C:\\game\\natives");
+
+        assert_eq!(java_args, vec!["-Djava.library.path=C:\\game\\natives"]);
+    }
+
+    #[test]
+    fn existing_native_library_path_is_not_replaced() {
+        let mut java_args = vec!["-Djava.library.path=C:\\existing".to_owned()];
+
+        ensure_natives_argument(&mut java_args, "C:\\computed");
+
+        assert_eq!(java_args, vec!["-Djava.library.path=C:\\existing"]);
+    }
+
+    #[test]
+    fn legacy_jvm_metadata_gets_an_explicit_classpath() {
+        let mut java_args = Vec::new();
+
+        ensure_classpath_argument(&mut java_args, "C:\\game\\libraries\\test.jar");
+
+        assert_eq!(java_args, vec!["-cp", "C:\\game\\libraries\\test.jar"]);
+    }
+
+    #[test]
+    fn an_existing_classpath_argument_is_not_duplicated() {
+        let mut java_args = vec![
+            "-Xmx4096M".to_owned(),
+            "-cp".to_owned(),
+            "existing".to_owned(),
+        ];
+
+        ensure_classpath_argument(&mut java_args, "computed");
+
+        assert_eq!(java_args, vec!["-Xmx4096M", "-cp", "existing"]);
+    }
+
+    #[test]
+    fn an_empty_classpath_argument_is_filled() {
+        let mut java_args = vec!["-classpath".to_owned(), String::new()];
+
+        ensure_classpath_argument(&mut java_args, "computed");
+
+        assert_eq!(java_args, vec!["-classpath", "computed"]);
+    }
+
+    #[test]
+    fn legacy_forge_arguments_in_existing_version_metadata_are_deserialized() {
+        let version: Version = serde_json::from_value(json!({
+            "id":"kikil",
+            "mainClass":"net.minecraft.launchwrapper.Launch",
+            "assetIndex":{"id":"1.12"},
+            "arguments":{"game":[{"values":["--username","Alex"]}],"jvm":[]},
+            "minecraftArguments":"--username Alex --tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker",
+            "libraries":[]
+        }))
+        .unwrap();
+        let base = select_arguments(&version.arguments.game, &HashMap::new()).unwrap();
+        let legacy = split_arguments(version.minecraft_arguments.as_deref().unwrap());
+
+        let additions = legacy_argument_additions(&base, &legacy);
+
+        assert_eq!(
+            additions,
+            vec![
+                "--tweakClass",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker"
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_loader_arguments_keep_only_loader_specific_option_groups() {
+        let vanilla = split_arguments(
+            "--username Alex --version kikil --gameDir game --versionType modified",
+        );
+        let loader = split_arguments(
+            "--username Alex --version kikil --gameDir game --versionType Forge --tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker",
+        );
+
+        let additions = legacy_argument_additions(&vanilla, &loader);
+
+        assert_eq!(
+            additions,
+            vec![
+                "--versionType",
+                "Forge",
+                "--tweakClass",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker"
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_loader_argument_diff_skips_shared_arguments_and_preserves_duplicate_tweakers() {
+        let vanilla = split_arguments("--username Alex --tweakClass net.minecraft.VanillaTweaker");
+        let loader = split_arguments(
+            "--username Alex --tweakClass net.minecraft.VanillaTweaker --tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker",
+        );
+
+        let additions = legacy_argument_additions(&vanilla, &loader);
+
+        assert_eq!(
+            additions,
+            vec![
+                "--tweakClass",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker"
             ]
         );
     }

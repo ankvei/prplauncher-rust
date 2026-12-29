@@ -1,0 +1,622 @@
+use super::*;
+
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KIB * KIB * KIB {
+        format!("{:.2} GiB", value / (KIB * KIB * KIB))
+    } else if value >= KIB * KIB {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    } else if value >= KIB {
+        format!("{:.0} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(super) fn spawn_reader<R: Read + Send + 'static>(
+    stream: R,
+    sender: Sender<AppEvent>,
+    is_error: bool,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&bytes)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned();
+                    if !line.is_empty() {
+                        let _ = sender.send(AppEvent::Log(line, is_error));
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub(super) fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let rgba = image::load_from_memory(bytes)
+        .expect("embedded launcher icon must be a valid PNG")
+        .to_rgba8();
+    let [width, height] = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
+    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+}
+
+pub(super) fn load_tinted_icon(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> egui::TextureHandle {
+    let rgba = image::load_from_memory(bytes)
+        .expect("embedded launcher icon must be a valid PNG")
+        .to_rgba8();
+    let [width, height] = [rgba.width() as usize, rgba.height() as usize];
+    let white_with_alpha: Vec<u8> = rgba
+        .pixels()
+        .flat_map(|pixel| [255, 255, 255, pixel[3]])
+        .collect();
+    let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], &white_with_alpha);
+    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+}
+
+pub(super) fn draw_icon_action(
+    ui: &mut egui::Ui,
+    texture: &egui::TextureHandle,
+    label: &str,
+    fill: Color32,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(70.0, 57.0), egui::Sense::click());
+    let painter = ui.painter();
+    let background = if response.hovered() {
+        Color32::from_rgba_unmultiplied(43, 91, 112, 220)
+    } else {
+        fill
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(8), background);
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 17.0),
+        Vec2::splat(23.0),
+    );
+    painter.image(
+        texture.id(),
+        icon_rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 9.0),
+        Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.5),
+        TEXT,
+    );
+    response.clicked()
+}
+
+pub(super) fn draw_ely_button(
+    ui: &mut egui::Ui,
+    tooltip: &str,
+    icon: &egui::TextureHandle,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let painter = ui.painter();
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+    painter.image(
+        icon.id(),
+        icon_rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    response.clicked()
+}
+
+pub(super) fn draw_create_button(ui: &mut egui::Ui) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(150.0, 36.0), egui::Sense::click());
+    let fill = if response.hovered() { PINK_LIGHT } else { PINK };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(7), fill);
+    let center = egui::pos2(rect.left() + 20.0, rect.center().y);
+    ui.painter().line_segment(
+        [center - Vec2::new(5.5, 0.0), center + Vec2::new(5.5, 0.0)],
+        Stroke::new(2.0, TEXT),
+    );
+    ui.painter().line_segment(
+        [center - Vec2::new(0.0, 5.5), center + Vec2::new(0.0, 5.5)],
+        Stroke::new(2.0, TEXT),
+    );
+    ui.painter().text(
+        egui::pos2(rect.center().x + 8.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        t("main.create"),
+        egui::FontId::proportional(14.0),
+        TEXT,
+    );
+    response.clicked()
+}
+
+pub(super) fn draw_pack_combo(
+    ui: &mut egui::Ui,
+    minecraft_dir: &std::path::Path,
+    selected: &mut String,
+    packs: &[ModpackInfo],
+    settings_icon: &egui::TextureHandle,
+    tlskincape_icon: &egui::TextureHandle,
+) -> Option<String> {
+    let button_size = Vec2::new(190.0, 36.0);
+    let (button_rect, _) = ui.allocate_exact_size(button_size, egui::Sense::hover());
+    let gear_width = 28.0;
+    let tl_icon_width = 22.0;
+    let selected_exists = packs.iter().any(|pack| pack.id == *selected);
+    let selected_has_skin =
+        selected_exists && versions::has_tl_skin_cape_support(minecraft_dir, selected);
+    let controls_width = gear_width
+        + if selected_has_skin {
+            tl_icon_width
+        } else {
+            0.0
+        };
+    let toggle_rect = egui::Rect::from_min_max(
+        button_rect.min,
+        egui::pos2(button_rect.right() - controls_width, button_rect.bottom()),
+    );
+    let gear_rect = egui::Rect::from_min_max(
+        egui::pos2(button_rect.right() - gear_width, button_rect.top()),
+        button_rect.max,
+    );
+    let gear_response = ui
+        .interact(
+            gear_rect,
+            ui.make_persistent_id("pack-list-current-settings"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let toggle_response = ui.interact(
+        toggle_rect,
+        ui.make_persistent_id("pack-list-toggle"),
+        egui::Sense::click(),
+    );
+    let button_fill = if selected_exists {
+        if toggle_response.hovered() || gear_response.hovered() {
+            PINK_LIGHT
+        } else {
+            PINK
+        }
+    } else if toggle_response.hovered() || gear_response.hovered() {
+        PANEL_LIGHT
+    } else {
+        PANEL
+    };
+    let painter = ui.painter();
+    painter.rect_filled(button_rect, egui::CornerRadius::same(7), button_fill);
+    let button_label = if selected_exists {
+        selected.as_str()
+    } else {
+        t("main.no_packs")
+    };
+    let button_text_rect = egui::Rect::from_min_max(
+        egui::pos2(button_rect.left() + 10.0, button_rect.top()),
+        egui::pos2(
+            button_rect.right() - controls_width - 18.0,
+            button_rect.bottom(),
+        ),
+    );
+    painter.with_clip_rect(button_text_rect).text(
+        egui::pos2(button_rect.left() + 10.0, button_rect.center().y),
+        Align2::LEFT_CENTER,
+        button_label,
+        egui::FontId::proportional(12.5),
+        if selected_exists {
+            Color32::WHITE
+        } else {
+            PACK_LIST_TEXT
+        },
+    );
+    let arrow_x = button_rect.right() - controls_width - 10.0;
+    let arrow_y = button_rect.center().y + 1.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(arrow_x - 4.0, arrow_y - 2.0),
+            egui::pos2(arrow_x + 4.0, arrow_y - 2.0),
+            egui::pos2(arrow_x, arrow_y + 3.0),
+        ],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.image(
+        settings_icon.id(),
+        egui::Rect::from_center_size(gear_rect.center(), Vec2::splat(16.0)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    if selected_has_skin {
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(
+                gear_rect.left() - tl_icon_width * 0.5,
+                button_rect.center().y,
+            ),
+            Vec2::splat(16.0),
+        );
+        painter.image(
+            tlskincape_icon.id(),
+            badge_rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    let popup_id = ui.make_persistent_id("pack-list-popup");
+    let mut settings_requested = if gear_response.clicked() && selected_exists {
+        Some(selected.clone())
+    } else {
+        None
+    };
+    egui::Popup::menu(&toggle_response)
+        .id(popup_id)
+        .width(button_rect.width())
+        .frame(
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(11, 13, 19, 238))
+                .stroke(Stroke::NONE)
+                .corner_radius(egui::CornerRadius::ZERO)
+                .shadow(egui::Shadow::NONE)
+                .inner_margin(egui::Margin::same(0)),
+        )
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|popup_ui| {
+            popup_ui.visuals_mut().window_fill = Color32::from_rgba_unmultiplied(11, 13, 19, 238);
+            popup_ui.visuals_mut().panel_fill = Color32::from_rgba_unmultiplied(11, 13, 19, 238);
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .auto_shrink([false, false])
+                .show(popup_ui, |popup_ui| {
+                    popup_ui.spacing_mut().item_spacing.y = 1.0;
+                    for pack in packs {
+                        let has_skin = versions::has_tl_skin_cape_support(minecraft_dir, &pack.id);
+                        let width = popup_ui.available_width().max(button_rect.width());
+                        let (row_rect, _) = popup_ui
+                            .allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
+                        let row_gear_width = 28.0;
+                        let badge_width = if has_skin { 22.0 } else { 0.0 };
+                        let row_controls_width = row_gear_width + badge_width;
+                        let row_main_rect = egui::Rect::from_min_max(
+                            row_rect.min,
+                            egui::pos2(row_rect.right() - row_controls_width, row_rect.bottom()),
+                        );
+                        let row_gear_rect = egui::Rect::from_min_max(
+                            egui::pos2(row_rect.right() - row_gear_width, row_rect.top()),
+                            row_rect.max,
+                        );
+                        let row_selected = *selected == pack.id;
+                        let row_id = popup_ui.make_persistent_id(("pack-row", &pack.id));
+                        let row_response =
+                            popup_ui.interact(row_main_rect, row_id, egui::Sense::click());
+                        let row_gear_response = popup_ui
+                            .interact(
+                                row_gear_rect,
+                                popup_ui.make_persistent_id(("pack-gear", &pack.id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let row_hovered = row_response.hovered() || row_gear_response.hovered();
+                        let row_fill = if row_selected {
+                            PINK
+                        } else if row_hovered {
+                            PANEL_LIGHT
+                        } else {
+                            Color32::from_rgba_unmultiplied(11, 13, 19, 170)
+                        };
+                        let row_painter = popup_ui.painter();
+                        row_painter.rect_filled(row_rect, egui::CornerRadius::ZERO, row_fill);
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(row_rect.left() + 8.0, row_rect.top()),
+                            egui::pos2(row_rect.right() - row_controls_width, row_rect.bottom()),
+                        );
+                        row_painter.with_clip_rect(text_rect).text(
+                            egui::pos2(row_rect.left() + 8.0, row_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &pack.id,
+                            egui::FontId::proportional(12.0),
+                            if row_selected || row_hovered {
+                                Color32::WHITE
+                            } else {
+                                MUTED
+                            },
+                        );
+                        if has_skin {
+                            let badge_rect = egui::Rect::from_center_size(
+                                egui::pos2(
+                                    row_gear_rect.left() - badge_width * 0.5,
+                                    row_rect.center().y,
+                                ),
+                                Vec2::splat(16.0),
+                            );
+                            row_painter.image(
+                                tlskincape_icon.id(),
+                                badge_rect,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        row_painter.image(
+                            settings_icon.id(),
+                            egui::Rect::from_center_size(row_gear_rect.center(), Vec2::splat(16.0)),
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        if row_response.clicked() {
+                            *selected = pack.id.clone();
+                            egui::Popup::close_id(popup_ui.ctx(), popup_id);
+                        }
+                        if row_gear_response.clicked() {
+                            settings_requested = Some(pack.id.clone());
+                            egui::Popup::close_id(popup_ui.ctx(), popup_id);
+                        }
+                    }
+                });
+        });
+    settings_requested
+}
+
+pub(super) fn selected_games(catalog: &Catalog, loader_index: usize) -> Vec<GameVersion> {
+    let Some(loader) = catalog.loader_types.get(loader_index) else {
+        return Vec::new();
+    };
+    catalog
+        .game_versions
+        .get(&loader.id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn natural_version_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let (mut left_index, mut right_index) = (0, 0);
+    while left_index < left.len() && right_index < right.len() {
+        if left[left_index].is_ascii_digit() && right[right_index].is_ascii_digit() {
+            let left_start = left_index;
+            let right_start = right_index;
+            while left_index < left.len() && left[left_index].is_ascii_digit() {
+                left_index += 1;
+            }
+            while right_index < right.len() && right[right_index].is_ascii_digit() {
+                right_index += 1;
+            }
+            let left_number = &left[left_start..left_index];
+            let right_number = &right[right_start..right_index];
+            let left_significant = left_number
+                .iter()
+                .position(|digit| *digit != b'0')
+                .map(|index| &left_number[index..])
+                .unwrap_or(&left_number[left_number.len()..]);
+            let right_significant = right_number
+                .iter()
+                .position(|digit| *digit != b'0')
+                .map(|index| &right_number[index..])
+                .unwrap_or(&right_number[right_number.len()..]);
+            match left_significant
+                .len()
+                .cmp(&right_significant.len())
+                .then_with(|| left_significant.cmp(right_significant))
+            {
+                Ordering::Equal => {}
+                ordering => return ordering,
+            }
+        } else {
+            match left[left_index]
+                .to_ascii_lowercase()
+                .cmp(&right[right_index].to_ascii_lowercase())
+            {
+                Ordering::Equal => {
+                    left_index += 1;
+                    right_index += 1;
+                }
+                ordering => return ordering,
+            }
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+pub(super) fn with_vanilla_entry(mut catalog: Catalog) -> Catalog {
+    if !catalog.loader_types.iter().any(|loader| loader.id == 0) {
+        let mut seen = std::collections::HashSet::new();
+        let mut games = Vec::new();
+        for versions in catalog.game_versions.values() {
+            for version in versions {
+                if seen.insert(version.name.clone()) {
+                    games.push(version.clone());
+                }
+            }
+        }
+        games.sort_by(|left, right| natural_version_cmp(&right.name, &left.name));
+        catalog.loader_types.insert(
+            0,
+            LoaderType {
+                id: 0,
+                name: "Vanilla".to_owned(),
+            },
+        );
+        catalog.game_versions.insert(0, games);
+    }
+    catalog
+}
+
+pub(super) fn with_optifine_installer_entry(mut catalog: Catalog) -> Catalog {
+    if !catalog
+        .loader_types
+        .iter()
+        .any(|loader| loader.id == versions::OPTIFINE_INSTALLER_LOADER_ID)
+    {
+        let vanilla_versions = catalog.game_versions.get(&0).cloned().unwrap_or_default();
+        catalog.loader_types.push(LoaderType {
+            id: versions::OPTIFINE_INSTALLER_LOADER_ID,
+            name: t("create.optifine_installer_loader").to_owned(),
+        });
+        catalog
+            .game_versions
+            .insert(versions::OPTIFINE_INSTALLER_LOADER_ID, vanilla_versions);
+    }
+    catalog
+}
+
+pub(super) fn game_selection_label(game: &GameVersion) -> String {
+    game.name.clone()
+}
+
+pub(super) fn dialog_button(ui: &mut egui::Ui, label: &str, fill: Color32) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+            .fill(fill)
+            .min_size(Vec2::new(92.0, 34.0)),
+    )
+    .clicked()
+}
+
+pub(super) fn with_white_input(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+        add_contents(ui);
+    });
+}
+
+pub(super) fn with_visible_slider(ui: &mut egui::Ui, add_slider: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = SLIDER_RAIL;
+        visuals.widgets.hovered.bg_fill = SLIDER_RAIL;
+        visuals.widgets.active.bg_fill = SLIDER_RAIL;
+        visuals.selection.bg_fill = Color32::from_rgb(35, 128, 154);
+        add_slider(ui);
+    });
+}
+
+pub(super) fn set_light_controls(ui: &mut egui::Ui) {
+    let visuals = ui.visuals_mut();
+    visuals.override_text_color = Some(TEXT);
+    visuals.weak_text_color = Some(MUTED);
+    visuals.panel_fill = LIGHT;
+    visuals.window_fill = LIGHT;
+    visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
+    visuals.text_edit_bg_color = Some(Color32::from_rgba_unmultiplied(10, 12, 18, 232));
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 242, 255, 44));
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.widgets.inactive.bg_fill = PANEL;
+    visuals.widgets.inactive.fg_stroke.color = TEXT;
+    visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, 42));
+    visuals.widgets.hovered.bg_fill = PANEL_LIGHT;
+    visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
+    visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 242, 255, 86));
+    visuals.widgets.active.bg_fill = PINK;
+    visuals.widgets.active.fg_stroke.color = Color32::WHITE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, PINK_LIGHT);
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+        &mut visuals.widgets.noninteractive,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+    }
+    visuals.selection.bg_fill = PINK;
+}
+
+pub(super) fn set_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = LIGHT;
+    visuals.override_text_color = Some(TEXT);
+    visuals.weak_text_color = Some(MUTED);
+    visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
+    visuals.text_edit_bg_color = Some(Color32::from_rgba_unmultiplied(10, 12, 18, 232));
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 242, 255, 44));
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.inactive.bg_fill = PANEL;
+    visuals.widgets.inactive.fg_stroke.color = TEXT;
+    visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, 42));
+    visuals.widgets.hovered.bg_fill = PANEL_LIGHT;
+    visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
+    visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 242, 255, 86));
+    visuals.widgets.active.bg_fill = PINK;
+    visuals.widgets.active.fg_stroke.color = Color32::WHITE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, PINK_LIGHT);
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+        &mut visuals.widgets.noninteractive,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+    }
+    visuals.selection.bg_fill = PINK;
+    ctx.set_visuals(visuals);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.visuals.window_fill = LIGHT;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vanilla_catalog_versions_sort_by_numeric_version_segments_descending() {
+        let catalog = Catalog {
+            loader_types: vec![LoaderType {
+                id: 1,
+                name: "Forge".to_owned(),
+            }],
+            game_versions: HashMap::from([(
+                1,
+                ["1.9.4", "26.1.1", "1.20.4", "1.8.9", "26.2", "1.21.1"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| GameVersion {
+                        id: index as u64,
+                        name: name.to_owned(),
+                    })
+                    .collect(),
+            )]),
+        };
+
+        let catalog = with_vanilla_entry(catalog);
+        let names = catalog.game_versions[&0]
+            .iter()
+            .map(|version| version.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            ["26.2", "26.1.1", "1.21.1", "1.20.4", "1.9.4", "1.8.9"]
+        );
+    }
+
+    #[test]
+    fn natural_version_comparison_orders_numeric_components_not_lexically() {
+        assert!(natural_version_cmp("1.20.4", "1.9.4").is_gt());
+        assert!(natural_version_cmp("26.2", "26.1.11").is_gt());
+        assert!(natural_version_cmp("1.8.9", "1.8.10").is_lt());
+    }
+}

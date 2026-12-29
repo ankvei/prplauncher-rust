@@ -82,7 +82,16 @@ fn main() -> ExitCode {
                 Ok(plan) => {
                     println!("version: {}", plan.version_id());
                     println!("missing files: {}", plan.missing_files());
-                    println!("estimated download: {} bytes", plan.download_bytes());
+                    if plan.unknown_size_files() == 0 {
+                        println!("estimated download: {} bytes", plan.download_bytes());
+                    } else {
+                        println!(
+                            "known download subtotal: {} bytes; conservative reserved space: {} bytes ({} file sizes unknown)",
+                            plan.download_bytes(),
+                            plan.required_space_bytes(),
+                            plan.unknown_size_files()
+                        );
+                    }
                     if plan.missing_files() == 0 {
                         println!("profile dependencies are present");
                     }

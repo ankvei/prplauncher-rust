@@ -254,7 +254,9 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digits = std::str::from_utf8(pair).ok()?;
             u8::from_str_radix(digits, 16).ok()
@@ -1559,6 +1561,6 @@ mod tests {
     fn fallback_preview_has_the_expected_size() {
         let preview = fallback_skin_preview();
         assert_eq!(preview.len(), SKIN_PREVIEW_WIDTH * SKIN_PREVIEW_HEIGHT * 4);
-        assert!(preview.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(preview.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
 }

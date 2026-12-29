@@ -14,12 +14,26 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
+mod catalog;
+mod install;
+use install::*;
+mod repair;
+#[cfg(test)]
+use catalog::parse_optifine_versions;
+use catalog::{fetch_optifine_html, normalize_optifine_game_version};
+pub use catalog::{
+    inspect_latest_profile, load_catalog, load_loader_versions, load_optifine_versions,
+};
+use repair::*;
+pub use repair::{execute_profile_repair, inspect_profile_repair, missing_profile_native_files};
+
 const MPS_API: &str = "https://mps.tlauncher.org/api/";
 const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const TLAUNCHER_VERSION: &str = "2.9361";
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_NATIVE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+const DISK_SPACE_SAFETY_MARGIN: u64 = 128 * 1024 * 1024;
 pub const OPTIFINE_INSTALLER_LOADER_ID: u64 = u64::MAX - 1;
 
 static DOWNLOAD_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -104,6 +118,9 @@ struct DownloadInfo {
     path: Option<String>,
 }
 
+type NativeDownloadItem = (DownloadInfo, bool, Option<Vec<String>>);
+type LibraryDownloadItems = (Vec<NativeDownloadItem>, Option<Vec<String>>);
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssetIndexInfo {
@@ -134,6 +151,18 @@ struct DownloadJob {
     native_excludes: Option<Vec<String>>,
 }
 
+struct SkinCapePreflight {
+    metadata: Value,
+    jobs: Vec<DownloadJob>,
+}
+
+#[derive(Clone, Copy)]
+struct DownloadProgress<'a> {
+    stage: &'a str,
+    index: usize,
+    total: usize,
+}
+
 #[derive(Clone, Debug)]
 struct NativeExtraction {
     archive: PathBuf,
@@ -145,10 +174,19 @@ pub struct ProfileRepairPlan {
     version_id: String,
     missing_files: usize,
     download_bytes: u64,
+    unknown_size_files: usize,
+    required_space_bytes: u64,
     files: Vec<DownloadJob>,
     native_extractions: Vec<NativeExtraction>,
     natives_dir: PathBuf,
     runtime_java: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DiskSpaceEstimate {
+    known_download_bytes: u64,
+    unknown_size_files: usize,
+    required_space_bytes: u64,
 }
 
 impl ProfileRepairPlan {
@@ -162,6 +200,14 @@ impl ProfileRepairPlan {
 
     pub fn download_bytes(&self) -> u64 {
         self.download_bytes
+    }
+
+    pub fn unknown_size_files(&self) -> usize {
+        self.unknown_size_files
+    }
+
+    pub fn required_space_bytes(&self) -> u64 {
+        self.required_space_bytes
     }
 }
 
@@ -206,279 +252,6 @@ enum DownloadMessage {
     WorkerStopped,
 }
 
-pub fn load_catalog() -> Result<Catalog, String> {
-    let loader_types: Vec<LoaderType> = get_json(&format!(
-        "{MPS_API}minecraftversiontypes?lv={TLAUNCHER_VERSION}"
-    ))?;
-    if loader_types.is_empty() {
-        return Err(t("catalog.error.no_loader_types").to_owned());
-    }
-    let worker_count = loader_types.len().min(8);
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-    let mut responses = Vec::with_capacity(loader_types.len());
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let sender = sender.clone();
-            let loaders = &loader_types;
-            let next = &next;
-            scope.spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(loader) = loaders.get(index) else {
-                    break;
-                };
-                let url = format!(
-                    "{MPS_API}gameversions?minecraftVersionType={}&lv={TLAUNCHER_VERSION}",
-                    loader.id
-                );
-                let result = get_json::<Vec<GameVersion>>(&url);
-                if sender.send((loader.id, result)).is_err() {
-                    break;
-                }
-            });
-        }
-        drop(sender);
-        responses.extend(receiver);
-    });
-    let mut game_versions = HashMap::with_capacity(responses.len());
-    for (loader_id, versions) in responses {
-        game_versions.insert(loader_id, versions?);
-    }
-    Ok(Catalog {
-        loader_types,
-        game_versions,
-    })
-}
-
-pub fn load_loader_versions(
-    game_version: &GameVersion,
-    loader: &LoaderType,
-) -> Result<Vec<LoaderVersion>, String> {
-    let mut versions: Vec<LoaderVersion> = get_json(&format!(
-        "{MPS_API}gameversions/{}/minecraftversiontypes/{}",
-        game_version.id, loader.id
-    ))?;
-    versions.sort_by(|left, right| {
-        let priority = |version: &LoaderVersion| match version.maturity.as_deref() {
-            Some(value) if value.contains("recomme") => 2,
-            Some(value) if value.contains("latest") => 1,
-            _ => 0,
-        };
-        priority(right).cmp(&priority(left))
-    });
-    Ok(versions)
-}
-
-pub fn load_optifine_versions(game_version: &GameVersion) -> Result<Vec<LoaderVersion>, String> {
-    let html = fetch_optifine_html("https://optifine.net/downloads")?;
-    let versions = parse_optifine_versions(&html, &game_version.name);
-    if versions.is_empty() {
-        return Err(tf!(
-            "create.optifine_versions_missing",
-            game = game_version.name
-        ));
-    }
-    Ok(versions)
-}
-
-fn fetch_optifine_html(url: &str) -> Result<String, String> {
-    let url = require_https_url(url)?;
-    let mut response = http_agent()
-        .get(&url)
-        .header("Accept", "application/json, text/javascript, */*; q=0.01")
-        .header("Accept-Language", "en-US,en;q=0.5")
-        .header("X-Requested-With", "XMLHttpRequest")
-        .call()
-        .map_err(|error| tf!("download.error.request_failed", url = url, error = error))?;
-    let mut html = String::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(MAX_JSON_BYTES as u64 + 1)
-        .read_to_string(&mut html)
-        .map_err(|error| tf!("download.error.read_response", url = url, error = error))?;
-    if html.len() > MAX_JSON_BYTES {
-        return Err(tf!("download.error.metadata_response_too_large", url = url));
-    }
-    Ok(html)
-}
-
-fn parse_optifine_versions(html: &str, game_version: &str) -> Vec<LoaderVersion> {
-    let bytes = html.as_bytes();
-    let mut versions = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursor = 0;
-    while let Some(relative_end) = bytes[cursor..]
-        .windows(b".jar".len())
-        .position(|window| window == b".jar")
-    {
-        let end = cursor + relative_end + b".jar".len();
-        let search_start = end.saturating_sub(256);
-        let snippet = &bytes[search_start..end];
-        let Some(optifine_start) = snippet
-            .windows(b"OptiFine_".len())
-            .rposition(|window| window == b"OptiFine_")
-        else {
-            cursor = end;
-            continue;
-        };
-        let mut start = search_start + optifine_start;
-        if start >= b"preview_".len() && &bytes[start - b"preview_".len()..start] == b"preview_" {
-            start -= b"preview_".len();
-        }
-        let Ok(filename) = std::str::from_utf8(&bytes[start..end]) else {
-            cursor = end;
-            continue;
-        };
-        if !seen.insert(filename.to_owned()) {
-            cursor = end;
-            continue;
-        }
-        let Some(name_start) = filename
-            .find("OptiFine_")
-            .map(|index| index + "OptiFine_".len())
-        else {
-            cursor = end;
-            continue;
-        };
-        let tail = &filename[name_start..filename.len() - ".jar".len()];
-        let Some(build_start) = tail.find("_HD_U") else {
-            cursor = end;
-            continue;
-        };
-        let inherited = normalize_optifine_game_version(&tail[..build_start]);
-        if inherited != game_version {
-            cursor = end;
-            continue;
-        }
-        let build = tail[build_start + "_HD_U".len()..]
-            .trim_start_matches('_')
-            .replace('_', " ");
-        if build.is_empty() {
-            cursor = end;
-            continue;
-        }
-        let preview = filename.starts_with("preview_");
-        let label = format!("HD U {build}");
-        let name = if preview {
-            format!("{} ({})", label, t("create.optifine_preview"))
-        } else {
-            label
-        };
-        versions.push(LoaderVersion {
-            id: versions.len() as u64,
-            name,
-            // The official catalog does not expose a stable numeric build ID. Keep the
-            // validated installer file name here so creation uses the exact selected build.
-            maturity: Some(filename.to_owned()),
-        });
-        cursor = end;
-    }
-    versions
-}
-
-fn normalize_optifine_game_version(version: &str) -> String {
-    if let Some(base) = version.strip_suffix(".0") {
-        if base.matches('.').count() == 1 {
-            return base.to_owned();
-        }
-    }
-    version.to_owned()
-}
-
-pub fn inspect_latest_profile() -> Result<String, String> {
-    let catalog = load_catalog()?;
-    let loader = catalog
-        .loader_types
-        .iter()
-        .find(|loader| loader.name.eq_ignore_ascii_case("fabric"))
-        .or_else(|| catalog.loader_types.first())
-        .ok_or_else(|| t("catalog.error.no_loader_types").to_owned())?;
-    let game = catalog
-        .game_versions
-        .get(&loader.id)
-        .and_then(|versions| versions.first())
-        .ok_or_else(|| tf!("catalog.error.no_game_versions", loader = loader.name))?;
-    let loaders = load_loader_versions(game, loader)?;
-    let loader_version = loaders.first().ok_or_else(|| {
-        tf!(
-            "catalog.error.no_loader_versions",
-            loader = loader.name,
-            game = game.name
-        )
-    })?;
-    let combined = fetch_combined_metadata(loader, game, loader_version, "catalog-check")?;
-    let libraries = combined
-        .get("libraries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| t("catalog.error.missing_library_list").to_owned())?;
-    let windows_library_entries: Vec<&Value> = libraries
-        .iter()
-        .filter(|library| library_rules_allow_windows(library))
-        .collect();
-    let mut download_artifacts = 0usize;
-    for library in &windows_library_entries {
-        let (items, _) = library_download_items(library)?;
-        for (download, _, _) in items {
-            require_https_url(&download.url)?;
-            if download.sha1.is_none() {
-                return Err(tf!(
-                    "catalog.error.library_no_sha1",
-                    library = library
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_else(|| t("common.unknown"))
-                ));
-            }
-            download_artifacts += 1;
-        }
-    }
-    let windows_libraries = windows_library_entries.len();
-    let client: DownloadInfo = serde_json::from_value(
-        combined
-            .get("downloads")
-            .and_then(|downloads| downloads.get("client"))
-            .cloned()
-            .ok_or_else(|| t("catalog.error.no_client_jar").to_owned())?,
-    )
-    .map_err(|error| tf!("catalog.error.client_metadata", error = error))?;
-    let asset_index: AssetIndexInfo = serde_json::from_value(
-        combined
-            .get("assetIndex")
-            .cloned()
-            .ok_or_else(|| t("catalog.error.no_asset_index").to_owned())?,
-    )
-    .map_err(|error| tf!("catalog.error.asset_index_metadata", error = error))?;
-    let main_class = combined
-        .get("mainClass")
-        .and_then(Value::as_str)
-        .ok_or_else(|| t("catalog.error.no_main_class").to_owned())?;
-    let runtime = combined
-        .get("javaVersion")
-        .and_then(|java| java.get("component"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| t("catalog.error.no_java_runtime").to_owned())?;
-    if windows_libraries == 0
-        || client.sha1.is_none()
-        || asset_index.sha1.is_none()
-        || !client.url.starts_with("https://")
-        || !asset_index.url.starts_with("https://")
-    {
-        return Err(t("catalog.error.missing_integrity").to_owned());
-    }
-    Ok(tf!(
-        "catalog.installer_summary",
-        loader = loader.name,
-        game = game.name,
-        loader_version = loader_version.name,
-        main_class = main_class,
-        windows_libraries = windows_libraries,
-        artifacts = download_artifacts,
-        runtime = runtime,
-        asset_index = asset_index.id
-    ))
-}
-
 fn fetch_vanilla_metadata(game_version: &GameVersion, pack_name: &str) -> Result<Value, String> {
     let manifest: MojangManifest = get_json(MOJANG_MANIFEST)?;
     let official = manifest
@@ -508,6 +281,73 @@ fn fetch_vanilla_metadata(game_version: &GameVersion, pack_name: &str) -> Result
     Ok(metadata)
 }
 
+fn parse_tlauncher_metadata(metadata: &str) -> Result<Value, String> {
+    let bytes = metadata.as_bytes();
+    let mut normalized = String::with_capacity(metadata.len());
+    let mut copied_until = 0;
+    let mut cursor = 0;
+
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'"' {
+            cursor += 1;
+            continue;
+        }
+        let key_start = cursor;
+        cursor += 1;
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                b'\\' => cursor = (cursor + 2).min(bytes.len()),
+                b'"' => {
+                    cursor += 1;
+                    break;
+                }
+                _ => cursor += 1,
+            }
+        }
+        if &metadata[key_start..cursor] != "\"inheritsFrom\"" {
+            continue;
+        }
+
+        let mut value_start = cursor;
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        if bytes.get(value_start) != Some(&b':') {
+            continue;
+        }
+        value_start += 1;
+        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+            value_start += 1;
+        }
+        if !bytes.get(value_start).is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+
+        let mut value_end = value_start;
+        while value_end < bytes.len()
+            && (bytes[value_end].is_ascii_digit() || bytes[value_end] == b'.')
+        {
+            value_end += 1;
+        }
+        let version = &metadata[value_start..value_end];
+        let dot_count = version.bytes().filter(|byte| *byte == b'.').count();
+        let valid_boundary = bytes
+            .get(value_end)
+            .is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']'));
+        if dot_count >= 2 && valid_boundary && !version.ends_with('.') {
+            normalized.push_str(&metadata[copied_until..value_start]);
+            normalized.push('"');
+            normalized.push_str(version);
+            normalized.push('"');
+            copied_until = value_end;
+            cursor = value_end;
+        }
+    }
+    normalized.push_str(&metadata[copied_until..]);
+    serde_json::from_str(&normalized)
+        .map_err(|error| tf!("meta.error.loader_invalid_json", error = error))
+}
+
 fn fetch_combined_metadata(
     loader_type: &LoaderType,
     game_version: &GameVersion,
@@ -521,8 +361,7 @@ fn fetch_combined_metadata(
         "{MPS_API}minecraftversiontypes/{}/baseversion/{}",
         loader_type.id, loader_version.id
     ))?;
-    let mut combined: Value = serde_json::from_str(&remote.value)
-        .map_err(|error| tf!("meta.error.loader_invalid_json", error = error))?;
+    let mut combined = parse_tlauncher_metadata(&remote.value)?;
     let manifest: MojangManifest = get_json(MOJANG_MANIFEST)?;
     let official = manifest
         .versions
@@ -637,10 +476,13 @@ where
     let result = (|| {
         let mut vanilla_spec = spec.clone();
         vanilla_spec.tl_skin_cape = false;
-        create_modpack_inner(minecraft_dir, &stage_dir, &vanilla_spec, &mut progress)?;
-        let staged_metadata_path = stage_dir.join(format!("{}.json", spec.name));
-        let vanilla_metadata: Value = read_json_file(&staged_metadata_path)?;
-        let java_component = vanilla_metadata
+        let runtime_metadata = fetch_combined_metadata(
+            &vanilla_spec.loader_type,
+            &vanilla_spec.game_version,
+            &vanilla_spec.loader_version,
+            &vanilla_spec.name,
+        )?;
+        let java_component = runtime_metadata
             .get("javaVersion")
             .and_then(|java| java.get("component"))
             .and_then(Value::as_str)
@@ -649,20 +491,92 @@ where
             version_id: spec.name.clone(),
             missing_files: 0,
             download_bytes: 0,
+            unknown_size_files: 0,
+            required_space_bytes: 0,
             files: Vec::new(),
             native_extractions: Vec::new(),
             natives_dir: stage_dir.join("natives"),
             runtime_java: None,
         };
         plan_repair_runtime(minecraft_dir, java_component, &mut runtime_plan)?;
-        if runtime_plan.download_bytes > 0 {
-            check_available_disk_space(
-                minecraft_dir,
-                runtime_plan
-                    .download_bytes
-                    .saturating_add(128 * 1024 * 1024),
-            )?;
-        }
+        let runtime_estimate = estimate_download_space(&mut runtime_plan.files, 0)?;
+        runtime_plan.download_bytes = runtime_estimate.known_download_bytes;
+        runtime_plan.unknown_size_files = runtime_estimate.unknown_size_files;
+        runtime_plan.required_space_bytes = runtime_estimate.required_space_bytes;
+
+        let installer_urls = optifine_installer_urls(optifine_file)?;
+        let installer_candidates = installer_urls
+            .iter()
+            .map(|url| (url.clone(), probe_download_size(url)))
+            .collect::<Vec<_>>();
+        let installer_estimate = if installer_candidates.iter().all(|(_, size)| size.is_some()) {
+            let largest = installer_candidates
+                .iter()
+                .filter_map(|(_, size)| *size)
+                .max()
+                .unwrap_or_default();
+            DiskSpaceEstimate {
+                known_download_bytes: largest,
+                unknown_size_files: 0,
+                required_space_bytes: calculate_required_space(largest, 0, 0)?,
+            }
+        } else {
+            DiskSpaceEstimate {
+                known_download_bytes: 0,
+                unknown_size_files: 1,
+                required_space_bytes: calculate_required_space(0, 1, 0)?,
+            }
+        };
+        let client_copy_size = runtime_metadata
+            .get("downloads")
+            .and_then(|downloads| downloads.get("client"))
+            .and_then(|client| client.get("size"))
+            .and_then(Value::as_u64);
+        let client_copy_estimate = if let Some(size) = client_copy_size {
+            if size > MAX_DOWNLOAD_BYTES {
+                return Err(tf!(
+                    "download.error.too_large",
+                    url = "Minecraft client JAR"
+                ));
+            }
+            DiskSpaceEstimate {
+                known_download_bytes: size,
+                unknown_size_files: 0,
+                required_space_bytes: calculate_required_space(size, 0, 0)?,
+            }
+        } else {
+            DiskSpaceEstimate {
+                known_download_bytes: 0,
+                unknown_size_files: 1,
+                required_space_bytes: calculate_required_space(0, 1, 0)?,
+            }
+        };
+        let reserved_estimate = DiskSpaceEstimate {
+            known_download_bytes: runtime_estimate
+                .known_download_bytes
+                .checked_add(installer_estimate.known_download_bytes)
+                .and_then(|bytes| bytes.checked_add(client_copy_estimate.known_download_bytes))
+                .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())?,
+            unknown_size_files: runtime_estimate
+                .unknown_size_files
+                .checked_add(installer_estimate.unknown_size_files)
+                .and_then(|count| count.checked_add(client_copy_estimate.unknown_size_files))
+                .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())?,
+            required_space_bytes: runtime_estimate
+                .required_space_bytes
+                .checked_add(installer_estimate.required_space_bytes)
+                .and_then(|bytes| bytes.checked_add(client_copy_estimate.required_space_bytes))
+                .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())?,
+        };
+        create_modpack_inner_with_reserve(
+            minecraft_dir,
+            &stage_dir,
+            &vanilla_spec,
+            &mut progress,
+            reserved_estimate,
+        )?;
+        let staged_metadata_path = stage_dir.join(format!("{}.json", spec.name));
+        let vanilla_metadata: Value = read_json_file(&staged_metadata_path)?;
         execute_profile_repair(runtime_plan, &mut progress)?;
         let java_path = minecraft_dir
             .join("runtime")
@@ -674,13 +588,16 @@ where
         let installer_root = minecraft_dir
             .join(".prplauncher")
             .join(format!("optifine-install-{}", unique_suffix()));
+        let installer_jar = installer_root.join(optifine_file);
         fs::create_dir_all(&installer_root)
             .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
         let install_result = (|| {
-            let installer_jar = installer_root.join(optifine_file);
-            let installer_download_url =
-                download_optifine_installer(optifine_file, &installer_jar, &mut progress)?;
-
+            let installer_download_url = download_optifine_installer(
+                optifine_file,
+                &installer_jar,
+                &installer_candidates,
+                &mut progress,
+            )?;
             let generated_metadata =
                 if minecraft_version_uses_optifine_installer(&spec.game_version.name) {
                     let home = installer_root.join("home");
@@ -1116,22 +1033,8 @@ fn validate_optifine_file_name(file_name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn download_optifine_installer<F>(
-    file_name: &str,
-    destination: &Path,
-    progress: &mut F,
-) -> Result<String, String>
-where
-    F: FnMut(InstallProgress),
-{
+fn optifine_installer_urls(file_name: &str) -> Result<Vec<String>, String> {
     validate_optifine_file_name(file_name)?;
-    notify(
-        progress,
-        t("progress.stage.optifine_installer"),
-        0,
-        1,
-        file_name,
-    );
     let page_url = format!("https://optifine.net/adloadx?f={file_name}");
     let page = fetch_optifine_html(&page_url)?.replace("&amp;", "&");
     let direct = page.find("downloadx?f=").map(|index| {
@@ -1155,25 +1058,46 @@ where
     }
     urls.push(format!("https://optifine.net/downloadx?f={file_name}"));
     urls.dedup();
+    Ok(urls)
+}
+
+fn download_optifine_installer<F>(
+    file_name: &str,
+    destination: &Path,
+    urls: &[(String, Option<u64>)],
+    progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(InstallProgress),
+{
+    notify(
+        progress,
+        t("progress.stage.optifine_installer"),
+        0,
+        1,
+        file_name,
+    );
 
     let mut errors = Vec::new();
-    for url in urls {
+    for (url, expected_size) in urls {
         let _ = fs::remove_file(destination);
         match download_to_file(
-            &url,
+            url,
             destination,
             None,
-            None,
-            t("progress.stage.optifine_installer"),
-            0,
-            1,
+            *expected_size,
+            DownloadProgress {
+                stage: t("progress.stage.optifine_installer"),
+                index: 0,
+                total: 1,
+            },
             progress,
         ) {
             Ok(()) => match File::open(destination) {
                 Ok(file) => match ZipArchive::new(file) {
                     Ok(mut archive) => {
                         if archive.by_name("optifine/Installer.class").is_ok() {
-                            return Ok(url);
+                            return Ok(url.clone());
                         }
                         errors.push(t("create.optifine_invalid_installer").to_owned());
                     }
@@ -1395,9 +1319,9 @@ const TLAUNCHER_LIBRARIES_INDEX: &str =
     "https://repo.tlauncher.org/update/downloads/libraries/org/tlauncher/authlib/libraries-1.7.json";
 const VANILLA_SKIN_MARKER: &str = "prplauncherVanillaSkinCape";
 
-fn find_vanilla_skin_descriptor(game_version: &str) -> Result<Value, String> {
+fn find_vanilla_skin_descriptor(game_version: &str) -> Result<Option<Value>, String> {
     let catalog: Value = get_json(TLAUNCHER_LIBRARIES_INDEX)?;
-    catalog
+    Ok(catalog
         .get("libraries")
         .and_then(Value::as_array)
         .and_then(|libraries| {
@@ -1422,8 +1346,7 @@ fn find_vanilla_skin_descriptor(game_version: &str) -> Result<Value, String> {
                         })
             })
         })
-        .cloned()
-        .ok_or_else(|| t("install.error.skin_mod_unavailable").to_owned())
+        .cloned())
 }
 
 fn vanilla_skin_library_entries(descriptor: &Value) -> Result<Vec<Value>, String> {
@@ -1459,54 +1382,194 @@ fn vanilla_skin_library_entries(descriptor: &Value) -> Result<Vec<Value>, String
     Ok(entries)
 }
 
+fn maven_library_key(value: &Value) -> Option<(String, String)> {
+    let name = value.get("name")?.as_str()?;
+    let mut parts = name.split(':');
+    Some((parts.next()?.to_owned(), parts.next()?.to_owned()))
+}
+
+fn vanilla_skin_library_entries_for_profile(
+    descriptor: &Value,
+    profile_libraries: &[Value],
+) -> Result<Vec<Value>, String> {
+    let mut entries = vanilla_skin_library_entries(descriptor)?;
+    let descriptor_key = maven_library_key(&entries[0]);
+    entries.retain(|entry| {
+        let key = maven_library_key(entry);
+        if key == descriptor_key {
+            return true;
+        }
+        !profile_libraries
+            .iter()
+            .filter_map(maven_library_key)
+            .any(|existing| Some(existing) == key)
+    });
+    Ok(entries)
+}
+
+fn is_allowed_vanilla_skin_library_url(url: &str) -> bool {
+    url.starts_with("https://cdn-res.tlauncher.org/libraries/")
+        || url.starts_with("https://libraries.minecraft.net/")
+}
+
+fn vanilla_skin_library_job(minecraft_dir: &Path, library: &Value) -> Result<DownloadJob, String> {
+    let download: DownloadInfo = serde_json::from_value(
+        library
+            .get("downloads")
+            .and_then(|downloads| downloads.get("artifact"))
+            .cloned()
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?,
+    )
+    .map_err(|error| tf!("install.error.skin_mod_invalid_metadata", error = error))?;
+    let sha1 = download
+        .sha1
+        .as_deref()
+        .filter(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?
+        .to_owned();
+    let size = download
+        .size
+        .filter(|size| *size > 0 && *size <= MAX_DOWNLOAD_BYTES)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let url = require_https_url(&download.url)?;
+    if !is_allowed_vanilla_skin_library_url(&url) {
+        return Err(tf!("install.error.skin_mod_library_host", url = url));
+    }
+    let destination = minecraft_dir
+        .join("libraries")
+        .join(library_relative_path(library, &download)?);
+    Ok(DownloadJob {
+        url,
+        destination,
+        sha1: Some(sha1),
+        size: Some(size),
+        detail: t("progress.stage.skin_mod").to_owned(),
+        native_excludes: None,
+    })
+}
+
+fn plan_skin_cape_downloads(
+    minecraft_dir: &Path,
+    version_dir: &Path,
+    spec: &CreateSpec,
+    profile_libraries: &[Value],
+) -> Result<Option<SkinCapePreflight>, String> {
+    if spec.loader_type.id == 0 {
+        let Some(metadata) = find_vanilla_skin_descriptor(&spec.game_version.name)? else {
+            return Ok(None);
+        };
+        let entries = vanilla_skin_library_entries_for_profile(&metadata, profile_libraries)?;
+        let jobs = entries
+            .iter()
+            .map(|library| vanilla_skin_library_job(minecraft_dir, library))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Some(SkinCapePreflight { metadata, jobs }));
+    }
+
+    let url = format!(
+        "{MPS_API}client/gameentities/{TL_SKIN_CAPE_MOD_ID}/installing?gameversion={}&minecraftVersionType={}&type=MOD",
+        spec.game_version.id, spec.loader_type.id
+    );
+    let Some(entity) = get_json_optional_404::<Value>(&url)? else {
+        return Ok(None);
+    };
+    if entity.get("id").and_then(Value::as_u64) != Some(TL_SKIN_CAPE_MOD_ID) {
+        return Err(t("install.error.skin_mod_invalid_metadata").to_owned());
+    }
+    let Some(mod_version) = entity.get("version") else {
+        return Ok(None);
+    };
+    let compatible_game = mod_version
+        .get("gameVersionsDTO")
+        .and_then(Value::as_array)
+        .is_some_and(|versions| {
+            versions.iter().any(|version| {
+                version.get("id").and_then(Value::as_u64) == Some(spec.game_version.id)
+            })
+        });
+    let compatible_loader = mod_version
+        .get("minecraftVersionTypes")
+        .and_then(Value::as_array)
+        .is_some_and(|loaders| {
+            loaders
+                .iter()
+                .any(|loader| loader.get("id").and_then(Value::as_u64) == Some(spec.loader_type.id))
+        });
+    if !compatible_game || !compatible_loader {
+        return Ok(None);
+    }
+    let metadata = mod_version
+        .get("metadata")
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let relative_mod_path = metadata
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let mod_path = safe_tl_skin_mod_path(relative_mod_path)?;
+    let sha1 = metadata
+        .get("sha1")
+        .and_then(Value::as_str)
+        .filter(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let size = metadata
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|size| *size > 0 && *size <= MAX_DOWNLOAD_BYTES)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let relative_url = metadata
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("/mods/"))
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    safe_tl_skin_mod_path(relative_url.trim_start_matches('/'))?;
+    let url = format!("https://tlmods.org/files{relative_url}");
+    Ok(Some(SkinCapePreflight {
+        metadata: entity.clone(),
+        jobs: vec![DownloadJob {
+            url,
+            destination: version_dir.join(mod_path),
+            sha1: Some(sha1.to_owned()),
+            size: Some(size),
+            detail: t("progress.stage.skin_mod").to_owned(),
+            native_excludes: None,
+        }],
+    }))
+}
+
 fn download_vanilla_skin_libraries(version_dir: &Path, entries: &[Value]) -> Result<(), String> {
     let minecraft_dir = version_dir
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
-    let libraries_dir = minecraft_dir.join("libraries");
-    let mut downloads = Vec::new();
-    let mut required_bytes = 0u64;
-    for library in entries {
-        let download: DownloadInfo = serde_json::from_value(
-            library
-                .get("downloads")
-                .and_then(|downloads| downloads.get("artifact"))
-                .cloned()
-                .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?,
-        )
-        .map_err(|error| tf!("install.error.skin_mod_invalid_metadata", error = error))?;
-        let sha1 = download
-            .sha1
-            .as_deref()
-            .filter(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
-        let size = download
-            .size
-            .filter(|size| *size > 0 && *size <= MAX_DOWNLOAD_BYTES)
-            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
-        let url = require_https_url(&download.url)?;
-        if !url.starts_with("https://cdn-res.tlauncher.org/libraries/") {
-            return Err(t("install.error.skin_mod_invalid_metadata").to_owned());
+    let jobs = entries
+        .iter()
+        .map(|library| vanilla_skin_library_job(minecraft_dir, library))
+        .collect::<Result<Vec<_>, _>>()?;
+    let required_bytes = jobs.iter().fold(0u64, |required, job| {
+        if file_matches_download(
+            &job.destination,
+            job.sha1.as_deref().unwrap_or_default(),
+            job.size,
+        ) {
+            required
+        } else {
+            required.saturating_add(job.size.unwrap_or_default())
         }
-        let destination = libraries_dir.join(library_relative_path(library, &download)?);
-        if !file_matches_download(&destination, sha1, Some(size)) {
-            required_bytes = required_bytes.saturating_add(size);
-        }
-        downloads.push((url, destination, sha1.to_owned(), size));
-    }
+    });
     check_available_disk_space(minecraft_dir, required_bytes)?;
     let mut no_progress = |_| {};
-    let total = downloads.len();
-    for (index, (url, destination, sha1, size)) in downloads.into_iter().enumerate() {
+    let total = jobs.len();
+    for (index, job) in jobs.into_iter().enumerate() {
         download_to_file(
-            &url,
-            &destination,
-            Some(&sha1),
-            Some(size),
-            t("progress.stage.skin_mod"),
-            index,
-            total,
+            &job.url,
+            &job.destination,
+            job.sha1.as_deref(),
+            job.size,
+            DownloadProgress {
+                stage: t("progress.stage.skin_mod"),
+                index,
+                total,
+            },
             &mut no_progress,
         )?;
     }
@@ -1588,11 +1651,17 @@ fn apply_vanilla_skin_descriptor(
         .cloned()
         .unwrap_or_default();
 
+    let existing_libraries = version
+        .get("libraries")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
+    let skin_libraries = vanilla_skin_library_entries_for_profile(descriptor, &existing_libraries)?;
     let libraries = version
         .get_mut("libraries")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
-    for library in vanilla_skin_library_entries(descriptor)? {
+    for library in skin_libraries {
         let name = library
             .get("name")
             .and_then(Value::as_str)
@@ -2239,10 +2308,7 @@ fn infer_local_pack_version(version_id: &str, version: &Value) -> ModpackVersion
         .find(|name| name.starts_with("optifine:OptiFine:"))
     {
         let build = coordinate.split(':').nth(2).unwrap_or_default();
-        let (game_version, optifine_version) = build
-            .split_once('_')
-            .map(|(game, build)| (game, build))
-            .unwrap_or((build, ""));
+        let (game_version, optifine_version) = build.split_once('_').unwrap_or((build, ""));
         return ModpackVersionInfo {
             game_version: game_version.to_owned(),
             loader: "Vanilla + OptiFine".to_owned(),
@@ -2477,6 +2543,20 @@ fn set_tl_skin_cape_in_pack_dir(
     enabled: bool,
     external_tlauncher_profile: bool,
 ) -> Result<(), String> {
+    set_tl_skin_cape_in_pack_dir_with_metadata(
+        version_dir,
+        enabled,
+        external_tlauncher_profile,
+        None,
+    )
+}
+
+fn set_tl_skin_cape_in_pack_dir_with_metadata(
+    version_dir: &Path,
+    enabled: bool,
+    external_tlauncher_profile: bool,
+    preloaded_metadata: Option<Value>,
+) -> Result<(), String> {
     let additional_path = version_dir.join("TLauncherAdditional.json");
     let mut additional: Value = read_json_file(&additional_path)?;
     let original_additional = additional.clone();
@@ -2509,6 +2589,7 @@ fn set_tl_skin_cape_in_pack_dir(
             &version_id,
             &spec.game_version.name,
             enabled,
+            preloaded_metadata,
         );
     }
     if external_tlauncher_profile {
@@ -2532,9 +2613,13 @@ fn set_tl_skin_cape_in_pack_dir(
     additional["activateSkinCapeForUserVersion"] = Value::Bool(false);
 
     if enabled {
-        let entity: Value = get_json(&format!(
-            "{MPS_API}client/gameentities/{TL_SKIN_CAPE_MOD_ID}/installing?gameversion={game_version_id}&minecraftVersionType={loader_type_id}&type=MOD"
-        ))?;
+        let entity = match preloaded_metadata {
+            Some(entity) => entity,
+            None => get_json_optional_404(&format!(
+                "{MPS_API}client/gameentities/{TL_SKIN_CAPE_MOD_ID}/installing?gameversion={game_version_id}&minecraftVersionType={loader_type_id}&type=MOD"
+            ))?
+            .ok_or_else(|| t("install.error.skin_mod_unavailable").to_owned())?,
+        };
         if entity.get("id").and_then(Value::as_u64) != Some(TL_SKIN_CAPE_MOD_ID) {
             return Err(t("install.error.skin_mod_invalid_metadata").to_owned());
         }
@@ -2592,9 +2677,11 @@ fn set_tl_skin_cape_in_pack_dir(
             &destination,
             Some(sha1),
             Some(size),
-            t("progress.stage.skin_mod"),
-            0,
-            1,
+            DownloadProgress {
+                stage: t("progress.stage.skin_mod"),
+                index: 0,
+                total: 1,
+            },
             &mut no_progress,
         )?;
 
@@ -2663,6 +2750,7 @@ fn set_vanilla_skin_cape(
     version_id: &str,
     game_version: &str,
     enabled: bool,
+    preloaded_descriptor: Option<Value>,
 ) -> Result<(), String> {
     let version_path = version_dir.join(format!("{version_id}.json"));
     let original_version_bytes = std::fs::read(&version_path).map_err(|error| {
@@ -2681,8 +2769,17 @@ fn set_vanilla_skin_cape(
     })?;
 
     if enabled {
-        let descriptor = find_vanilla_skin_descriptor(game_version)?;
-        let libraries = vanilla_skin_library_entries(&descriptor)?;
+        let descriptor = match preloaded_descriptor {
+            Some(descriptor) => descriptor,
+            None => find_vanilla_skin_descriptor(game_version)?
+                .ok_or_else(|| t("install.error.skin_mod_unavailable").to_owned())?,
+        };
+        let profile_libraries = version
+            .get("libraries")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
+        let libraries = vanilla_skin_library_entries_for_profile(&descriptor, &profile_libraries)?;
         download_vanilla_skin_libraries(version_dir, &libraries)?;
         apply_vanilla_skin_descriptor(&mut version, additional, &descriptor)?;
     } else {
@@ -2750,1481 +2847,6 @@ fn tl_skin_mod_file_path(entry: &Value) -> Option<PathBuf> {
         .then_some(path)
 }
 
-pub fn missing_profile_native_files(
-    minecraft_dir: &Path,
-    version_id: &str,
-) -> Result<usize, String> {
-    validate_pack_name(version_id)?;
-    let version_dir = minecraft_dir.join("versions").join(version_id);
-    let metadata_path = version_dir.join(format!("{version_id}.json"));
-    let metadata: Value = read_json_file(&metadata_path)?;
-    let libraries = metadata
-        .get("libraries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| t("repair.error.local_no_library_list").to_owned())?;
-    let libraries_dir = minecraft_dir.join("libraries");
-    let mut extractions = Vec::new();
-    let mut seen = HashSet::new();
-    for library in libraries {
-        if !library_rules_allow_windows(library) {
-            continue;
-        }
-        let name = library
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let explicit_windows_native = name.split(':').nth(3).is_some_and(|classifier| {
-            classifier.contains("natives-windows")
-                && !classifier.contains("arm64")
-                && !classifier.contains("aarch64")
-        });
-        let has_windows_native_mapping = library
-            .get("natives")
-            .and_then(|natives| natives.get("windows"))
-            .and_then(Value::as_str)
-            .is_some();
-        if !explicit_windows_native && !has_windows_native_mapping {
-            continue;
-        }
-        let (downloads, inherited_excludes) = library_download_items(library)?;
-        for (download, extract_native, excludes) in downloads {
-            if !extract_native {
-                continue;
-            }
-            let archive = libraries_dir.join(library_relative_path(library, &download)?);
-            if seen.insert(archive.clone()) {
-                extractions.push(NativeExtraction {
-                    archive,
-                    excludes: excludes.or_else(|| inherited_excludes.clone()),
-                });
-            }
-        }
-    }
-    Ok(count_missing_native_files(
-        &extractions,
-        &version_dir.join("natives"),
-    ))
-}
-
-pub fn inspect_profile_repair(
-    minecraft_dir: &Path,
-    version_id: &str,
-    custom_java: Option<&Path>,
-) -> Result<ProfileRepairPlan, String> {
-    validate_pack_name(version_id)?;
-    if custom_java.is_some_and(|path| !path.is_file()) {
-        return Err(t("repair.error.custom_java_missing").to_owned());
-    }
-
-    let version_dir = minecraft_dir.join("versions").join(version_id);
-    let metadata_path = version_dir.join(format!("{version_id}.json"));
-    let local_metadata: Value = read_json_file(&metadata_path)?;
-    if local_metadata.get("id").and_then(Value::as_str) != Some(version_id) {
-        return Err(t("repair.error.metadata_id_mismatch").to_owned());
-    }
-    let additional_path = version_dir.join("TLauncherAdditional.json");
-    let additional: Value = match std::fs::read(&additional_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| tf!("repair.error.cannot_determine_source", error = error))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => return Err(tf!("repair.error.cannot_determine_source", error = error)),
-    };
-    let external_tlauncher_profile =
-        crate::launcher::is_external_tlauncher_profile(minecraft_dir, version_id);
-    let integrated_optifine = version_uses_integrated_optifine(version_id, &local_metadata);
-    let spec = resolve_pack_spec(minecraft_dir, version_id, &additional)?;
-    let combined = fetch_combined_metadata(
-        &spec.loader_type,
-        &spec.game_version,
-        &spec.loader_version,
-        version_id,
-    )?;
-
-    let mut plan = ProfileRepairPlan {
-        version_id: version_id.to_owned(),
-        missing_files: 0,
-        download_bytes: 0,
-        files: Vec::new(),
-        native_extractions: Vec::new(),
-        natives_dir: version_dir.join("natives"),
-        runtime_java: None,
-    };
-    let remote_libraries = combined
-        .get("libraries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| t("repair.error.remote_no_library_list").to_owned())?;
-    let local_libraries = local_metadata
-        .get("libraries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| t("repair.error.local_no_library_list").to_owned())?;
-    let local_libraries = merge_optifine_profile_libraries(&[], local_libraries);
-    let libraries = enrich_local_libraries(&local_libraries, remote_libraries);
-    plan_repair_libraries(minecraft_dir, &libraries, &mut plan)?;
-    plan_repair_additional_files(minecraft_dir, &additional, &mut plan)?;
-    if !external_tlauncher_profile && !integrated_optifine {
-        plan_repair_client(minecraft_dir, version_id, &combined, &mut plan)?;
-    }
-    plan_repair_assets(minecraft_dir, &combined, &mut plan)?;
-    if custom_java.is_none() {
-        let component = combined
-            .get("javaVersion")
-            .and_then(|java| java.get("component"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                local_metadata
-                    .get("javaVersion")
-                    .and_then(|java| java.get("component"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("java-runtime-epsilon");
-        plan_repair_runtime(minecraft_dir, component, &mut plan)?;
-    }
-    let existing_native_archives = plan
-        .native_extractions
-        .iter()
-        .filter(|extraction| extraction.archive.is_file())
-        .cloned()
-        .collect::<Vec<_>>();
-    plan.missing_files = plan
-        .missing_files
-        .saturating_add(count_missing_native_files(
-            &existing_native_archives,
-            &plan.natives_dir,
-        ));
-    if plan.download_bytes > 0 {
-        check_available_disk_space(
-            minecraft_dir,
-            plan.download_bytes.saturating_add(128 * 1024 * 1024),
-        )?;
-    }
-    Ok(plan)
-}
-
-pub fn execute_profile_repair<F>(plan: ProfileRepairPlan, mut progress: F) -> Result<(), String>
-where
-    F: FnMut(InstallProgress),
-{
-    if !plan.files.is_empty() {
-        download_files_parallel(
-            plan.files,
-            t("progress.stage.restoring_game_files"),
-            &mut progress,
-        )?;
-    }
-    if !plan.native_extractions.is_empty() {
-        std::fs::create_dir_all(&plan.natives_dir)
-            .map_err(|error| tf!("repair.error.create_natives_folder", error = error))?;
-        let total = plan.native_extractions.len();
-        for (index, extraction) in plan.native_extractions.iter().enumerate() {
-            extract_natives(
-                &extraction.archive,
-                &plan.natives_dir,
-                extraction.excludes.as_deref(),
-            )?;
-            notify(
-                &mut progress,
-                t("progress.stage.restoring_natives"),
-                index + 1,
-                total,
-                extraction
-                    .archive
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .as_ref(),
-            );
-        }
-    }
-    if let Some(java) = &plan.runtime_java {
-        if !java.is_file() {
-            return Err(tf!(
-                "repair.error.java_still_missing",
-                path = java.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn enrich_local_libraries(local: &[Value], remote: &[Value]) -> Vec<Value> {
-    local
-        .iter()
-        .map(|entry| {
-            let name = entry.get("name").and_then(Value::as_str);
-            let Some(remote_entry) = name.and_then(|name| {
-                remote
-                    .iter()
-                    .find(|candidate| candidate.get("name").and_then(Value::as_str) == Some(name))
-            }) else {
-                return entry.clone();
-            };
-            let mut merged = remote_entry.clone();
-            if let (Some(merged), Some(local)) = (merged.as_object_mut(), entry.as_object()) {
-                for (key, value) in local {
-                    merged.insert(key.clone(), value.clone());
-                }
-            }
-            merged
-        })
-        .collect()
-}
-
-fn plan_repair_additional_files(
-    minecraft_dir: &Path,
-    additional: &Value,
-    plan: &mut ProfileRepairPlan,
-) -> Result<(), String> {
-    let Some(files) = additional.get("additionalFiles").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    for entry in files {
-        let mut download: DownloadInfo = serde_json::from_value(entry.clone())
-            .map_err(|error| tf!("repair.error.cannot_determine_source", error = error))?;
-        let relative = library_relative_path(entry, &download)?;
-        let destination = minecraft_dir.join("libraries").join(relative);
-        if plan.files.iter().any(|job| job.destination == destination)
-            || existing_file_matches_metadata(&destination, download.sha1.as_deref(), download.size)
-        {
-            continue;
-        }
-        resolve_download_integrity(&mut download)?;
-        queue_repair_file(
-            DownloadJob {
-                url: download.url,
-                destination,
-                sha1: download.sha1,
-                size: download.size,
-                detail: t("common.library").to_owned(),
-                native_excludes: None,
-            },
-            plan,
-        );
-    }
-    Ok(())
-}
-
-fn repair_spec_from_additional(version_id: &str, additional: &Value) -> Result<CreateSpec, String> {
-    let modpack = additional
-        .get("modpack")
-        .ok_or_else(|| t("repair.error.no_modpack_metadata").to_owned())?;
-    let version = modpack
-        .get("version")
-        .ok_or_else(|| t("repair.error.no_loader_version_metadata").to_owned())?;
-    let loader = version
-        .get("minecraftVersionTypes")
-        .and_then(Value::as_array)
-        .and_then(|loaders| loaders.first())
-        .ok_or_else(|| t("repair.error.no_loader_type").to_owned())?;
-    let game = version
-        .get("gameVersionDTO")
-        .ok_or_else(|| t("repair.error.no_game_version").to_owned())?;
-    let loader_version = version
-        .get("minecraftVersionName")
-        .ok_or_else(|| t("repair.error.no_loader_build").to_owned())?;
-    let number = |value: &Value, key: &str, label: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| tf!("repair.error.invalid_id", label = label))
-    };
-    let name = |value: &Value, key: &str, label: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| tf!("repair.error.missing_name", label = label))
-    };
-    let loader_label = t("repair.label.loader");
-    let game_label = t("repair.label.game_version");
-    let loader_version_label = t("repair.label.loader_version");
-    let loader_id = number(loader, "id", loader_label)?;
-    let game_id = number(game, "id", game_label)?;
-    let loader_version_id = number(loader_version, "id", loader_version_label)?;
-    let memory_mb = modpack
-        .get("memory")
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value >= 512)
-        .unwrap_or(4096);
-    Ok(CreateSpec {
-        name: version_id.to_owned(),
-        loader_type: LoaderType {
-            id: loader_id,
-            name: name(loader, "name", loader_label)?,
-        },
-        game_version: GameVersion {
-            id: game_id,
-            name: name(game, "name", game_label)?,
-        },
-        loader_version: LoaderVersion {
-            id: loader_version_id,
-            name: name(loader_version, "name", loader_version_label)?,
-            maturity: None,
-        },
-        use_launcher_memory: modpack.get("modpackMemory").and_then(Value::as_bool) != Some(true),
-        memory_mb,
-        tl_skin_cape: additional.get("skinVersion").and_then(Value::as_bool) == Some(true)
-            || additional
-                .get("activateSkinCapeForUserVersion")
-                .and_then(Value::as_bool)
-                == Some(true),
-    })
-}
-
-fn plan_repair_libraries(
-    minecraft_dir: &Path,
-    libraries: &[Value],
-    plan: &mut ProfileRepairPlan,
-) -> Result<(), String> {
-    let libraries_dir = minecraft_dir.join("libraries");
-    let mut seen = HashSet::new();
-    for library in libraries {
-        if !library_rules_allow_windows(library) {
-            continue;
-        }
-        let name = library
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| t("library.error.no_coordinate").to_owned())?;
-        let (mut downloads, inherited_excludes) = library_download_items(library)?;
-        if name.split(':').nth(3).is_some_and(|classifier| {
-            classifier.contains("natives-windows-arm64")
-                || classifier.contains("natives-windows-aarch64")
-        }) {
-            let classifier = name.split(':').nth(3).unwrap_or_default();
-            let download = parse_classifier_download(library, classifier)
-                .or_else(|_| fallback_library_download(library, Some(classifier)))?;
-            downloads.push((download, false, inherited_excludes.clone()));
-        }
-        for (mut download, extract_native, excludes) in downloads {
-            let relative = library_relative_path(library, &download)?;
-            let destination = libraries_dir.join(relative);
-            if !seen.insert(destination.clone()) {
-                continue;
-            }
-            if !existing_file_matches_metadata(
-                &destination,
-                download.sha1.as_deref(),
-                download.size,
-            ) {
-                resolve_download_integrity(&mut download)?;
-                queue_repair_file(
-                    DownloadJob {
-                        url: download.url,
-                        destination: destination.clone(),
-                        sha1: download.sha1,
-                        size: download.size,
-                        detail: name.to_owned(),
-                        native_excludes: None,
-                    },
-                    plan,
-                );
-            }
-            if extract_native {
-                plan.native_extractions.push(NativeExtraction {
-                    archive: destination,
-                    excludes: excludes.or(inherited_excludes.clone()),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn count_missing_native_files(extractions: &[NativeExtraction], natives_dir: &Path) -> usize {
-    let mut missing = 0;
-    let mut seen = HashSet::new();
-    for extraction in extractions {
-        let Ok(file) = File::open(&extraction.archive) else {
-            missing += 1;
-            continue;
-        };
-        let Ok(mut archive) = ZipArchive::new(file) else {
-            missing += 1;
-            continue;
-        };
-        for index in 0..archive.len() {
-            let Ok(entry) = archive.by_index(index) else {
-                missing += 1;
-                break;
-            };
-            if entry.is_dir() {
-                continue;
-            }
-            let Some(relative) = entry.enclosed_name() else {
-                continue;
-            };
-            let relative_string = relative.to_string_lossy().replace('\\', "/");
-            if relative_string.starts_with("META-INF/")
-                || extraction
-                    .excludes
-                    .as_ref()
-                    .is_some_and(|items| items.iter().any(|item| relative_string.starts_with(item)))
-            {
-                continue;
-            }
-            let destination = natives_dir.join(relative);
-            if !seen.insert(destination.clone()) {
-                continue;
-            }
-            let present = std::fs::metadata(&destination)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.size());
-            if !present {
-                missing += 1;
-            }
-        }
-    }
-    missing
-}
-
-fn plan_repair_client(
-    minecraft_dir: &Path,
-    version_id: &str,
-    metadata: &Value,
-    plan: &mut ProfileRepairPlan,
-) -> Result<(), String> {
-    let mut client: DownloadInfo = serde_json::from_value(
-        metadata
-            .get("downloads")
-            .and_then(|downloads| downloads.get("client"))
-            .cloned()
-            .ok_or_else(|| t("repair.error.no_client_jar_download").to_owned())?,
-    )
-    .map_err(|error| tf!("repair.error.client_metadata", error = error))?;
-    let destination = minecraft_dir
-        .join("versions")
-        .join(version_id)
-        .join(format!("{version_id}.jar"));
-    if !existing_file_matches_metadata(&destination, client.sha1.as_deref(), client.size) {
-        resolve_download_integrity(&mut client)?;
-        queue_repair_file(
-            DownloadJob {
-                url: client.url,
-                destination,
-                sha1: client.sha1,
-                size: client.size,
-                detail: t("detail.minecraft_client_jar").to_owned(),
-                native_excludes: None,
-            },
-            plan,
-        );
-    }
-    Ok(())
-}
-
-fn plan_repair_assets(
-    minecraft_dir: &Path,
-    metadata: &Value,
-    plan: &mut ProfileRepairPlan,
-) -> Result<(), String> {
-    let mut index_info: AssetIndexInfo = serde_json::from_value(
-        metadata
-            .get("assetIndex")
-            .cloned()
-            .ok_or_else(|| t("repair.error.no_asset_index").to_owned())?,
-    )
-    .map_err(|error| tf!("repair.error.asset_index_metadata", error = error))?;
-    if index_info.sha1.is_none() {
-        index_info.sha1 = hash_from_mojang_object_url(&index_info.url);
-    }
-    let index_path = minecraft_dir
-        .join("assets")
-        .join("indexes")
-        .join(format!("{}.json", index_info.id));
-    let index_valid = index_path.is_file()
-        && index_info.sha1.as_deref().is_some_and(|sha1| {
-            index_info.size.is_none_or(|size| {
-                std::fs::metadata(&index_path)
-                    .map(|metadata| metadata.len() == size)
-                    .unwrap_or(false)
-            }) && hash_file_matches(&index_path, sha1)
-        });
-    let index: AssetIndex = if index_valid {
-        read_json_file(&index_path)?
-    } else {
-        if index_info.sha1.is_none() {
-            return Err(t("repair.error.asset_index_no_sha1").to_owned());
-        }
-        let index_bytes = get_bytes(
-            &index_info.url,
-            index_info.sha1.as_deref(),
-            index_info.size,
-            t("progress.stage.asset_index_metadata"),
-            &mut |_| {},
-        )?;
-        serde_json::from_slice(&index_bytes)
-            .map_err(|error| tf!("repair.error.asset_index_invalid_json", error = error))?
-    };
-    if !index_valid {
-        let size = index_info.size;
-        let sha1 = index_info
-            .sha1
-            .clone()
-            .ok_or_else(|| t("repair.error.asset_index_metadata_no_sha1").to_owned())?;
-        queue_repair_file(
-            DownloadJob {
-                url: index_info.url,
-                destination: index_path,
-                sha1: Some(sha1),
-                size,
-                detail: t("detail.minecraft_asset_index").to_owned(),
-                native_excludes: None,
-            },
-            plan,
-        );
-    }
-
-    let objects_dir = minecraft_dir.join("assets").join("objects");
-    let mut unique = HashMap::<String, Option<u64>>::new();
-    for object in index.objects.values() {
-        if object.hash.len() != 40 || !object.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(tf!("repair.error.asset_invalid_sha1", hash = object.hash));
-        }
-        unique.entry(object.hash.clone()).or_insert(object.size);
-    }
-    for (hash, size) in unique {
-        let path = objects_dir.join(&hash[..2]).join(&hash);
-        let valid = path.is_file()
-            && size.is_none_or(|size| {
-                std::fs::metadata(&path)
-                    .map(|metadata| metadata.len() == size)
-                    .unwrap_or(false)
-            })
-            && hash_file_matches(&path, &hash);
-        if !valid {
-            if size.is_none() {
-                return Err(tf!("repair.error.asset_no_size", hash = hash));
-            }
-            queue_repair_file(
-                DownloadJob {
-                    url: format!(
-                        "https://resources.download.minecraft.net/{}/{hash}",
-                        &hash[..2]
-                    ),
-                    destination: path,
-                    sha1: Some(hash),
-                    size,
-                    detail: t("detail.minecraft_asset").to_owned(),
-                    native_excludes: None,
-                },
-                plan,
-            );
-        }
-    }
-    Ok(())
-}
-
-fn plan_repair_runtime(
-    minecraft_dir: &Path,
-    component: &str,
-    plan: &mut ProfileRepairPlan,
-) -> Result<(), String> {
-    if component.is_empty()
-        || !component
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        return Err(tf!(
-            "repair.error.unsafe_runtime_component",
-            component = component
-        ));
-    }
-    let config_url = "https://rescl.tl.vg/b/jvm/java_configuration.json";
-    let config: RuntimeConfiguration = get_json(config_url)?;
-    let candidates = config
-        .windows_x64
-        .get(component)
-        .ok_or_else(|| tf!("repair.error.runtime_no_entry", component = component))?;
-    let candidate = candidates
-        .last()
-        .ok_or_else(|| tf!("repair.error.runtime_no_release", component = component))?;
-    validate_runtime_metadata_url(&candidate.manifest.url, "piston-meta.mojang.com")?;
-    if candidate.manifest.size > MAX_JSON_BYTES as u64 {
-        return Err(t("repair.error.runtime_manifest_too_large").to_owned());
-    }
-    let manifest_bytes = get_bytes(
-        &candidate.manifest.url,
-        Some(&candidate.manifest.sha1),
-        Some(candidate.manifest.size),
-        t("progress.stage.runtime_manifest"),
-        &mut |_| {},
-    )?;
-    let manifest: RuntimeManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|error| tf!("repair.error.runtime_manifest_invalid_json", error = error))?;
-    if manifest.files.len() > 10_000 {
-        return Err(t("repair.error.runtime_manifest_too_many_files").to_owned());
-    }
-    let runtime_root = minecraft_dir
-        .join("runtime")
-        .join(component)
-        .join("windows")
-        .join(component);
-    let mut found_java = false;
-    for (relative, entry) in manifest.files {
-        match entry.kind.as_str() {
-            "directory" => continue,
-            "file" => {}
-            other => return Err(tf!("repair.error.runtime_unsupported_entry", entry = other)),
-        }
-        let relative_path = safe_runtime_relative_path(&relative)?;
-        let mut download = entry
-            .downloads
-            .and_then(|downloads| downloads.raw)
-            .ok_or_else(|| tf!("repair.error.runtime_no_download", file = relative))?;
-        validate_runtime_metadata_url(&download.url, "piston-data.mojang.com")?;
-        if download.sha1.as_deref().is_none_or(|hash| hash.len() != 40) || download.size.is_none() {
-            return Err(tf!(
-                "repair.error.runtime_incomplete_integrity",
-                file = relative
-            ));
-        }
-        let destination = runtime_root.join(relative_path);
-        if relative == "bin/java.exe" {
-            found_java = true;
-            plan.runtime_java = Some(destination.clone());
-        }
-        let size = download.size.unwrap_or_default();
-        if !file_matches_download(&destination, download.sha1.as_deref().unwrap(), Some(size)) {
-            queue_repair_file(
-                DownloadJob {
-                    url: download.url,
-                    destination,
-                    sha1: download.sha1.take(),
-                    size: Some(size),
-                    detail: tf!(
-                        "detail.java_runtime_file",
-                        component = component,
-                        file = relative
-                    ),
-                    native_excludes: None,
-                },
-                plan,
-            );
-        }
-    }
-    if !found_java {
-        return Err(tf!(
-            "repair.error.runtime_no_java_exe",
-            component = component
-        ));
-    }
-    Ok(())
-}
-
-fn existing_file_matches_metadata(path: &Path, sha1: Option<&str>, size: Option<u64>) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    if size.is_some_and(|size| {
-        std::fs::metadata(path)
-            .map(|metadata| metadata.len() != size)
-            .unwrap_or(true)
-    }) {
-        return false;
-    }
-    sha1.is_none_or(|sha1| hash_file_matches(path, sha1))
-}
-
-fn queue_repair_file(job: DownloadJob, plan: &mut ProfileRepairPlan) {
-    if file_matches_download(
-        &job.destination,
-        job.sha1.as_deref().unwrap_or_default(),
-        job.size,
-    ) {
-        return;
-    }
-    plan.missing_files += 1;
-    plan.download_bytes = plan
-        .download_bytes
-        .saturating_add(job.size.unwrap_or_default());
-    plan.files.push(job);
-}
-
-fn resolve_download_integrity(download: &mut DownloadInfo) -> Result<(), String> {
-    download.url = require_https_url(&download.url)?;
-    if download.sha1.is_none() {
-        let url = require_https_url(&format!("{}.sha1", download.url))?;
-        let mut response = http_agent()
-            .get(&url)
-            .header("User-Agent", "prplauncher/0.1.0 (Minecraft repair)")
-            .call()
-            .map_err(|error| {
-                tf!(
-                    "download.error.sha1_request",
-                    url = download.url,
-                    error = error
-                )
-            })?;
-        let mut sidecar = Vec::new();
-        response
-            .body_mut()
-            .as_reader()
-            .take(256)
-            .read_to_end(&mut sidecar)
-            .map_err(|error| {
-                tf!(
-                    "download.error.sha1_read",
-                    url = download.url,
-                    error = error
-                )
-            })?;
-        if sidecar.len() == 256 {
-            return Err(tf!("download.error.sha1_too_long", url = download.url));
-        }
-        let text = String::from_utf8_lossy(&sidecar);
-        let hash = text.split_whitespace().next().unwrap_or_default();
-        if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(tf!("download.error.sha1_invalid", url = download.url));
-        }
-        download.sha1 = Some(hash.to_ascii_lowercase());
-    }
-    if download
-        .sha1
-        .as_deref()
-        .is_none_or(|hash| hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(tf!(
-            "download.error.metadata_invalid_sha1",
-            url = download.url
-        ));
-    }
-    if download.size.is_none() {
-        let url = require_https_url(&download.url)?;
-        let response = http_agent()
-            .head(&url)
-            .header("User-Agent", "prplauncher/0.1.0 (Minecraft repair)")
-            .call()
-            .map_err(|error| {
-                tf!(
-                    "download.error.size_request",
-                    url = download.url,
-                    error = error
-                )
-            })?;
-        download.size = response
-            .headers()
-            .get("content-length")
-            .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        if download.size.is_none() {
-            return Err(tf!("download.error.no_size", url = download.url));
-        }
-    }
-    if download.size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
-        return Err(tf!(
-            "download.error.too_large_dependency",
-            url = download.url
-        ));
-    }
-    Ok(())
-}
-
-fn hash_from_mojang_object_url(url: &str) -> Option<String> {
-    let after_package = url.split("/packages/").nth(1)?;
-    let hash = after_package.split('/').next()?;
-    (hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| hash.to_ascii_lowercase())
-}
-
-fn safe_runtime_relative_path(value: &str) -> Result<PathBuf, String> {
-    if value.contains('\\') || value.contains(':') {
-        return Err(tf!("runtime.error.unsafe_path", value = value));
-    }
-    let path = Path::new(value);
-    if path.as_os_str().is_empty()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(tf!("runtime.error.unsafe_path", value = value));
-    }
-    Ok(path.to_owned())
-}
-
-fn validate_runtime_metadata_url(url: &str, host: &str) -> Result<(), String> {
-    let prefix = format!("https://{host}/");
-    if !url.starts_with(&prefix) {
-        return Err(tf!("runtime.error.unexpected_host", url = url));
-    }
-    Ok(())
-}
-
-fn file_matches_download(path: &Path, sha1: &str, size: Option<u64>) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    if size.is_some_and(|size| {
-        std::fs::metadata(path).map(|metadata| metadata.len()).ok() != Some(size)
-    }) {
-        return false;
-    }
-    !sha1.is_empty() && hash_file_matches(path, sha1)
-}
-
-fn hash_file_matches(path: &Path, expected: &str) -> bool {
-    hash_file(path)
-        .map(|actual| actual.eq_ignore_ascii_case(expected))
-        .unwrap_or(false)
-}
-
-fn create_modpack_inner<F>(
-    minecraft_dir: &Path,
-    stage_dir: &Path,
-    spec: &CreateSpec,
-    progress: &mut F,
-) -> Result<(), String>
-where
-    F: FnMut(InstallProgress),
-{
-    notify(
-        progress,
-        t("progress.stage.checking"),
-        0,
-        7,
-        t("progress.detail.validating_versions"),
-    );
-    let mut loader_metadata = fetch_combined_metadata(
-        &spec.loader_type,
-        &spec.game_version,
-        &spec.loader_version,
-        &spec.name,
-    )?;
-
-    let mut libraries = loader_metadata
-        .get("libraries")
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
-    deduplicate_libraries(&mut libraries);
-    loader_metadata["libraries"] = Value::Array(libraries.clone());
-
-    let libraries_dir = minecraft_dir.join("libraries");
-    let natives_dir = stage_dir.join("natives");
-    fs::create_dir_all(&libraries_dir)
-        .map_err(|error| tf!("install.error.create_libraries_folder", error = error))?;
-    fs::create_dir_all(&natives_dir)
-        .map_err(|error| tf!("repair.error.create_natives_folder", error = error))?;
-
-    let applicable: Vec<Value> = libraries
-        .iter()
-        .filter(|library| library_rules_allow_windows(library))
-        .cloned()
-        .collect();
-    if applicable.is_empty() {
-        return Err(t("install.error.no_windows_libraries").to_owned());
-    }
-
-    let mut library_jobs = Vec::new();
-    let mut native_jobs = Vec::new();
-    let mut seen_library_destinations = HashSet::new();
-    for library in &applicable {
-        let (download, native_excludes) = library_download_items(library)?;
-        for (download, extract_native, excludes) in download {
-            let destination = libraries_dir.join(library_relative_path(library, &download)?);
-            if !seen_library_destinations.insert(destination.clone()) {
-                continue;
-            }
-            let job = DownloadJob {
-                url: download.url,
-                destination: destination.clone(),
-                sha1: download.sha1,
-                size: download.size,
-                detail: library
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_else(|| t("common.library"))
-                    .to_owned(),
-                native_excludes: excludes.or_else(|| native_excludes.clone()),
-            };
-            if extract_native {
-                native_jobs.push((destination, job));
-            } else {
-                library_jobs.push(job);
-            }
-        }
-    }
-    let mut all_library_jobs = library_jobs;
-    all_library_jobs.extend(native_jobs.iter().map(|(_, job)| clone_download_job(job)));
-    download_files_parallel(all_library_jobs, t("progress.stage.libraries"), progress)?;
-    for (archive, job) in native_jobs {
-        extract_natives(&archive, &natives_dir, job.native_excludes.as_deref())?;
-    }
-
-    let client: DownloadInfo = serde_json::from_value(
-        loader_metadata
-            .get("downloads")
-            .and_then(|downloads| downloads.get("client"))
-            .cloned()
-            .ok_or_else(|| t("install.error.no_client_jar").to_owned())?,
-    )
-    .map_err(|error| tf!("catalog.error.client_metadata", error = error))?;
-    let client_dest = stage_dir.join(format!("{}.jar", spec.name));
-    download_to_file(
-        &client.url,
-        &client_dest,
-        client.sha1.as_deref(),
-        client.size,
-        t("progress.stage.minecraft_client"),
-        0,
-        1,
-        progress,
-    )?;
-
-    let asset_index: AssetIndexInfo = serde_json::from_value(
-        loader_metadata
-            .get("assetIndex")
-            .cloned()
-            .ok_or_else(|| t("install.error.no_asset_index").to_owned())?,
-    )
-    .map_err(|error| tf!("install.error.asset_index_metadata", error = error))?;
-    let assets_dir = minecraft_dir.join("assets");
-    let indexes_dir = assets_dir.join("indexes");
-    fs::create_dir_all(&indexes_dir)
-        .map_err(|error| tf!("install.error.create_indexes_folder", error = error))?;
-    let asset_index_dest = indexes_dir.join(format!("{}.json", asset_index.id));
-    download_to_file(
-        &asset_index.url,
-        &asset_index_dest,
-        asset_index.sha1.as_deref(),
-        asset_index.size,
-        t("progress.stage.asset_index"),
-        0,
-        1,
-        progress,
-    )?;
-    let index: AssetIndex = read_json_file(&asset_index_dest)?;
-    let objects_dir = assets_dir.join("objects");
-    let mut unique_assets = HashMap::<String, Option<u64>>::new();
-    for object in index.objects.values() {
-        if object.hash.len() != 40 || !object.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(tf!("repair.error.asset_invalid_sha1", hash = object.hash));
-        }
-        unique_assets
-            .entry(object.hash.clone())
-            .or_insert(object.size);
-    }
-    let total_assets = unique_assets.len();
-    let mut required_asset_bytes = 128 * 1024 * 1024u64;
-    for (hash, size) in &unique_assets {
-        let prefix = &hash[..2];
-        let path = objects_dir.join(prefix).join(hash);
-        let expected_size = size.unwrap_or_default();
-        let cached = expected_size > 0
-            && path.is_file()
-            && fs::metadata(&path).map(|metadata| metadata.len()).ok() == Some(expected_size);
-        if !cached {
-            required_asset_bytes = required_asset_bytes.saturating_add(expected_size);
-        }
-    }
-    check_available_disk_space(minecraft_dir, required_asset_bytes)?;
-    let asset_jobs = unique_assets
-        .into_iter()
-        .map(|(hash, size)| {
-            let prefix = &hash[..2];
-            DownloadJob {
-                url: format!("https://resources.download.minecraft.net/{prefix}/{hash}"),
-                destination: objects_dir.join(prefix).join(&hash),
-                sha1: Some(hash),
-                size,
-                detail: t("detail.minecraft_asset").to_owned(),
-                native_excludes: None,
-            }
-        })
-        .collect();
-    download_files_parallel(asset_jobs, t("progress.stage.game_assets"), progress)?;
-    notify(
-        progress,
-        t("progress.stage.game_assets"),
-        total_assets,
-        total_assets,
-        t("progress.detail.assets_verified"),
-    );
-
-    loader_metadata["id"] = Value::String(spec.name.clone());
-    loader_metadata["type"] = Value::String("modified".to_owned());
-    let additional_files = take_tlauncher_additional_files(&mut loader_metadata);
-    if let Some(object) = loader_metadata.as_object_mut() {
-        object.remove("inheritsFrom");
-        object.remove("jar");
-    }
-    let metadata_path = stage_dir.join(format!("{}.json", spec.name));
-    write_json_atomically(&metadata_path, &loader_metadata)?;
-    write_tlauncher_additional(stage_dir, spec, additional_files.as_ref())?;
-    write_basic_modpack_files(stage_dir)?;
-    if spec.tl_skin_cape {
-        set_tl_skin_cape_in_pack_dir(stage_dir, true, false)?;
-    }
-    notify(
-        progress,
-        t("progress.stage.final_checks"),
-        0,
-        1,
-        t("progress.detail.checking_profile"),
-    );
-    if !client_dest.is_file() || !metadata_path.is_file() || !natives_dir.is_dir() {
-        return Err(t("install.error.final_validation").to_owned());
-    }
-    notify(
-        progress,
-        t("progress.stage.final_checks"),
-        1,
-        1,
-        t("progress.detail.validation_passed"),
-    );
-    Ok(())
-}
-
-fn clone_download_job(job: &DownloadJob) -> DownloadJob {
-    DownloadJob {
-        url: job.url.clone(),
-        destination: job.destination.clone(),
-        sha1: job.sha1.clone(),
-        size: job.size,
-        detail: job.detail.clone(),
-        native_excludes: job.native_excludes.clone(),
-    }
-}
-
-fn library_rules_allow_windows(library: &Value) -> bool {
-    let Some(rules) = library.get("rules").and_then(Value::as_array) else {
-        return true;
-    };
-    let mut allowed = false;
-    for rule in rules {
-        let os = rule.get("os");
-        let name_matches = os
-            .and_then(|os| os.get("name"))
-            .and_then(Value::as_str)
-            .is_none_or(|name| name == "windows");
-        let arch_matches = os
-            .and_then(|os| os.get("arch"))
-            .and_then(Value::as_str)
-            .is_none_or(|arch| arch == "x86_64" || arch == "amd64");
-        if name_matches && arch_matches {
-            allowed = rule.get("action").and_then(Value::as_str) == Some("allow");
-        }
-    }
-    allowed
-}
-
-fn library_download_items(
-    library: &Value,
-) -> Result<
-    (
-        Vec<(DownloadInfo, bool, Option<Vec<String>>)>,
-        Option<Vec<String>>,
-    ),
-    String,
-> {
-    let name = library
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| t("library.error.no_coordinate").to_owned())?;
-    let parts: Vec<&str> = name.split(':').collect();
-    if parts.len() < 3 {
-        return Err(tf!("library.error.invalid_coordinate", name = name));
-    }
-    let downloads = library.get("downloads");
-    let artifacts = downloads.and_then(|downloads| downloads.get("artifact"));
-    let classifier = parts.get(3).copied().unwrap_or_default();
-    let extract_excludes = library
-        .get("extract")
-        .and_then(|extract| extract.get("exclude"))
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        });
-    let mut result = Vec::new();
-    let is_explicit_windows_native = classifier.contains("natives-windows");
-
-    if is_explicit_windows_native {
-        if classifier.contains("arm64") || classifier.contains("aarch64") {
-            return Ok((result, extract_excludes));
-        }
-        let artifact = parse_download_info(artifacts.cloned())
-            .or_else(|| parse_classifier_download(library, classifier).ok())
-            .or_else(|| fallback_library_download(library, Some(classifier)).ok())
-            .ok_or_else(|| tf!("library.error.no_native_download", name = name))?;
-        result.push((artifact, true, extract_excludes.clone()));
-    } else {
-        let artifact = parse_download_info(artifacts.cloned())
-            .or_else(|| fallback_library_download(library, parts.get(3).copied()).ok())
-            .ok_or_else(|| tf!("library.error.no_artifact_download", name = name))?;
-        result.push((artifact, false, extract_excludes.clone()));
-
-        if let Some(native_classifier) = library
-            .get("natives")
-            .and_then(|natives| natives.get("windows"))
-            .and_then(Value::as_str)
-        {
-            let native_classifier = native_classifier.replace("${arch}", "64");
-            let classifiers = downloads.and_then(|downloads| downloads.get("classifiers"));
-            let selected = classifiers
-                .and_then(|classifiers| classifiers.get(&native_classifier))
-                .cloned()
-                .or_else(|| {
-                    classifiers.and_then(|classifiers| {
-                        classifiers.as_object()?.iter().find_map(|(key, value)| {
-                            (key.contains("natives-windows")
-                                && !key.contains("arm64")
-                                && !key.contains("aarch64"))
-                            .then(|| value.clone())
-                        })
-                    })
-                });
-            let native_download = parse_download_info(selected)
-                .or_else(|| fallback_library_download(library, Some(&native_classifier)).ok())
-                .ok_or_else(|| tf!("library.error.no_windows_native", name = name))?;
-            result.push((native_download, true, extract_excludes.clone()));
-        }
-    }
-    Ok((result, extract_excludes))
-}
-
-fn parse_download_info(value: Option<Value>) -> Option<DownloadInfo> {
-    value.and_then(|value| serde_json::from_value(value).ok())
-}
-
-fn parse_classifier_download(library: &Value, classifier: &str) -> Result<DownloadInfo, String> {
-    let selected = library
-        .get("downloads")
-        .and_then(|downloads| downloads.get("classifiers"))
-        .and_then(|classifiers| classifiers.get(classifier))
-        .cloned();
-    parse_download_info(selected)
-        .ok_or_else(|| t("library.error.no_classifier_download").to_owned())
-}
-
-fn fallback_library_download(
-    library: &Value,
-    classifier: Option<&str>,
-) -> Result<DownloadInfo, String> {
-    let name = library
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| t("library.error.no_coordinate").to_owned())?;
-    let parts: Vec<&str> = name.split(':').collect();
-    if parts.len() < 3 {
-        return Err(tf!("library.error.invalid_coordinate", name = name));
-    }
-    let classifier = classifier
-        .map(|classifier| format!("-{classifier}"))
-        .or_else(|| parts.get(3).map(|classifier| format!("-{classifier}")))
-        .unwrap_or_default();
-    let relative = format!(
-        "{}/{}/{}/{}-{}{}.jar",
-        parts[0].replace('.', "/"),
-        parts[1],
-        parts[2],
-        parts[1],
-        parts[2],
-        classifier
-    );
-    let base = library
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("https://libraries.minecraft.net/");
-    Ok(DownloadInfo {
-        sha1: None,
-        size: None,
-        url: format!("{}{relative}", base.trim_end_matches('/').to_owned() + "/"),
-        path: Some(relative),
-    })
-}
-
-fn library_relative_path(library: &Value, download: &DownloadInfo) -> Result<PathBuf, String> {
-    if let Some(path) = download.path.as_deref() {
-        let path = Path::new(path);
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-        {
-            return Err(tf!("library.error.unsafe_path", path = path.display()));
-        }
-        return Ok(path.strip_prefix("libraries").unwrap_or(path).to_owned());
-    }
-    fallback_library_download(library, None)
-        .map(|download| PathBuf::from(download.path.unwrap_or_default().replace('/', "\\")))
-}
-
-fn merge_version_metadata(
-    loader: &mut Value,
-    base: Value,
-    pack_name: &str,
-    game_version: &str,
-) -> Result<(), String> {
-    let client = base
-        .get("downloads")
-        .and_then(|downloads| downloads.get("client"))
-        .cloned()
-        .ok_or_else(|| t("meta.error.no_client_jar").to_owned())?;
-    let mut combined = base;
-    let overlay_libraries = loader
-        .get("libraries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut all_libraries = combined
-        .get("libraries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    all_libraries.extend(overlay_libraries);
-    deduplicate_libraries(&mut all_libraries);
-    combined["libraries"] = Value::Array(all_libraries);
-
-    let mut arguments = combined.get("arguments").cloned().unwrap_or_else(|| {
-        let legacy = combined
-            .get("minecraftArguments")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        json!({"game": split_legacy_arguments(legacy), "jvm": []})
-    });
-    normalize_argument_array(&mut arguments, "game");
-    normalize_argument_array(&mut arguments, "jvm");
-    if let Some(loader_args) = loader.get("arguments") {
-        for kind in ["game", "jvm"] {
-            let additions = loader_args
-                .get(kind)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let target = arguments[kind]
-                .as_array_mut()
-                .expect("normalized argument list");
-            target.extend(additions.into_iter().map(normalize_argument));
-        }
-    }
-    combined["arguments"] = arguments;
-    if let Some(main_class) = loader.get("mainClass").cloned() {
-        combined["mainClass"] = main_class;
-    }
-    combined["id"] = Value::String(pack_name.to_owned());
-    combined["type"] = Value::String("modified".to_owned());
-    combined["jar"] = Value::String(game_version.to_owned());
-    combined["downloads"]["client"] = client;
-
-    if let Some(loader_object) = loader.as_object_mut() {
-        for key in [
-            "inheritsFrom",
-            "downloads",
-            "id",
-            "type",
-            "libraries",
-            "arguments",
-            "mainClass",
-            "time",
-            "releaseTime",
-            "assets",
-            "assetIndex",
-            "javaVersion",
-            "logging",
-            "minimumLauncherVersion",
-            "complianceLevel",
-        ] {
-            loader_object.remove(key);
-        }
-        for (key, value) in loader_object.clone() {
-            combined[key] = value;
-        }
-    }
-    *loader = combined;
-    Ok(())
-}
-
-fn normalize_metadata_arguments(metadata: &mut Value) {
-    let mut arguments = metadata.get("arguments").cloned().unwrap_or_else(|| {
-        let legacy = metadata
-            .get("minecraftArguments")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        json!({"game": split_legacy_arguments(legacy), "jvm": []})
-    });
-    normalize_argument_array(&mut arguments, "game");
-    normalize_argument_array(&mut arguments, "jvm");
-    metadata["arguments"] = arguments;
-    if let Some(object) = metadata.as_object_mut() {
-        object.remove("minecraftArguments");
-    }
-}
-
-fn normalize_argument_array(arguments: &mut Value, kind: &str) {
-    let values = arguments
-        .get(kind)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    arguments[kind] = Value::Array(values.into_iter().map(normalize_argument).collect());
-}
-
-fn normalize_argument(value: Value) -> Value {
-    if value.is_string() {
-        json!({"values": [value]})
-    } else if value.get("value").is_some() && value.get("values").is_none() {
-        let mut object = value.as_object().cloned().unwrap_or_default();
-        if let Some(value) = object.remove("value") {
-            object.insert("values".to_owned(), value);
-        }
-        Value::Object(object)
-    } else {
-        value
-    }
-}
-
-fn split_legacy_arguments(input: &str) -> Vec<Value> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    for character in input.chars() {
-        if let Some(active) = quote {
-            if character == active {
-                quote = None;
-            } else {
-                current.push(character);
-            }
-        } else if character == '\'' || character == '"' {
-            quote = Some(character);
-        } else if character.is_whitespace() {
-            if !current.is_empty() {
-                values.push(Value::String(std::mem::take(&mut current)));
-            }
-        } else {
-            current.push(character);
-        }
-    }
-    if !current.is_empty() {
-        values.push(Value::String(current));
-    }
-    values
-}
-
-fn deduplicate_libraries(libraries: &mut Vec<Value>) {
-    let mut names = HashSet::new();
-    libraries.reverse();
-    libraries.retain(|library| {
-        library
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|name| names.insert(name.to_owned()))
-            .unwrap_or(false)
-    });
-    libraries.reverse();
-}
-
-fn take_tlauncher_additional_files(metadata: &mut Value) -> Option<Value> {
-    let object = metadata.as_object_mut()?;
-    if object.get("additionalFiles").is_some_and(Value::is_array) {
-        object.remove("additionalFiles")
-    } else {
-        None
-    }
-}
-
-fn tlauncher_additional_value(spec: &CreateSpec, additional_files: Option<&Value>) -> Value {
-    let id = -(unique_suffix().parse::<i64>().unwrap_or(1).abs().max(1));
-    let mut additional = json!({
-        "activateSkinCapeForUserVersion": spec.tl_skin_cape && spec.loader_type.id == 0,
-        "skipHashsumValidation": false,
-        "tlauncherVersion": 0,
-        "modpack": {
-            "modpackMemory": !spec.use_launcher_memory,
-            "memory": if spec.use_launcher_memory { 0 } else { spec.memory_mb },
-            "id": id,
-            "name": spec.name,
-            "favorite": false,
-            "version": {
-                "mods": [],
-                "resourcePacks": [],
-                "maps": [],
-                "shaderpacks": [],
-                "gameVersionDTO": {"id": spec.game_version.id, "name": spec.game_version.name},
-                "minecraftVersionName": {"id": spec.loader_version.id, "name": spec.loader_version.name},
-                "id": id - 1,
-                "name": "1.0",
-                "available": false,
-                "remove": false,
-                "minecraftVersionTypes": [{"id": spec.loader_type.id, "name": spec.loader_type.name.to_lowercase()}]
-            },
-            "userInstall": false,
-            "populateStatus": false,
-            "available": false,
-            "parser": false,
-            "notExists": false,
-            "totalComments": 0
-        },
-        "source": "local_version_repo",
-        "jar": spec.game_version.name,
-        "skinVersion": false
-    });
-    if let Some(additional_files) = additional_files {
-        additional["additionalFiles"] = additional_files.clone();
-    }
-    additional
-}
-
-fn write_tlauncher_additional(
-    stage_dir: &Path,
-    spec: &CreateSpec,
-    additional_files: Option<&Value>,
-) -> Result<(), String> {
-    let additional = tlauncher_additional_value(spec, additional_files);
-    write_json_atomically(&stage_dir.join("TLauncherAdditional.json"), &additional)
-}
-
-fn write_basic_modpack_files(stage_dir: &Path) -> Result<(), String> {
-    for folder in [
-        "mods",
-        "config",
-        "resourcepacks",
-        "shaderpacks",
-        "saves",
-        "logs",
-        "screenshots",
-    ] {
-        fs::create_dir_all(stage_dir.join(folder)).map_err(|error| {
-            tf!(
-                "install.error.create_pack_folder",
-                folder = folder,
-                error = error
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn validate_pack_name(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 48 {
-        return Err(t("install.error.name_length").to_owned());
-    }
-    if trimmed == "."
-        || trimmed == ".."
-        || trimmed.starts_with('.')
-        || trimmed.chars().any(|character| {
-            character.is_control()
-                || matches!(
-                    character,
-                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-                )
-        })
-    {
-        return Err(t("install.error.name_invalid_chars").to_owned());
-    }
-    if Path::new(trimmed)
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(t("install.error.name_single_folder").to_owned());
-    }
-    Ok(())
-}
-
 fn download_files_parallel<F>(
     jobs: Vec<DownloadJob>,
     stage: &'static str,
@@ -4271,9 +2893,11 @@ where
                         &job.destination,
                         job.sha1.as_deref(),
                         job.size,
-                        stage,
-                        index,
-                        total,
+                        DownloadProgress {
+                            stage,
+                            index,
+                            total,
+                        },
                         &mut |event| {
                             let _ = sender.send(DownloadMessage::Progress(event));
                         },
@@ -4326,42 +2950,61 @@ fn finalize_download_file(temporary: &Path, destination: &Path) -> std::io::Resu
     fs::rename(temporary, destination)
 }
 
+fn write_bytes_atomically(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| t("download.error.no_parent_folder").to_owned())?;
+    fs::create_dir_all(parent)
+        .map_err(|error| tf!("download.error.create_folder", error = error))?;
+    let temporary = destination.with_file_name(format!(
+        ".{}.prplauncher.{}.{}.{}.part",
+        destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        std::process::id(),
+        unique_suffix(),
+        DOWNLOAD_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&temporary, bytes).map_err(|error| tf!("download.error.write", error = error))?;
+    if let Err(error) = finalize_download_file(&temporary, destination) {
+        let _ = fs::remove_file(&temporary);
+        return Err(tf!("download.error.finalize", error = error));
+    }
+    Ok(())
+}
+
 fn download_to_file<F>(
     url: &str,
     destination: &Path,
     expected_sha1: Option<&str>,
     expected_size: Option<u64>,
-    stage: &str,
-    index: usize,
-    total: usize,
+    download_progress: DownloadProgress<'_>,
     progress: &mut F,
 ) -> Result<(), String>
 where
     F: FnMut(InstallProgress),
 {
-    if let (Some(hash), Some(size)) = (expected_sha1, expected_size) {
-        if destination.is_file()
-            && fs::metadata(destination)
-                .map(|metadata| metadata.len())
-                .ok()
-                == Some(size)
-            && hash_file(destination)?.eq_ignore_ascii_case(hash)
-        {
-            notify(
-                progress,
-                stage,
-                index + 1,
-                total,
-                &tf!(
-                    "download.detail.verified_cached",
-                    file = destination
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                ),
-            );
-            return Ok(());
-        }
+    let DownloadProgress {
+        stage,
+        index,
+        total,
+    } = download_progress;
+    if expected_sha1.is_some_and(|hash| file_matches_download(destination, hash, expected_size)) {
+        notify(
+            progress,
+            stage,
+            index + 1,
+            total,
+            &tf!(
+                "download.detail.verified_cached",
+                file = destination
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ),
+        );
+        return Ok(());
     }
     let parent = destination
         .parent()
@@ -4529,7 +3172,7 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
         .get(url)
         .header("User-Agent", "prplauncher/0.1.0 (Minecraft launcher)")
         .call()
-        .map_err(|error| tf!("api.error.request_failed", error = error))?;
+        .map_err(|error| tf!("api.error.request_failed", url = url, error = error))?;
     let mut body = String::new();
     response
         .body_mut()
@@ -4541,6 +3184,37 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
         return Err(t("api.error.response_too_large").to_owned());
     }
     serde_json::from_str(&body).map_err(|error| tf!("api.error.invalid_json", error = error))
+}
+
+fn is_http_not_found(error: &ureq::Error) -> bool {
+    matches!(error, ureq::Error::StatusCode(404))
+}
+
+fn get_json_optional_404<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>, String> {
+    let mut response = match http_agent()
+        .get(url)
+        .header("User-Agent", "prplauncher/0.1.0 (Minecraft launcher)")
+        .call()
+    {
+        Ok(response) => response,
+        Err(error) if is_http_not_found(&error) => return Ok(None),
+        Err(error) => {
+            return Err(tf!("api.error.request_failed", url = url, error = error));
+        }
+    };
+    let mut body = String::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_string(&mut body)
+        .map_err(|error| tf!("api.error.read_response", error = error))?;
+    if body.len() > MAX_JSON_BYTES {
+        return Err(t("api.error.response_too_large").to_owned());
+    }
+    serde_json::from_str(&body)
+        .map(Some)
+        .map_err(|error| tf!("api.error.invalid_json", error = error))
 }
 
 fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
@@ -4645,7 +3319,127 @@ fn extract_natives(
     Ok(())
 }
 
+fn calculate_required_space(
+    known_download_bytes: u64,
+    unknown_size_files: usize,
+    expanded_bytes: u64,
+) -> Result<u64, String> {
+    if known_download_bytes == 0 && unknown_size_files == 0 && expanded_bytes == 0 {
+        return Ok(0);
+    }
+    let unknown_reserve = MAX_DOWNLOAD_BYTES
+        .checked_mul(unknown_size_files as u64)
+        .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())?;
+    known_download_bytes
+        .checked_add(unknown_reserve)
+        .and_then(|bytes| bytes.checked_add(expanded_bytes))
+        .and_then(|bytes| bytes.checked_add(DISK_SPACE_SAFETY_MARGIN))
+        .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())
+}
+
+fn estimate_download_space(
+    jobs: &mut [DownloadJob],
+    expanded_bytes: u64,
+) -> Result<DiskSpaceEstimate, String> {
+    let mut known_download_bytes = 0u64;
+    let mut unknown_size_files = 0usize;
+
+    for job in jobs {
+        let cached_and_verified = job
+            .sha1
+            .as_deref()
+            .is_some_and(|sha1| file_matches_download(&job.destination, sha1, job.size));
+        if cached_and_verified {
+            continue;
+        }
+        if job.size.is_none() {
+            job.size = probe_download_size(&job.url);
+        }
+        if job.size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
+            return Err(tf!("download.error.too_large", url = job.url));
+        }
+        if let Some(size) = job.size {
+            known_download_bytes = known_download_bytes
+                .checked_add(size)
+                .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())?;
+        } else {
+            unknown_size_files = unknown_size_files
+                .checked_add(1)
+                .ok_or_else(|| t("disk.error.estimate_overflow").to_owned())?;
+        }
+    }
+
+    let required_space_bytes =
+        calculate_required_space(known_download_bytes, unknown_size_files, expanded_bytes)?;
+    Ok(DiskSpaceEstimate {
+        known_download_bytes,
+        unknown_size_files,
+        required_space_bytes,
+    })
+}
+
+fn probe_download_size(url: &str) -> Option<u64> {
+    let url = require_https_url(url).ok()?;
+    http_agent()
+        .head(&url)
+        .header(
+            "User-Agent",
+            "prplauncher/0.1.0 (Minecraft modpack installer)",
+        )
+        .call()
+        .ok()?
+        .headers()
+        .get("content-length")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|size| size.parse::<u64>().ok())
+}
+
+fn ensure_available_space(
+    available: u64,
+    required: u64,
+    unknown_size_files: usize,
+) -> Result<(), String> {
+    if available < required {
+        let required_mib = (required.saturating_add(1_048_575)) / 1_048_576;
+        let available_mib = available / 1_048_576;
+        return Err(if unknown_size_files == 0 {
+            tf!(
+                "disk.error.not_enough_space",
+                required = required_mib,
+                available = available_mib
+            )
+        } else {
+            tf!(
+                "disk.error.unknown_sizes",
+                required = required_mib,
+                available = available_mib,
+                count = unknown_size_files
+            )
+        });
+    }
+    Ok(())
+}
+
 fn check_available_disk_space(path: &Path, required: u64) -> Result<(), String> {
+    check_available_disk_space_with_unknown(path, required, 0)
+}
+
+fn check_available_disk_space_for_estimate(
+    path: &Path,
+    estimate: DiskSpaceEstimate,
+) -> Result<(), String> {
+    check_available_disk_space_with_unknown(
+        path,
+        estimate.required_space_bytes,
+        estimate.unknown_size_files,
+    )
+}
+
+fn check_available_disk_space_with_unknown(
+    path: &Path,
+    required: u64,
+    unknown_size_files: usize,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -4674,16 +3468,10 @@ fn check_available_disk_space(path: &Path, required: u64) -> Result<(), String> 
         if success == 0 {
             return Err(tf!("disk.error.check_failed", path = path.display()));
         }
-        if available_to_caller < required {
-            return Err(tf!(
-                "disk.error.not_enough_space",
-                required = required / 1_048_576,
-                available = available_to_caller / 1_048_576
-            ));
-        }
+        ensure_available_space(available_to_caller, required, unknown_size_files)?;
     }
     #[cfg(not(windows))]
-    let _ = (path, required);
+    let _ = (path, required, unknown_size_files);
     Ok(())
 }
 
@@ -5362,6 +4150,139 @@ mod tests {
     }
 
     #[test]
+    fn skin_cape_requirements_reuse_profile_libraries_by_maven_artifact_key() {
+        let descriptor = json!({
+            "name": "org.tlauncher:tl_skin_cape_old:1.39",
+            "artifact": {"path":"org/tlauncher/tl_skin_cape_old/1.39/mod.jar"},
+            "requires": [
+                {"name":"net.sf.jopt-simple:jopt-simple:5.0.3","artifact":{"path":"net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar"}},
+                {"name":"net.minecraft:launchwrapper:1.12","artifact":{"path":"net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar"}},
+                {"name":"org.ow2.asm:asm:6.2","artifact":{"path":"org/ow2/asm/asm/6.2/asm-6.2.jar"}}
+            ]
+        });
+        let profile_libraries = vec![
+            json!({"name":"net.sf.jopt-simple:jopt-simple:4.6"}),
+            json!({"name":"net.minecraft:launchwrapper:1.12"}),
+        ];
+
+        let entries =
+            vanilla_skin_library_entries_for_profile(&descriptor, &profile_libraries).unwrap();
+
+        let names = entries
+            .iter()
+            .filter_map(|library| library.get("name").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["org.tlauncher:tl_skin_cape_old:1.39", "org.ow2.asm:asm:6.2"]
+        );
+    }
+
+    #[test]
+    fn legacy_jinput_platform_downloads_only_its_windows_classifier() {
+        let metadata = json!({
+            "name": "net.java.jinput:jinput-platform:2.0.5",
+            "natives": {"windows": "natives-windows"},
+            "downloads": {
+                "classifiers": {
+                    "natives-windows": {
+                        "sha1": "0123456789012345678901234567890123456789",
+                        "size": 42,
+                        "path": "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-windows.jar",
+                        "url": "https://libraries.minecraft.net/net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-windows.jar"
+                    }
+                }
+            }
+        });
+
+        let (downloads, _) = library_download_items(&metadata).unwrap();
+
+        assert_eq!(downloads.len(), 1);
+        assert!(downloads[0].1);
+        assert!(downloads[0]
+            .0
+            .url
+            .ends_with("jinput-platform-2.0.5-natives-windows.jar"));
+    }
+
+    #[test]
+    fn native_library_with_an_artifact_keeps_both_artifact_and_classifier() {
+        let metadata = json!({
+            "name": "net.java.jinput:jinput:2.0.5",
+            "natives": {"windows": "natives-windows"},
+            "downloads": {
+                "artifact": {
+                    "sha1": "0123456789012345678901234567890123456789",
+                    "size": 42,
+                    "path": "net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar",
+                    "url": "https://libraries.minecraft.net/net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar"
+                },
+                "classifiers": {
+                    "natives-windows": {
+                        "sha1": "1123456789012345678901234567890123456789",
+                        "size": 24,
+                        "path": "net/java/jinput/jinput/2.0.5/jinput-2.0.5-natives-windows.jar",
+                        "url": "https://libraries.minecraft.net/net/java/jinput/jinput/2.0.5/jinput-2.0.5-natives-windows.jar"
+                    }
+                }
+            }
+        });
+
+        let (downloads, _) = library_download_items(&metadata).unwrap();
+
+        assert_eq!(downloads.len(), 2);
+        assert!(!downloads[0].1);
+        assert!(downloads[1].1);
+    }
+
+    #[test]
+    fn optional_skin_cape_lookup_treats_only_http_404_as_unsupported() {
+        assert!(is_http_not_found(&ureq::Error::StatusCode(404)));
+        assert!(!is_http_not_found(&ureq::Error::StatusCode(500)));
+    }
+
+    #[test]
+    fn old_vanilla_skin_metadata_accepts_official_mojang_library_dependencies() {
+        let descriptor = json!({
+            "name": "org.tlauncher:tl_skin_cape_1.12.2:1.39",
+            "artifact": {
+                "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size": 100,
+                "path": "org/tlauncher/tl_skin_cape_1.12.2/1.39/tl_skin_cape_1.12.2-1.39.jar",
+                "url": "http://res.tlauncher.org/unb/libraries/org/tlauncher/tl_skin_cape_1.12.2/1.39/tl_skin_cape_1.12.2-1.39.jar"
+            },
+            "requires": [{
+                "name": "net.sf.jopt-simple:jopt-simple:5.0.3",
+                "artifact": {
+                    "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "size": 78,
+                    "path": "net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar",
+                    "url": "https://libraries.minecraft.net/net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar"
+                }
+            }]
+        });
+        let entries = vanilla_skin_library_entries(&descriptor).unwrap();
+        let game_dir = PathBuf::from("unused-game-directory");
+        let jobs = entries
+            .iter()
+            .map(|entry| vanilla_skin_library_job(&game_dir, entry))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[0]
+            .url
+            .starts_with("https://cdn-res.tlauncher.org/libraries/"));
+        assert_eq!(
+            jobs[1].url,
+            "https://libraries.minecraft.net/net/sf/jopt-simple/jopt-simple/5.0.3/jopt-simple-5.0.3.jar"
+        );
+        assert!(!is_allowed_vanilla_skin_library_url(
+            "https://libraries.minecraft.net.evil.example/libraries/x.jar"
+        ));
+    }
+
+    #[test]
     fn tl_skin_mod_paths_must_stay_inside_mods() {
         assert_eq!(
             safe_tl_skin_mod_path("mods/tl_skin_cape_forge.jar").unwrap(),
@@ -5605,6 +4526,89 @@ mod tests {
     }
 
     #[test]
+    fn repairs_unquoted_dotted_inherits_from_in_legacy_tlauncher_json() {
+        let parsed = parse_tlauncher_metadata(
+            r#"{"id":"forge-old","inheritsFrom":1.6.3,"mainClass":"net.minecraft.launchwrapper.Launch"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed["inheritsFrom"], "1.6.3");
+    }
+
+    #[test]
+    fn does_not_rewrite_unrelated_invalid_json_values() {
+        assert!(parse_tlauncher_metadata(r#"{"value":1.2.3}"#).is_err());
+    }
+
+    #[test]
+    fn merges_loader_legacy_arguments_without_duplicating_vanilla_arguments() {
+        let vanilla_arguments = "--username ${auth_player_name} --version ${version_name} --gameDir ${game_directory} --versionType ${version_type}";
+        let mut loader = json!({
+            "id":"forge-loader-test",
+            "type":"release",
+            "inheritsFrom":"1.12.2",
+            "mainClass":"net.minecraft.launchwrapper.Launch",
+            "libraries":[{"name":"net.minecraftforge:forge:1.12.2-14.23.5.2859"}],
+            "minecraftArguments":"--username ${auth_player_name} --version ${version_name} --gameDir ${game_directory} --versionType Forge --tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker"
+        });
+        let base = json!({
+            "id":"1.12.2",
+            "type":"release",
+            "mainClass":"net.minecraft.client.main.Main",
+            "downloads":{"client":{"url":"https://example.test/client.jar","sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":12}},
+            "assetIndex":{"id":"test-index","url":"https://example.test/index.json","sha1":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":20},
+            "assets":"1.12",
+            "libraries":[{"name":"net.sf.jopt-simple:jopt-simple:4.6"}],
+            "minecraftArguments":vanilla_arguments
+        });
+
+        merge_version_metadata(&mut loader, base, "forge-pack", "1.12.2").unwrap();
+
+        let game_arguments = argument_values(&loader["arguments"], "game");
+        assert!(game_arguments.windows(2).any(|pair| {
+            pair == [
+                "--tweakClass",
+                "net.minecraftforge.fml.common.launcher.FMLTweaker",
+            ]
+        }));
+        assert!(game_arguments
+            .windows(2)
+            .any(|pair| pair == ["--versionType", "Forge"]));
+        assert_eq!(
+            game_arguments
+                .iter()
+                .filter(|argument| argument.as_str() == "--username")
+                .count(),
+            1
+        );
+        assert!(loader.get("minecraftArguments").is_none());
+    }
+
+    #[test]
+    fn merges_structured_and_legacy_loader_arguments_together() {
+        let mut loader = json!({
+            "mainClass":"net.minecraft.launchwrapper.Launch",
+            "arguments":{"game":[{"values":["--tweakClass","org.example.StructuredTweaker"]}]},
+            "minecraftArguments":"--tweakClass org.example.LegacyTweaker"
+        });
+        let base = json!({
+            "mainClass":"net.minecraft.client.main.Main",
+            "downloads":{"client":{"url":"https://example.test/client.jar"}},
+            "minecraftArguments":"--username Alex"
+        });
+
+        merge_version_metadata(&mut loader, base, "mixed-loader-pack", "1.12.2").unwrap();
+
+        let game_arguments = argument_values(&loader["arguments"], "game");
+        assert!(game_arguments
+            .windows(2)
+            .any(|pair| { pair == ["--tweakClass", "org.example.StructuredTweaker"] }));
+        assert!(game_arguments
+            .windows(2)
+            .any(|pair| { pair == ["--tweakClass", "org.example.LegacyTweaker"] }));
+    }
+
+    #[test]
     fn vanilla_argument_arrays_are_normalized_for_launcher_parsing() {
         let mut metadata = json!({
             "arguments": {
@@ -5646,6 +4650,70 @@ mod tests {
     }
 
     #[test]
+    fn disk_space_estimate_reserves_the_download_cap_for_unknown_sizes() {
+        let mut jobs = vec![DownloadJob {
+            url: "file://size-unavailable".to_owned(),
+            destination: PathBuf::from("missing-file.bin"),
+            sha1: None,
+            size: None,
+            detail: "unknown".to_owned(),
+            native_excludes: None,
+        }];
+
+        let estimate = estimate_download_space(&mut jobs, 0).unwrap();
+
+        assert_eq!(estimate.known_download_bytes, 0);
+        assert_eq!(estimate.unknown_size_files, 1);
+        assert_eq!(
+            estimate.required_space_bytes,
+            MAX_DOWNLOAD_BYTES + DISK_SPACE_SAFETY_MARGIN
+        );
+    }
+
+    #[test]
+    fn disk_space_estimate_skips_a_verified_cached_dependency() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("prplauncher-space-test-{stamp}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let cached = directory.join("verified.bin");
+        std::fs::write(&cached, b"verified").unwrap();
+        let sha1 = format_sha1(Sha1::digest(b"verified").as_slice());
+        let mut jobs = vec![DownloadJob {
+            url: "file://cached".to_owned(),
+            destination: cached,
+            sha1: Some(sha1),
+            size: Some(8),
+            detail: "cached".to_owned(),
+            native_excludes: None,
+        }];
+
+        let estimate = estimate_download_space(&mut jobs, 0).unwrap();
+
+        assert_eq!(estimate, DiskSpaceEstimate::default());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn disk_space_preflight_refuses_insufficient_space_and_discloses_unknown_sizes() {
+        let error = ensure_available_space(64, 128, 2).unwrap_err();
+        assert!(error.contains("2"));
+        assert!(ensure_available_space(128, 128, 2).is_ok());
+    }
+
+    #[test]
+    fn disk_space_requirement_adds_known_unknown_and_extraction_reserves() {
+        let required = calculate_required_space(100, 2, 300).unwrap();
+        assert_eq!(
+            required,
+            100 + 2 * MAX_DOWNLOAD_BYTES + 300 + DISK_SPACE_SAFETY_MARGIN
+        );
+        assert!(calculate_required_space(u64::MAX, 1, 0).is_err());
+    }
+
+    #[test]
     fn repair_estimate_counts_only_unverified_missing_files() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5660,6 +4728,8 @@ mod tests {
             version_id: "test".to_owned(),
             missing_files: 0,
             download_bytes: 0,
+            unknown_size_files: 0,
+            required_space_bytes: 0,
             files: Vec::new(),
             native_extractions: Vec::new(),
             natives_dir: directory.join("natives"),

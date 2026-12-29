@@ -1965,7 +1965,7 @@ impl LauncherApp {
                                     with_white_input(ui, |ui| {
                                         ui.add(egui::DragValue::new(&mut draft.width).range(320..=7680));
                                     });
-                                    ui.label("├Ч");
+                                    ui.label("×");
                                     with_white_input(ui, |ui| {
                                         ui.add(egui::DragValue::new(&mut draft.height).range(240..=4320));
                                     });
@@ -2340,7 +2340,7 @@ impl LauncherApp {
                                 if let Some(progress) = &self.install_progress {
                                     ui.separator();
                                     ui.label(format!(
-                                        "{} ┬╖ {}/{}",
+                                        "{} · {}/{}",
                                         progress.stage, progress.completed, progress.total
                                     ));
                                     ui.add(

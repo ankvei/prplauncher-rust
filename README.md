@@ -96,3 +96,7 @@ Translations live in `src/lang/*.json` (`ru.json` and `en.json` currently) and a
 - Skins are shown as a 2D front preview and managed on <https://ely.by/skins> in the browser; uploading skins/capes inside the launcher is not implemented.
 
 PRP Launcher is not affiliated with Mojang, Microsoft, TLauncher, or ely.by.
+
+## Code Signing
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).

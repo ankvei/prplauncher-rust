@@ -54,6 +54,7 @@ pub struct CreateSpec {
     pub loader_version: LoaderVersion,
     pub use_launcher_memory: bool,
     pub memory_mb: u32,
+    pub tl_skin_cape: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -345,11 +346,7 @@ fn fetch_vanilla_metadata(game_version: &GameVersion, pack_name: &str) -> Result
         t("meta.stage.official_metadata"),
         &mut no_progress,
     )?;
-    verify_sha1(
-        &bytes,
-        expected_hash,
-        t("meta.label.official_metadata"),
-    )?;
+    verify_sha1(&bytes, expected_hash, t("meta.label.official_metadata"))?;
     let mut metadata: Value = serde_json::from_slice(&bytes)
         .map_err(|error| tf!("meta.error.invalid_json", error = error))?;
     normalize_metadata_arguments(&mut metadata);
@@ -446,6 +443,742 @@ where
             Err(error)
         }
     }
+}
+
+const TL_SKIN_CAPE_MOD_ID: u64 = 10_000_020;
+const TL_SKIN_CAPE_MOD_UUID: &str = "cd3ef9ea-62dd-11e6-b39e-002590a1379b";
+const TLAUNCHER_LIBRARIES_INDEX: &str =
+    "https://repo.tlauncher.org/update/downloads/libraries/org/tlauncher/authlib/libraries-1.7.json";
+const VANILLA_SKIN_MARKER: &str = "prplauncherVanillaSkinCape";
+
+fn find_vanilla_skin_descriptor(game_version: &str) -> Result<Value, String> {
+    let catalog: Value = get_json(TLAUNCHER_LIBRARIES_INDEX)?;
+    catalog
+        .get("libraries")
+        .and_then(Value::as_array)
+        .and_then(|libraries| {
+            libraries.iter().find(|library| {
+                library
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with("org.tlauncher:tl_skin_cape_"))
+                    && library
+                        .get("supports")
+                        .and_then(Value::as_array)
+                        .is_some_and(|versions| {
+                            versions
+                                .iter()
+                                .any(|version| version.as_str() == Some(game_version))
+                        })
+                    && library
+                        .get("accountTypes")
+                        .and_then(Value::as_array)
+                        .is_some_and(|types| {
+                            types.iter().any(|kind| kind.as_str() == Some("TLAUNCHER"))
+                        })
+            })
+        })
+        .cloned()
+        .ok_or_else(|| t("install.error.skin_mod_unavailable").to_owned())
+}
+
+fn vanilla_skin_library_entries(descriptor: &Value) -> Result<Vec<Value>, String> {
+    let mut entries = Vec::new();
+    let mut add_entry = |source: &Value| -> Result<(), String> {
+        let name = source
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let artifact = source
+            .get("artifact")
+            .cloned()
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        entries.push(json!({
+            "name": name,
+            "downloads": {"artifact": artifact}
+        }));
+        Ok(())
+    };
+    add_entry(descriptor)?;
+    if let Some(requires) = descriptor.get("requires").and_then(Value::as_array) {
+        for required in requires {
+            add_entry(required)?;
+        }
+    }
+    let mut names = HashSet::new();
+    entries.retain(|entry| {
+        entry
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| names.insert(name.to_owned()))
+    });
+    Ok(entries)
+}
+
+fn download_vanilla_skin_libraries(version_dir: &Path, entries: &[Value]) -> Result<(), String> {
+    let minecraft_dir = version_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let libraries_dir = minecraft_dir.join("libraries");
+    let mut downloads = Vec::new();
+    let mut required_bytes = 0u64;
+    for library in entries {
+        let download: DownloadInfo = serde_json::from_value(
+            library
+                .get("downloads")
+                .and_then(|downloads| downloads.get("artifact"))
+                .cloned()
+                .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?,
+        )
+        .map_err(|error| tf!("install.error.skin_mod_invalid_metadata", error = error))?;
+        let sha1 = download
+            .sha1
+            .as_deref()
+            .filter(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let size = download
+            .size
+            .filter(|size| *size > 0 && *size <= MAX_DOWNLOAD_BYTES)
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let url = require_https_url(&download.url)?;
+        if !url.starts_with("https://cdn-res.tlauncher.org/libraries/") {
+            return Err(t("install.error.skin_mod_invalid_metadata").to_owned());
+        }
+        let destination = libraries_dir.join(library_relative_path(library, &download)?);
+        if !file_matches_download(&destination, sha1, Some(size)) {
+            required_bytes = required_bytes.saturating_add(size);
+        }
+        downloads.push((url, destination, sha1.to_owned(), size));
+    }
+    check_available_disk_space(minecraft_dir, required_bytes)?;
+    let mut no_progress = |_| {};
+    let total = downloads.len();
+    for (index, (url, destination, sha1, size)) in downloads.into_iter().enumerate() {
+        download_to_file(
+            &url,
+            &destination,
+            Some(&sha1),
+            Some(size),
+            t("progress.stage.skin_mod"),
+            index,
+            total,
+            &mut no_progress,
+        )?;
+    }
+    Ok(())
+}
+
+fn append_vanilla_skin_arguments(
+    arguments: &mut Value,
+    descriptor_arguments: &Value,
+    kind: &str,
+) -> Result<Vec<Value>, String> {
+    let descriptor_key = kind.to_ascii_uppercase();
+    let additions = descriptor_arguments
+        .get(&descriptor_key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let arguments = arguments
+        .as_object_mut()
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let target = arguments
+        .entry(kind.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let mut appended = Vec::new();
+    for addition in additions {
+        if !target.contains(addition) {
+            target.push(addition.clone());
+            appended.push(addition.clone());
+        }
+    }
+    Ok(appended)
+}
+
+fn apply_vanilla_skin_descriptor(
+    version: &mut Value,
+    additional: &mut Value,
+    descriptor: &Value,
+) -> Result<(), String> {
+    let main_class = descriptor
+        .get("mainClass")
+        .and_then(Value::as_str)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let original_marker = additional.get(VANILLA_SKIN_MARKER).cloned();
+    let original_main_class = original_marker
+        .as_ref()
+        .and_then(|marker| marker.get("originalMainClass"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            version
+                .get("mainClass")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let mut added_libraries = original_marker
+        .as_ref()
+        .and_then(|marker| marker.get("addedLibraries"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut added_game_arguments = original_marker
+        .as_ref()
+        .and_then(|marker| marker.get("addedGameArguments"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut added_jvm_arguments = original_marker
+        .as_ref()
+        .and_then(|marker| marker.get("addedJvmArguments"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let libraries = version
+        .get_mut("libraries")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| t("install.error.no_libraries_list").to_owned())?;
+    for library in vanilla_skin_library_entries(descriptor)? {
+        let name = library
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let exists = libraries
+            .iter()
+            .any(|existing| existing.get("name").and_then(Value::as_str) == Some(&name));
+        if !exists {
+            libraries.push(library);
+            let name = Value::String(name);
+            if !added_libraries.contains(&name) {
+                added_libraries.push(name);
+            }
+        }
+    }
+
+    let mut arguments = version
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({"game": [], "jvm": []}));
+    let descriptor_arguments = descriptor
+        .get("arguments")
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    for addition in append_vanilla_skin_arguments(&mut arguments, descriptor_arguments, "game")? {
+        if !added_game_arguments.contains(&addition) {
+            added_game_arguments.push(addition);
+        }
+    }
+    for addition in append_vanilla_skin_arguments(&mut arguments, descriptor_arguments, "jvm")? {
+        if !added_jvm_arguments.contains(&addition) {
+            added_jvm_arguments.push(addition);
+        }
+    }
+    version["arguments"] = arguments;
+    version["mainClass"] = Value::String(main_class.to_owned());
+    additional[VANILLA_SKIN_MARKER] = json!({
+        "originalMainClass": original_main_class,
+        "addedLibraries": added_libraries,
+        "addedGameArguments": added_game_arguments,
+        "addedJvmArguments": added_jvm_arguments
+    });
+    additional["activateSkinCapeForUserVersion"] = Value::Bool(true);
+    additional["skinVersion"] = Value::Bool(false);
+    Ok(())
+}
+
+fn remove_vanilla_skin_descriptor(
+    version: &mut Value,
+    additional: &mut Value,
+) -> Result<(), String> {
+    let Some(marker) = additional.get(VANILLA_SKIN_MARKER).cloned() else {
+        additional["activateSkinCapeForUserVersion"] = Value::Bool(false);
+        additional["skinVersion"] = Value::Bool(false);
+        return Ok(());
+    };
+    let original_main_class = marker
+        .get("originalMainClass")
+        .and_then(Value::as_str)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let library_names = marker
+        .get("addedLibraries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(libraries) = version.get_mut("libraries").and_then(Value::as_array_mut) {
+        libraries.retain(|library| {
+            let Some(name) = library.get("name").and_then(Value::as_str) else {
+                return true;
+            };
+            !library_names
+                .iter()
+                .any(|saved| saved.as_str() == Some(name))
+        });
+    }
+    let remove_arguments = |version: &mut Value, key: &str, marker_key: &str| {
+        let Some(arguments) = version
+            .get_mut("arguments")
+            .and_then(Value::as_object_mut)
+            .and_then(|arguments| arguments.get_mut(key))
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        let removals = marker
+            .get(marker_key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        arguments.retain(|argument| !removals.contains(argument));
+    };
+    remove_arguments(version, "game", "addedGameArguments");
+    remove_arguments(version, "jvm", "addedJvmArguments");
+    version["mainClass"] = Value::String(original_main_class.to_owned());
+    if let Some(object) = additional.as_object_mut() {
+        object.remove(VANILLA_SKIN_MARKER);
+    }
+    additional["activateSkinCapeForUserVersion"] = Value::Bool(false);
+    additional["skinVersion"] = Value::Bool(false);
+    Ok(())
+}
+
+pub fn vanilla_tl_skin_cape_needs_setup(minecraft_dir: &Path, version_id: &str) -> bool {
+    if validate_pack_name(version_id).is_err() {
+        return false;
+    }
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let additional: Value = match read_json_file(&version_dir.join("TLauncherAdditional.json")) {
+        Ok(additional) => additional,
+        Err(_) => return false,
+    };
+    let pack_version = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("version"));
+    let is_vanilla = pack_version
+        .and_then(|version| version.get("minecraftVersionTypes"))
+        .and_then(Value::as_array)
+        .and_then(|types| types.first())
+        .and_then(|loader| loader.get("id"))
+        .and_then(Value::as_u64)
+        == Some(0);
+    if !is_vanilla {
+        return false;
+    }
+    !vanilla_skin_is_configured(&version_dir, &additional)
+}
+
+fn vanilla_skin_is_configured(version_dir: &Path, additional: &Value) -> bool {
+    if additional
+        .get("activateSkinCapeForUserVersion")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return false;
+    }
+    let Some(marker) = additional.get(VANILLA_SKIN_MARKER) else {
+        return false;
+    };
+    let Some(version_id) = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("name"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let Ok(version) = read_json_file::<Value>(&version_dir.join(format!("{version_id}.json")))
+    else {
+        return false;
+    };
+    if version.get("mainClass").and_then(Value::as_str)
+        != Some("net.minecraft.launchwrapper.Launch")
+    {
+        return false;
+    }
+    let has_tweaker = version
+        .get("arguments")
+        .and_then(|arguments| arguments.get("game"))
+        .and_then(Value::as_array)
+        .is_some_and(|arguments| {
+            arguments.iter().any(|argument| {
+                argument
+                    .get("values")
+                    .map(|values| match values {
+                        Value::String(value) => value == "org.tlauncher.tweaker.Tweaker",
+                        Value::Array(values) => values
+                            .iter()
+                            .any(|value| value.as_str() == Some("org.tlauncher.tweaker.Tweaker")),
+                        _ => false,
+                    })
+                    .unwrap_or(false)
+            })
+        });
+    if !has_tweaker {
+        return false;
+    }
+    let Some(added_libraries) = marker
+        .get("addedLibraries")
+        .and_then(Value::as_array)
+        .filter(|libraries| !libraries.is_empty())
+    else {
+        return false;
+    };
+    let Some(libraries) = version.get("libraries").and_then(Value::as_array) else {
+        return false;
+    };
+    let minecraft_dir = version_dir.parent().and_then(Path::parent);
+    let Some(minecraft_dir) = minecraft_dir else {
+        return false;
+    };
+    added_libraries.iter().all(|required| {
+        let Some(required_name) = required.as_str() else {
+            return false;
+        };
+        libraries.iter().any(|library| {
+            if library.get("name").and_then(Value::as_str) != Some(required_name) {
+                return false;
+            }
+            let Some(path) = library
+                .get("downloads")
+                .and_then(|downloads| downloads.get("artifact"))
+                .and_then(|artifact| artifact.get("path"))
+                .and_then(Value::as_str)
+            else {
+                return false;
+            };
+            let relative = Path::new(path);
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                return false;
+            }
+            minecraft_dir.join("libraries").join(relative).is_file()
+        })
+    })
+}
+
+pub fn has_tl_skin_cape_support(minecraft_dir: &Path, version_id: &str) -> bool {
+    if validate_pack_name(version_id).is_err() {
+        return false;
+    }
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let Ok(additional) = read_json_file::<Value>(&version_dir.join("TLauncherAdditional.json"))
+    else {
+        return false;
+    };
+    let Some(pack_version) = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("version"))
+    else {
+        return false;
+    };
+    let loader_id = pack_version
+        .get("minecraftVersionTypes")
+        .and_then(Value::as_array)
+        .and_then(|loaders| loaders.first())
+        .and_then(|loader| loader.get("id"))
+        .and_then(Value::as_u64);
+    if loader_id == Some(0) {
+        return vanilla_skin_is_configured(&version_dir, &additional);
+    }
+    if additional.get("skinVersion").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    pack_version
+        .get("mods")
+        .and_then(Value::as_array)
+        .is_some_and(|mods| {
+            mods.iter().any(|entry| {
+                is_tl_skin_cape_entry(entry)
+                    && tl_skin_mod_file_path(entry)
+                        .is_some_and(|relative| version_dir.join(relative).is_file())
+            })
+        })
+}
+
+pub fn set_tl_skin_cape(
+    minecraft_dir: &Path,
+    version_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    validate_pack_name(version_id)?;
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    if !version_dir.is_dir() {
+        return Err(tf!(
+            "launcher.error.pack_folder_not_found",
+            path = version_dir.display()
+        ));
+    }
+    set_tl_skin_cape_in_pack_dir(&version_dir, enabled)
+}
+
+fn set_tl_skin_cape_in_pack_dir(version_dir: &Path, enabled: bool) -> Result<(), String> {
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let mut additional: Value = read_json_file(&additional_path)?;
+    let original_additional = additional.clone();
+    let pack_version = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("version"))
+        .ok_or_else(|| t("repair.error.no_loader_version_metadata").to_owned())?;
+    let game_version_id = pack_version
+        .get("gameVersionDTO")
+        .and_then(|version| version.get("id"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| t("repair.error.no_game_version").to_owned())?;
+    let loader_type_id = pack_version
+        .get("minecraftVersionTypes")
+        .and_then(Value::as_array)
+        .and_then(|types| types.first())
+        .and_then(|loader| loader.get("id"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| t("repair.error.no_loader_type").to_owned())?;
+    let old_entries: Vec<Value> = pack_version
+        .get("mods")
+        .and_then(Value::as_array)
+        .map(|mods| {
+            mods.iter()
+                .filter(|entry| is_tl_skin_cape_entry(entry))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if loader_type_id == 0 {
+        return set_vanilla_skin_cape(version_dir, &additional_path, &mut additional, enabled);
+    }
+    additional["activateSkinCapeForUserVersion"] = Value::Bool(false);
+
+    if enabled {
+        let entity: Value = get_json(&format!(
+            "{MPS_API}client/gameentities/{TL_SKIN_CAPE_MOD_ID}/installing?gameversion={game_version_id}&minecraftVersionType={loader_type_id}&type=MOD"
+        ))?;
+        if entity.get("id").and_then(Value::as_u64) != Some(TL_SKIN_CAPE_MOD_ID) {
+            return Err(t("install.error.skin_mod_invalid_metadata").to_owned());
+        }
+        let mod_version = entity
+            .get("version")
+            .ok_or_else(|| t("install.error.skin_mod_unavailable").to_owned())?;
+        let compatible_game = mod_version
+            .get("gameVersionsDTO")
+            .and_then(Value::as_array)
+            .is_some_and(|versions| {
+                versions.iter().any(|version| {
+                    version.get("id").and_then(Value::as_u64) == Some(game_version_id)
+                })
+            });
+        let compatible_loader = mod_version
+            .get("minecraftVersionTypes")
+            .and_then(Value::as_array)
+            .is_some_and(|loaders| {
+                loaders
+                    .iter()
+                    .any(|loader| loader.get("id").and_then(Value::as_u64) == Some(loader_type_id))
+            });
+        if !compatible_game || !compatible_loader {
+            return Err(t("install.error.skin_mod_unavailable").to_owned());
+        }
+        let metadata = mod_version
+            .get("metadata")
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let relative_mod_path = metadata
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let mod_path = safe_tl_skin_mod_path(relative_mod_path)?;
+        let sha1 = metadata
+            .get("sha1")
+            .and_then(Value::as_str)
+            .filter(|hash| hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let size = metadata
+            .get("size")
+            .and_then(Value::as_u64)
+            .filter(|size| *size > 0 && *size <= MAX_DOWNLOAD_BYTES)
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        let relative_url = metadata
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("/mods/"))
+            .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+        safe_tl_skin_mod_path(relative_url.trim_start_matches('/'))?;
+        let url = format!("https://tlmods.org/files{relative_url}");
+        let destination = version_dir.join(&mod_path);
+        let mut no_progress = |_| {};
+        download_to_file(
+            &url,
+            &destination,
+            Some(sha1),
+            Some(size),
+            t("progress.stage.skin_mod"),
+            0,
+            1,
+            &mut no_progress,
+        )?;
+
+        let mut mod_entry = entity;
+        if let Some(object) = mod_entry.as_object_mut() {
+            object.insert(
+                "stateGameElement".to_owned(),
+                Value::String("active".to_owned()),
+            );
+            object.insert("userInstall".to_owned(), Value::Bool(false));
+            object.insert("populateStatus".to_owned(), Value::Bool(false));
+        }
+        replace_tl_skin_cape_entry(&mut additional, Some(mod_entry))?;
+        additional["skinVersion"] = Value::Bool(true);
+        crate::launcher::write_json_atomically(&additional_path, &additional)?;
+        for entry in old_entries {
+            if let Some(old_path) = tl_skin_mod_file_path(&entry) {
+                let old_file = version_dir.join(old_path);
+                if old_file != destination && old_file.is_file() {
+                    if let Err(error) = std::fs::remove_file(&old_file) {
+                        let _ = crate::launcher::write_json_atomically(
+                            &additional_path,
+                            &original_additional,
+                        );
+                        let _ = std::fs::remove_file(&destination);
+                        return Err(tf!(
+                            "install.error.skin_mod_remove",
+                            path = old_file.display(),
+                            error = error
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    } else {
+        replace_tl_skin_cape_entry(&mut additional, None)?;
+        additional["skinVersion"] = Value::Bool(false);
+        crate::launcher::write_json_atomically(&additional_path, &additional)?;
+        for entry in old_entries {
+            if let Some(old_path) = tl_skin_mod_file_path(&entry) {
+                let old_file = version_dir.join(old_path);
+                if old_file.is_file() {
+                    if let Err(error) = std::fs::remove_file(&old_file) {
+                        let _ = crate::launcher::write_json_atomically(
+                            &additional_path,
+                            &original_additional,
+                        );
+                        return Err(tf!(
+                            "install.error.skin_mod_remove",
+                            path = old_file.display(),
+                            error = error
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn set_vanilla_skin_cape(
+    version_dir: &Path,
+    additional_path: &Path,
+    additional: &mut Value,
+    enabled: bool,
+) -> Result<(), String> {
+    let version_id = additional
+        .get("modpack")
+        .and_then(|modpack| modpack.get("name"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    let version_path = version_dir.join(format!("{version_id}.json"));
+    let original_version_bytes = std::fs::read(&version_path).map_err(|error| {
+        tf!(
+            "file.error.read",
+            path = version_path.display(),
+            error = error
+        )
+    })?;
+    let mut version: Value = serde_json::from_slice(&original_version_bytes).map_err(|error| {
+        tf!(
+            "file.error.invalid_json",
+            path = version_path.display(),
+            error = error
+        )
+    })?;
+
+    if enabled {
+        let game_version = additional
+            .get("modpack")
+            .and_then(|modpack| modpack.get("version"))
+            .and_then(|version| version.get("gameVersionDTO"))
+            .and_then(|game| game.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| t("repair.error.no_game_version").to_owned())?;
+        let descriptor = find_vanilla_skin_descriptor(game_version)?;
+        let libraries = vanilla_skin_library_entries(&descriptor)?;
+        download_vanilla_skin_libraries(version_dir, &libraries)?;
+        apply_vanilla_skin_descriptor(&mut version, additional, &descriptor)?;
+    } else {
+        remove_vanilla_skin_descriptor(&mut version, additional)?;
+    }
+
+    crate::launcher::write_json_atomically(&version_path, &version)?;
+    if let Err(error) = crate::launcher::write_json_atomically(additional_path, additional) {
+        let _ = std::fs::write(&version_path, original_version_bytes);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn replace_tl_skin_cape_entry(
+    additional: &mut Value,
+    replacement: Option<Value>,
+) -> Result<(), String> {
+    let version = additional
+        .get_mut("modpack")
+        .and_then(|modpack| modpack.get_mut("version"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| t("repair.error.no_loader_version_metadata").to_owned())?;
+    let mods = version
+        .entry("mods")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| t("install.error.skin_mod_invalid_metadata").to_owned())?;
+    mods.retain(|entry| !is_tl_skin_cape_entry(entry));
+    if let Some(entry) = replacement {
+        mods.push(entry);
+    }
+    Ok(())
+}
+
+fn is_tl_skin_cape_entry(entry: &Value) -> bool {
+    entry.get("id").and_then(Value::as_u64) == Some(TL_SKIN_CAPE_MOD_ID)
+        || entry.get("uuid").and_then(Value::as_str) == Some(TL_SKIN_CAPE_MOD_UUID)
+}
+
+fn safe_tl_skin_mod_path(value: &str) -> Result<PathBuf, String> {
+    let path = Path::new(value);
+    if value.contains('\\')
+        || value.contains(':')
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        || path.components().next() != Some(Component::Normal(std::ffi::OsStr::new("mods")))
+    {
+        return Err(t("install.error.skin_mod_invalid_metadata").to_owned());
+    }
+    Ok(path.to_owned())
+}
+
+fn tl_skin_mod_file_path(entry: &Value) -> Option<PathBuf> {
+    let path = entry
+        .get("version")?
+        .get("metadata")?
+        .get("path")?
+        .as_str()?;
+    let path = safe_tl_skin_mod_path(path).ok()?;
+    path.file_name()?
+        .to_string_lossy()
+        .starts_with("tl_skin_cape_")
+        .then_some(path)
 }
 
 pub fn inspect_profile_repair(
@@ -656,6 +1389,11 @@ fn repair_spec_from_additional(version_id: &str, additional: &Value) -> Result<C
         },
         use_launcher_memory: modpack.get("modpackMemory").and_then(Value::as_bool) != Some(true),
         memory_mb,
+        tl_skin_cape: additional.get("skinVersion").and_then(Value::as_bool) == Some(true)
+            || additional
+                .get("activateSkinCapeForUserVersion")
+                .and_then(Value::as_bool)
+                == Some(true),
     })
 }
 
@@ -906,12 +1644,7 @@ fn plan_repair_runtime(
         match entry.kind.as_str() {
             "directory" => continue,
             "file" => {}
-            other => {
-                return Err(tf!(
-                    "repair.error.runtime_unsupported_entry",
-                    entry = other
-                ))
-            }
+            other => return Err(tf!("repair.error.runtime_unsupported_entry", entry = other)),
         }
         let relative_path = safe_runtime_relative_path(&relative)?;
         let mut download = entry
@@ -950,7 +1683,10 @@ fn plan_repair_runtime(
         }
     }
     if !found_java {
-        return Err(tf!("repair.error.runtime_no_java_exe", component = component));
+        return Err(tf!(
+            "repair.error.runtime_no_java_exe",
+            component = component
+        ));
     }
     Ok(())
 }
@@ -1055,7 +1791,10 @@ fn resolve_download_integrity(download: &mut DownloadInfo) -> Result<(), String>
         }
     }
     if download.size.is_some_and(|size| size > MAX_DOWNLOAD_BYTES) {
-        return Err(tf!("download.error.too_large_dependency", url = download.url));
+        return Err(tf!(
+            "download.error.too_large_dependency",
+            url = download.url
+        ));
     }
     Ok(())
 }
@@ -1292,6 +2031,9 @@ where
     write_json_atomically(&metadata_path, &loader_metadata)?;
     write_tlauncher_additional(stage_dir, spec, additional_files.as_ref())?;
     write_basic_modpack_files(stage_dir)?;
+    if spec.tl_skin_cape {
+        set_tl_skin_cape_in_pack_dir(stage_dir, true)?;
+    }
     notify(
         progress,
         t("progress.stage.final_checks"),
@@ -1433,7 +2175,8 @@ fn parse_classifier_download(library: &Value, classifier: &str) -> Result<Downlo
         .and_then(|downloads| downloads.get("classifiers"))
         .and_then(|classifiers| classifiers.get(classifier))
         .cloned();
-    parse_download_info(selected).ok_or_else(|| t("library.error.no_classifier_download").to_owned())
+    parse_download_info(selected)
+        .ok_or_else(|| t("library.error.no_classifier_download").to_owned())
 }
 
 fn fallback_library_download(
@@ -1481,10 +2224,7 @@ fn library_relative_path(library: &Value, download: &DownloadInfo) -> Result<Pat
                 .components()
                 .any(|component| !matches!(component, Component::Normal(_)))
         {
-            return Err(tf!(
-                "library.error.unsafe_path",
-                path = path.display()
-            ));
+            return Err(tf!("library.error.unsafe_path", path = path.display()));
         }
         return Ok(path.strip_prefix("libraries").unwrap_or(path).to_owned());
     }
@@ -1668,7 +2408,7 @@ fn take_tlauncher_additional_files(metadata: &mut Value) -> Option<Value> {
 fn tlauncher_additional_value(spec: &CreateSpec, additional_files: Option<&Value>) -> Value {
     let id = -(unique_suffix().parse::<i64>().unwrap_or(1).abs().max(1));
     let mut additional = json!({
-        "activateSkinCapeForUserVersion": false,
+        "activateSkinCapeForUserVersion": spec.tl_skin_cape && spec.loader_type.id == 0,
         "skipHashsumValidation": false,
         "tlauncherVersion": 0,
         "modpack": {
@@ -1726,8 +2466,13 @@ fn write_basic_modpack_files(stage_dir: &Path) -> Result<(), String> {
         "logs",
         "screenshots",
     ] {
-        fs::create_dir_all(stage_dir.join(folder))
-            .map_err(|error| tf!("install.error.create_pack_folder", folder = folder, error = error))?;
+        fs::create_dir_all(stage_dir.join(folder)).map_err(|error| {
+            tf!(
+                "install.error.create_pack_folder",
+                folder = folder,
+                error = error
+            )
+        })?;
     }
     Ok(())
 }
@@ -1838,7 +2583,11 @@ where
             }
         }
         if let Some(error) = first_error {
-            Err(tf!("download.error.stage_failed", stage = stage, error = error))
+            Err(tf!(
+                "download.error.stage_failed",
+                stage = stage,
+                error = error
+            ))
         } else if completed != total {
             Err(tf!(
                 "download.error.workers_stopped",
@@ -2067,8 +2816,13 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
 fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = fs::read(path)
         .map_err(|error| tf!("file.error.read", path = path.display(), error = error))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| tf!("file.error.invalid_json", path = path.display(), error = error))
+    serde_json::from_slice(&bytes).map_err(|error| {
+        tf!(
+            "file.error.invalid_json",
+            path = path.display(),
+            error = error
+        )
+    })
 }
 
 fn verify_sha1(bytes: &[u8], expected: &str, label: &str) -> Result<(), String> {
@@ -2153,8 +2907,8 @@ fn extract_natives(
             .ok_or_else(|| t("natives.error.no_parent_folder").to_owned())?;
         fs::create_dir_all(parent)
             .map_err(|error| tf!("natives.error.create_folder", error = error))?;
-        let mut file = File::create(&output)
-            .map_err(|error| tf!("natives.error.extract", error = error))?;
+        let mut file =
+            File::create(&output).map_err(|error| tf!("natives.error.extract", error = error))?;
         std::io::copy(&mut entry, &mut file)
             .map_err(|error| tf!("natives.error.extract", error = error))?;
     }
@@ -2233,8 +2987,13 @@ fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
     let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| tf!("file.error.encode_json", error = error))?;
-    fs::write(&temporary, bytes)
-        .map_err(|error| tf!("file.error.write", path = temporary.display(), error = error))?;
+    fs::write(&temporary, bytes).map_err(|error| {
+        tf!(
+            "file.error.write",
+            path = temporary.display(),
+            error = error
+        )
+    })?;
     fs::rename(&temporary, path)
         .map_err(|error| tf!("file.error.finalize", path = path.display(), error = error))
 }
@@ -2287,6 +3046,7 @@ mod tests {
             },
             use_launcher_memory: true,
             memory_mb: 4096,
+            tl_skin_cape: false,
         };
 
         let mut version_metadata = json!({
@@ -2307,6 +3067,197 @@ mod tests {
             additional["additionalFiles"][0]["path"],
             "libraries/example.jar"
         );
+    }
+
+    #[test]
+    fn skin_mod_metadata_replaces_only_the_tlauncher_skin_entry() {
+        let mut additional = json!({
+            "modpack": {
+                "version": {
+                    "mods": [
+                        {"id": 7, "name": "unrelated"},
+                        {"id": TL_SKIN_CAPE_MOD_ID, "name": "old TL skin mod"}
+                    ]
+                }
+            }
+        });
+        replace_tl_skin_cape_entry(
+            &mut additional,
+            Some(json!({"id": TL_SKIN_CAPE_MOD_ID, "name": "TL skin and cape"})),
+        )
+        .unwrap();
+
+        let mods = additional["modpack"]["version"]["mods"].as_array().unwrap();
+        assert_eq!(mods.len(), 2);
+        assert_eq!(mods[0]["id"], 7);
+        assert_eq!(mods[1]["name"], "TL skin and cape");
+    }
+
+    #[test]
+    fn tl_skin_mod_paths_must_stay_inside_mods() {
+        assert_eq!(
+            safe_tl_skin_mod_path("mods/tl_skin_cape_forge.jar").unwrap(),
+            PathBuf::from("mods/tl_skin_cape_forge.jar")
+        );
+        assert!(safe_tl_skin_mod_path("mods/../outside.jar").is_err());
+        assert!(safe_tl_skin_mod_path("mods\\\\outside.jar").is_err());
+        assert!(safe_tl_skin_mod_path("C:/outside.jar").is_err());
+    }
+
+    #[test]
+    fn vanilla_skin_descriptor_is_added_and_removed_without_losing_other_launch_args() {
+        let mut version = json!({
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [],
+            "arguments": {
+                "game": [{"values": ["--username", "${auth_player_name}"]}],
+                "jvm": []
+            }
+        });
+        let mut additional = json!({});
+        let descriptor = json!({
+            "name": "org.tlauncher:tl_skin_cape_26.4.1:1.39",
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "arguments": {
+                "GAME": [{"values": ["--tweakClass", "org.tlauncher.tweaker.Tweaker"]}],
+                "JVM": [{"values": ["--add-exports", "jdk.naming.dns/com.sun.jndi.dns=java.naming"]}]
+            },
+            "artifact": {
+                "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size": 1,
+                "path": "org/tlauncher/tl_skin_cape/test.jar",
+                "url": "http://res.tlauncher.org/unb/libraries/org/tlauncher/tl_skin_cape/test.jar"
+            },
+            "requires": []
+        });
+
+        apply_vanilla_skin_descriptor(&mut version, &mut additional, &descriptor).unwrap();
+        assert_eq!(version["mainClass"], "net.minecraft.launchwrapper.Launch");
+        assert_eq!(version["libraries"].as_array().unwrap().len(), 1);
+        assert_eq!(version["arguments"]["game"].as_array().unwrap().len(), 2);
+        assert!(additional.get(VANILLA_SKIN_MARKER).is_some());
+        assert_eq!(additional["activateSkinCapeForUserVersion"], true);
+
+        remove_vanilla_skin_descriptor(&mut version, &mut additional).unwrap();
+        assert_eq!(version["mainClass"], "net.minecraft.client.main.Main");
+        assert!(version["libraries"].as_array().unwrap().is_empty());
+        assert_eq!(version["arguments"]["game"].as_array().unwrap().len(), 1);
+        assert!(additional.get(VANILLA_SKIN_MARKER).is_none());
+        assert_eq!(additional["activateSkinCapeForUserVersion"], false);
+    }
+
+    #[test]
+    fn vanilla_skin_needs_setup_detects_a_flag_only_profile() {
+        let directory =
+            std::env::temp_dir().join(format!("prplauncher-vanilla-skin-test-{}", unique_suffix()));
+        let version_dir = directory.join("versions").join("vanilla-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("TLauncherAdditional.json"),
+            br#"{"modpack":{"name":"vanilla-test","version":{"minecraftVersionTypes":[{"id":0,"name":"vanilla"}]}},"activateSkinCapeForUserVersion":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            version_dir.join("vanilla-test.json"),
+            br#"{"id":"vanilla-test","mainClass":"net.minecraft.client.main.Main"}"#,
+        )
+        .unwrap();
+        assert!(vanilla_tl_skin_cape_needs_setup(&directory, "vanilla-test"));
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn vanilla_skin_badge_requires_tweaker_libraries_and_real_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "prplauncher-vanilla-badge-test-{}",
+            unique_suffix()
+        ));
+        let version_dir = directory.join("versions").join("vanilla-pack");
+        let library_path = directory
+            .join("libraries")
+            .join("org/tlauncher/tl_skin_cape_26.4.1/1.39/tl_skin_cape_26.4.1-1.39.jar");
+        std::fs::create_dir_all(version_dir.as_path()).unwrap();
+        std::fs::create_dir_all(library_path.parent().unwrap()).unwrap();
+        std::fs::write(&library_path, b"vanilla tl skin").unwrap();
+        let mut additional = json!({
+            "activateSkinCapeForUserVersion": true,
+            "modpack": {"name": "vanilla-pack", "version": {"minecraftVersionTypes": [{"id": 0}]}}
+        });
+        additional[VANILLA_SKIN_MARKER] = json!({
+            "addedLibraries": ["org.tlauncher:tl_skin_cape_26.4.1:1.39"]
+        });
+        write_json_atomically(&version_dir.join("TLauncherAdditional.json"), &additional).unwrap();
+        let version = json!({
+            "id": "vanilla-pack",
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "arguments": {"game": [{"values": ["--tweakClass", "org.tlauncher.tweaker.Tweaker"]}]},
+            "libraries": [{
+                "name": "org.tlauncher:tl_skin_cape_26.4.1:1.39",
+                "downloads": {"artifact": {"path": "org/tlauncher/tl_skin_cape_26.4.1/1.39/tl_skin_cape_26.4.1-1.39.jar"}}
+            }]
+        });
+        write_json_atomically(&version_dir.join("vanilla-pack.json"), &version).unwrap();
+        assert!(has_tl_skin_cape_support(&directory, "vanilla-pack"));
+
+        std::fs::remove_file(library_path).unwrap();
+        assert!(!has_tl_skin_cape_support(&directory, "vanilla-pack"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn skin_badge_requires_metadata_and_the_installed_mod_file() {
+        let directory =
+            std::env::temp_dir().join(format!("prplauncher-skin-badge-test-{}", unique_suffix()));
+        let version_dir = directory.join("versions").join("fabric-pack");
+        let mods_dir = version_dir.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        std::fs::write(mods_dir.join("tl_skin_cape_fabric.jar"), b"mod").unwrap();
+        let additional = json!({
+            "skinVersion": true,
+            "modpack": {
+                "version": {
+                    "minecraftVersionTypes": [{"id": 2, "name": "fabric"}],
+                    "mods": [{
+                        "id": TL_SKIN_CAPE_MOD_ID,
+                        "uuid": TL_SKIN_CAPE_MOD_UUID,
+                        "version": {"metadata": {"path": "mods/tl_skin_cape_fabric.jar"}}
+                    }]
+                }
+            }
+        });
+        write_json_atomically(&version_dir.join("TLauncherAdditional.json"), &additional).unwrap();
+        assert!(has_tl_skin_cape_support(&directory, "fabric-pack"));
+        std::fs::remove_file(mods_dir.join("tl_skin_cape_fabric.jar")).unwrap();
+        assert!(!has_tl_skin_cape_support(&directory, "fabric-pack"));
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn vanilla_skin_choice_uses_the_tlauncher_user_version_flag() {
+        let spec = CreateSpec {
+            name: "vanilla-skin-test".to_owned(),
+            loader_type: LoaderType {
+                id: 0,
+                name: "Vanilla".to_owned(),
+            },
+            game_version: GameVersion {
+                id: 74,
+                name: "26.4.1".to_owned(),
+            },
+            loader_version: LoaderVersion {
+                id: 0,
+                name: "Vanilla".to_owned(),
+                maturity: None,
+            },
+            use_launcher_memory: true,
+            memory_mb: 4096,
+            tl_skin_cape: true,
+        };
+        let additional = tlauncher_additional_value(&spec, None);
+        assert_eq!(additional["activateSkinCapeForUserVersion"], true);
+        assert_eq!(additional["skinVersion"], false);
     }
 
     #[test]

@@ -63,6 +63,7 @@ impl Default for LauncherSettings {
 pub struct PackLaunchSettings {
     pub use_launcher_memory: bool,
     pub memory_mb: u32,
+    pub tl_skin_cape: bool,
 }
 
 impl Default for PackLaunchSettings {
@@ -70,6 +71,7 @@ impl Default for PackLaunchSettings {
         Self {
             use_launcher_memory: true,
             memory_mb: DEFAULT_MEMORY_MB,
+            tl_skin_cape: false,
         }
     }
 }
@@ -257,10 +259,7 @@ pub fn load_settings() -> LauncherSettings {
         .iter()
         .any(|pack| pack.id == settings.selected_modpack)
     {
-        settings.selected_modpack = packs
-            .last()
-            .map(|pack| pack.id.clone())
-            .unwrap_or_default();
+        settings.selected_modpack = packs.last().map(|pack| pack.id.clone()).unwrap_or_default();
     }
     settings
 }
@@ -274,8 +273,7 @@ pub fn save_settings(settings: &LauncherSettings) -> Result<(), String> {
         .map_err(|error| tf!("launcher.error.settings_create_dir", error = error))?;
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|error| tf!("launcher.error.settings_serialize", error = error))?;
-    std::fs::write(&path, bytes)
-        .map_err(|error| tf!("launcher.error.settings_save", error = error))
+    std::fs::write(&path, bytes).map_err(|error| tf!("launcher.error.settings_save", error = error))
 }
 
 fn settings_path() -> PathBuf {
@@ -358,6 +356,11 @@ pub fn load_pack_launch_settings(minecraft_dir: &Path, version_id: &str) -> Pack
     PackLaunchSettings {
         use_launcher_memory,
         memory_mb,
+        tl_skin_cape: value.get("skinVersion").and_then(Value::as_bool) == Some(true)
+            || value
+                .get("activateSkinCapeForUserVersion")
+                .and_then(Value::as_bool)
+                == Some(true),
     }
 }
 
@@ -388,10 +391,13 @@ pub fn save_pack_launch_settings(
     }
     value["modpack"]["modpackMemory"] = Value::Bool(!settings.use_launcher_memory);
     value["modpack"]["memory"] = Value::Number(settings.memory_mb.into());
+    let vanilla = value["modpack"]["version"]["minecraftVersionTypes"][0]["id"].as_u64() == Some(0);
+    value["activateSkinCapeForUserVersion"] = Value::Bool(settings.tl_skin_cape && vanilla);
+    value["skinVersion"] = Value::Bool(settings.tl_skin_cape && !vanilla);
     write_json_atomically(&path, &value)
 }
 
-fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
+pub(crate) fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
         tf!(
             "launcher.error.serialize_json",
@@ -565,12 +571,8 @@ pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreePr
     let parent = local_path
         .parent()
         .ok_or_else(|| t("launcher.error.local_profile_dir").to_owned())?;
-    std::fs::create_dir_all(parent).map_err(|error| {
-        tf!(
-            "launcher.error.local_profile_create_dir",
-            error = error
-        )
-    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| tf!("launcher.error.local_profile_create_dir", error = error))?;
     let profile = LocalPlayerProfile {
         username: nickname.to_owned(),
         uuid: uuid.clone(),
@@ -599,12 +601,8 @@ fn offline_uuid(username: &str) -> String {
 fn read_profiles(minecraft_dir: &Path) -> Result<TlauncherProfiles, String> {
     let path = minecraft_dir.join("TLauncherProfiles.json");
     serde_json::from_slice(
-        &std::fs::read(path).map_err(|error| {
-            tf!(
-                "launcher.error.read_tlauncher_profile",
-                error = error
-            )
-        })?,
+        &std::fs::read(path)
+            .map_err(|error| tf!("launcher.error.read_tlauncher_profile", error = error))?,
     )
     .map_err(|error| tf!("launcher.error.parse_tlauncher_profile", error = error))
 }
@@ -722,14 +720,15 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
         .join("versions")
         .join(&settings.selected_modpack);
     let version_file = version_dir.join(format!("{}.json", settings.selected_modpack));
-    let version: Version = serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
-        tf!(
-            "launch.error.read_version",
-            version = settings.selected_modpack,
-            error = error
-        )
-    })?)
-    .map_err(|error| tf!("launch.error.invalid_version_json", error = error))?;
+    let version: Version =
+        serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
+            tf!(
+                "launch.error.read_version",
+                version = settings.selected_modpack,
+                error = error
+            )
+        })?)
+        .map_err(|error| tf!("launch.error.invalid_version_json", error = error))?;
     if version.id != settings.selected_modpack {
         return Err(t("launch.error.version_id_mismatch").to_owned());
     }
@@ -901,6 +900,187 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
         game_args,
         asset_validation,
     })
+}
+
+pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Result<(), String> {
+    validate_modpack_id(old_id)?;
+    validate_modpack_id(new_id)?;
+    if old_id == new_id {
+        return Ok(());
+    }
+
+    let versions_dir = minecraft_dir
+        .join("versions")
+        .canonicalize()
+        .map_err(|error| tf!("launcher.error.open_versions", error = error))?;
+    let source_path = versions_dir.join(old_id);
+    let source_metadata = std::fs::symlink_metadata(&source_path)
+        .map_err(|error| tf!("launcher.error.pack_folder_missing", error = error))?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        return Err(t("launcher.error.pack_not_directory").to_owned());
+    }
+    let source = source_path
+        .canonicalize()
+        .map_err(|error| tf!("launcher.error.verify_pack_path", error = error))?;
+    if source.parent() != Some(versions_dir.as_path()) {
+        return Err(t("launcher.error.pack_outside_versions").to_owned());
+    }
+    let target = versions_dir.join(new_id);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(tf!("install.error.version_exists", name = new_id));
+    }
+
+    let old_json = source.join(format!("{old_id}.json"));
+    let old_json_metadata = std::fs::symlink_metadata(&old_json)
+        .map_err(|error| tf!("file.error.read", path = old_json.display(), error = error))?;
+    if old_json_metadata.file_type().is_symlink() || !old_json_metadata.is_file() {
+        return Err(tf!(
+            "file.error.read",
+            path = old_json.display(),
+            error = "not a regular file"
+        ));
+    }
+    let old_jar = source.join(format!("{old_id}.jar"));
+    let old_json_bytes = std::fs::read(&old_json)
+        .map_err(|error| tf!("file.error.read", path = old_json.display(), error = error))?;
+    let mut version: Value = serde_json::from_slice(&old_json_bytes).map_err(|error| {
+        tf!(
+            "file.error.invalid_json",
+            path = old_json.display(),
+            error = error
+        )
+    })?;
+    if version.get("id").and_then(Value::as_str) != Some(old_id) {
+        return Err(t("launch.error.version_id_mismatch").to_owned());
+    }
+    let jar_metadata = std::fs::symlink_metadata(&old_jar)
+        .map_err(|error| tf!("file.error.read", path = old_jar.display(), error = error))?;
+    if jar_metadata.file_type().is_symlink() || !jar_metadata.is_file() {
+        return Err(t("launcher.error.pack_not_directory").to_owned());
+    }
+
+    let additional_path = source.join("TLauncherAdditional.json");
+    let additional_bytes = match std::fs::symlink_metadata(&additional_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(tf!(
+                "launcher.error.invalid_pack_settings",
+                error = "not a regular file"
+            ));
+        }
+        Ok(_) => Some(
+            std::fs::read(&additional_path)
+                .map_err(|error| tf!("launcher.error.read_pack_settings", error = error))?,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(tf!("launcher.error.read_pack_settings", error = error)),
+    };
+    let mut additional = additional_bytes
+        .as_ref()
+        .map(|bytes| serde_json::from_slice::<Value>(bytes))
+        .transpose()
+        .map_err(|error| tf!("launcher.error.invalid_pack_settings", error = error))?;
+
+    version["id"] = Value::String(new_id.to_owned());
+    if version.get("jar").and_then(Value::as_str) == Some(old_id) {
+        version["jar"] = Value::String(new_id.to_owned());
+    }
+    if let Some(additional) = additional.as_mut() {
+        if additional
+            .get("modpack")
+            .and_then(|modpack| modpack.get("name"))
+            .and_then(Value::as_str)
+            == Some(old_id)
+        {
+            additional["modpack"]["name"] = Value::String(new_id.to_owned());
+        }
+    }
+
+    let rename_stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary_json = source.join(format!(".{new_id}.rename-{rename_stamp}.json"));
+    let bytes = serde_json::to_vec_pretty(&version)
+        .map_err(|error| tf!("file.error.encode_json", error = error))?;
+    if let Err(error) = std::fs::write(&temporary_json, bytes) {
+        let _ = std::fs::remove_file(&temporary_json);
+        return Err(tf!(
+            "file.error.write",
+            path = temporary_json.display(),
+            error = error
+        ));
+    }
+
+    if let Err(error) = std::fs::rename(&source, &target) {
+        let _ = std::fs::remove_file(&temporary_json);
+        return Err(tf!("install.error.finalize_pack_folder", error = error));
+    }
+
+    let new_json = target.join(format!("{new_id}.json"));
+    let new_jar = target.join(format!("{new_id}.jar"));
+    let old_json_in_target = target.join(format!("{old_id}.json"));
+    let old_jar_in_target = target.join(format!("{old_id}.jar"));
+    let temporary_in_target = target.join(temporary_json.file_name().unwrap_or_default());
+    let result = (|| {
+        std::fs::rename(&old_jar_in_target, &new_jar).map_err(|error| {
+            tf!(
+                "file.error.finalize",
+                path = new_jar.display(),
+                error = error
+            )
+        })?;
+        std::fs::rename(&temporary_in_target, &new_json).map_err(|error| {
+            tf!(
+                "file.error.finalize",
+                path = new_json.display(),
+                error = error
+            )
+        })?;
+        std::fs::remove_file(&old_json_in_target).map_err(|error| {
+            tf!(
+                "file.error.write",
+                path = old_json_in_target.display(),
+                error = error
+            )
+        })?;
+        if let Some(additional) = additional.as_ref() {
+            write_json_atomically(&target.join("TLauncherAdditional.json"), additional)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::write(&old_json_in_target, &old_json_bytes);
+        let _ = std::fs::remove_file(&new_json);
+        let _ = std::fs::rename(&new_jar, &old_jar_in_target);
+        if let (Some(bytes), Some(_)) = (additional_bytes.as_ref(), additional.as_ref()) {
+            let _ = std::fs::write(target.join("TLauncherAdditional.json"), bytes);
+        }
+        let _ = std::fs::remove_file(&temporary_in_target);
+        let _ = std::fs::rename(&target, &source);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_modpack_id(name: &str) -> Result<(), String> {
+    if name.trim() != name
+        || name.is_empty()
+        || name.len() > 48
+        || name.starts_with('.')
+        || name.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+        })
+        || Path::new(name)
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(t("launcher.error.invalid_pack_name").to_owned());
+    }
+    Ok(())
 }
 
 pub fn move_modpack_to_recycle_bin(minecraft_dir: &Path, version_id: &str) -> Result<(), String> {
@@ -1356,6 +1536,58 @@ mod tests {
     }
 
     #[test]
+    fn renaming_modpack_updates_folder_json_jar_and_tlauncher_name() {
+        let directory = temp_directory();
+        let old_dir = directory.join("versions").join("old-pack");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("old-pack.jar"), b"client jar").unwrap();
+        std::fs::write(
+            old_dir.join("old-pack.json"),
+            br#"{"id":"old-pack","type":"modified","jar":"old-pack"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            old_dir.join("TLauncherAdditional.json"),
+            br#"{"modpack":{"name":"old-pack","version":{"mods":[]}},"skinVersion":true,"custom":"preserve"}"#,
+        )
+        .unwrap();
+
+        rename_modpack(&directory, "old-pack", "new-pack").unwrap();
+
+        let new_dir = directory.join("versions").join("new-pack");
+        assert!(!old_dir.exists());
+        assert!(new_dir.join("new-pack.jar").is_file());
+        assert!(!new_dir.join("old-pack.jar").exists());
+        let version: Value =
+            serde_json::from_slice(&std::fs::read(new_dir.join("new-pack.json")).unwrap()).unwrap();
+        assert_eq!(version["id"], "new-pack");
+        assert_eq!(version["jar"], "new-pack");
+        let additional: Value = serde_json::from_slice(
+            &std::fs::read(new_dir.join("TLauncherAdditional.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(additional["modpack"]["name"], "new-pack");
+        assert_eq!(additional["skinVersion"], true);
+        assert_eq!(additional["custom"], "preserve");
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rename_modpack_rejects_invalid_or_existing_target_names() {
+        let directory = temp_directory();
+        let old_dir = directory.join("versions").join("old-pack");
+        let target_dir = directory.join("versions").join("taken");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        assert!(rename_modpack(&directory, "old-pack", "../outside").is_err());
+        assert!(rename_modpack(&directory, "old-pack", "taken").is_err());
+        assert!(old_dir.is_dir());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn recycle_bin_move_rejects_paths_that_could_escape_versions() {
         let root = temp_directory();
         assert!(move_modpack_to_recycle_bin(&root, "../outside").is_err());
@@ -1481,6 +1713,7 @@ mod tests {
         let requested = PackLaunchSettings {
             use_launcher_memory: false,
             memory_mb: 6144,
+            tl_skin_cape: true,
         };
         save_pack_launch_settings(&directory, "modpack-test", &requested).unwrap();
         let loaded = load_pack_launch_settings(&directory, "modpack-test");
@@ -1489,6 +1722,35 @@ mod tests {
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["custom"], "preserve");
         assert_eq!(saved["modpack"]["modpackMemory"], true);
+        assert_eq!(saved["skinVersion"], true);
+        assert!(loaded.tl_skin_cape);
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn vanilla_pack_settings_keep_the_tlauncher_activation_flag() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("vanilla-test");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        let path = version_dir.join("TLauncherAdditional.json");
+        std::fs::write(
+            &path,
+            r#"{"modpack":{"name":"vanilla-test","version":{"minecraftVersionTypes":[{"id":0,"name":"vanilla"}] }},"activateSkinCapeForUserVersion":false,"skinVersion":false}"#,
+        )
+        .unwrap();
+
+        let requested = PackLaunchSettings {
+            use_launcher_memory: true,
+            memory_mb: 4096,
+            tl_skin_cape: true,
+        };
+        save_pack_launch_settings(&directory, "vanilla-test", &requested).unwrap();
+        let loaded = load_pack_launch_settings(&directory, "vanilla-test");
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(loaded.tl_skin_cape);
+        assert_eq!(saved["activateSkinCapeForUserVersion"], true);
+        assert_eq!(saved["skinVersion"], false);
 
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1500,6 +1762,7 @@ mod tests {
         let settings = PackLaunchSettings {
             use_launcher_memory: false,
             memory_mb: 6144,
+            tl_skin_cape: false,
         };
         save_pack_launch_settings(&directory, "", &settings).unwrap();
         save_pack_launch_settings(&directory, "none", &settings).unwrap();

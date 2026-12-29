@@ -69,6 +69,10 @@ enum AppEvent {
         version_id: String,
         result: Result<(), String>,
     },
+    PackSettingsFinished {
+        previous_id: String,
+        result: Result<String, String>,
+    },
     ElyAuthFinished(Result<ElyLoginResult, String>),
     ElyRefreshFinished {
         account_id: String,
@@ -123,6 +127,9 @@ struct IconTextures {
     folder: egui::TextureHandle,
     reload: egui::TextureHandle,
     settings: egui::TextureHandle,
+    modpack: egui::TextureHandle,
+    tlskincape: egui::TextureHandle,
+    ely: egui::TextureHandle,
 }
 
 pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
@@ -139,6 +146,13 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, settings)))),
     )
+}
+
+#[derive(Clone)]
+struct PackSettingsDraft {
+    version_id: String,
+    name: String,
+    launch: PackLaunchSettings,
 }
 
 struct LauncherApp {
@@ -161,7 +175,9 @@ struct LauncherApp {
     clipboard_notice: Option<(String, Instant)>,
     settings_open: bool,
     settings_draft: Option<LauncherSettings>,
-    pack_launch_settings: PackLaunchSettings,
+    pack_settings_open: bool,
+    pack_settings_draft: Option<PackSettingsDraft>,
+    pack_settings_busy: bool,
     directory_edit: String,
     create_open: bool,
     create_name: String,
@@ -176,6 +192,7 @@ struct LauncherApp {
     loader_versions_key: Option<(u64, u64)>,
     create_use_launcher_memory: bool,
     create_memory_mb: u32,
+    create_tl_skin_cape: bool,
     install_busy: bool,
     install_progress: Option<InstallProgress>,
     repair_pending: Option<(versions::ProfileRepairPlan, String, LauncherSettings)>,
@@ -210,10 +227,6 @@ impl LauncherApp {
         let nickname = launcher::load_free_profile(&settings.minecraft_dir)
             .map(|profile| profile.username)
             .unwrap_or_default();
-        let pack_launch_settings = launcher::load_pack_launch_settings(
-            &settings.minecraft_dir,
-            &settings.selected_modpack,
-        );
         let (ely_accounts, ely_load_error) = match ely::load_accounts() {
             Ok(accounts) => (accounts, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -265,6 +278,17 @@ impl LauncherApp {
                     "settings",
                     include_bytes!("icons/settings.png"),
                 ),
+                modpack: load_tinted_icon(
+                    &cc.egui_ctx,
+                    "modpack",
+                    include_bytes!("icons/modpack.png"),
+                ),
+                tlskincape: load_icon(
+                    &cc.egui_ctx,
+                    "tlskincape",
+                    include_bytes!("icons/tlskincape.png"),
+                ),
+                ely: load_icon(&cc.egui_ctx, "ely", include_bytes!("icons/ely.png")),
             },
             sender,
             receiver,
@@ -279,7 +303,9 @@ impl LauncherApp {
             clipboard_notice: None,
             settings_open: false,
             settings_draft: None,
-            pack_launch_settings,
+            pack_settings_open: false,
+            pack_settings_draft: None,
+            pack_settings_busy: false,
             create_open: false,
             create_name: String::new(),
             catalog: None,
@@ -293,6 +319,7 @@ impl LauncherApp {
             loader_versions_key: None,
             create_use_launcher_memory: true,
             create_memory_mb: 4096,
+            create_tl_skin_cape: false,
             install_busy: false,
             install_progress: None,
             repair_pending: None,
@@ -459,10 +486,10 @@ impl LauncherApp {
     }
 
     fn remove_ely_account(&mut self, account: &ElyAccount) {
-        self.ely_accounts.retain(|existing| existing.id != account.id);
+        self.ely_accounts
+            .retain(|existing| existing.id != account.id);
         let mut error = ely::save_accounts(&self.ely_accounts).err();
-        let was_active =
-            self.settings.active_ely_account.as_deref() == Some(account.id.as_str());
+        let was_active = self.settings.active_ely_account.as_deref() == Some(account.id.as_str());
         if was_active {
             self.settings.active_ely_account = None;
             if error.is_none() {
@@ -574,10 +601,6 @@ impl LauncherApp {
                 .map(|pack| pack.id.clone())
                 .unwrap_or_default();
         }
-        self.pack_launch_settings = launcher::load_pack_launch_settings(
-            &self.settings.minecraft_dir,
-            &self.settings.selected_modpack,
-        );
         let _ = launcher::save_settings(&self.settings);
     }
 
@@ -586,17 +609,85 @@ impl LauncherApp {
             return;
         }
         self.settings.selected_modpack = pack_id;
-        self.pack_launch_settings = launcher::load_pack_launch_settings(
-            &self.settings.minecraft_dir,
-            &self.settings.selected_modpack,
-        );
         if let Err(error) = launcher::save_settings(&self.settings) {
             self.status = Some((error, true));
         }
     }
 
-    fn start_game(&mut self, ctx: &egui::Context) {
+    fn open_pack_settings(&mut self, version_id: String) {
+        if self.launch_in_progress
+            || self.repair_busy
+            || self.install_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
+        {
+            self.status = Some((t("status.cannot_edit_pack_busy").to_owned(), true));
+            return;
+        }
+        self.pack_settings_draft = Some(PackSettingsDraft {
+            name: version_id.clone(),
+            launch: launcher::load_pack_launch_settings(&self.settings.minecraft_dir, &version_id),
+            version_id,
+        });
+        self.pack_settings_open = true;
+    }
+
+    fn save_pack_settings(&mut self, ctx: &egui::Context) {
+        if self.pack_settings_busy {
+            return;
+        }
         if self.launch_in_progress || self.repair_busy || self.install_busy || self.pack_delete_busy
+        {
+            self.status = Some((t("status.cannot_edit_pack_busy").to_owned(), true));
+            return;
+        }
+        let Some(draft) = self.pack_settings_draft.clone() else {
+            return;
+        };
+        let previous_id = draft.version_id;
+        let new_id = draft.name.trim().to_owned();
+        let requested_settings = draft.launch;
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        self.pack_settings_busy = true;
+        self.status = Some((t("status.saving_pack_settings").to_owned(), false));
+        thread::spawn(move || {
+            let result = (|| {
+                let current = launcher::load_pack_launch_settings(&minecraft_dir, &previous_id);
+                let vanilla_needs_setup = requested_settings.tl_skin_cape
+                    && versions::vanilla_tl_skin_cape_needs_setup(&minecraft_dir, &previous_id);
+                if current.tl_skin_cape != requested_settings.tl_skin_cape || vanilla_needs_setup {
+                    versions::set_tl_skin_cape(
+                        &minecraft_dir,
+                        &previous_id,
+                        requested_settings.tl_skin_cape,
+                    )?;
+                }
+                launcher::save_pack_launch_settings(
+                    &minecraft_dir,
+                    &previous_id,
+                    &requested_settings,
+                )?;
+                if new_id != previous_id {
+                    launcher::rename_modpack(&minecraft_dir, &previous_id, &new_id)?;
+                }
+                Ok(new_id)
+            })();
+            let _ = sender.send(AppEvent::PackSettingsFinished {
+                previous_id,
+                result,
+            });
+            let _ = ctx.request_repaint();
+        });
+    }
+
+    fn start_game(&mut self, ctx: &egui::Context) {
+        if self.launch_in_progress
+            || self.repair_busy
+            || self.install_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
         {
             return;
         }
@@ -610,6 +701,13 @@ impl LauncherApp {
             self.status = Some((message.clone(), true));
             self.push_console(message, true);
             return;
+        }
+        let pack_skin_settings = launcher::load_pack_launch_settings(
+            &self.settings.minecraft_dir,
+            &self.settings.selected_modpack,
+        );
+        if pack_skin_settings.tl_skin_cape && self.active_ely_account().is_some() {
+            self.push_console(t("skin.warning.ely_overlap"), false);
         }
         self.launch_clock = Some(Instant::now());
         if self.active_ely_account().is_none() {
@@ -665,7 +763,11 @@ impl LauncherApp {
     }
 
     fn confirm_pack_delete(&mut self) {
-        if self.launch_in_progress || self.repair_busy || self.install_busy || self.pack_delete_busy
+        if self.launch_in_progress
+            || self.repair_busy
+            || self.install_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
         {
             return;
         }
@@ -741,7 +843,11 @@ impl LauncherApp {
     }
 
     fn start_install(&mut self, ctx: &egui::Context) {
-        if self.install_busy || self.launch_in_progress || self.repair_busy || self.pack_delete_busy
+        if self.install_busy
+            || self.launch_in_progress
+            || self.repair_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
         {
             return;
         }
@@ -765,6 +871,7 @@ impl LauncherApp {
             loader_version,
             use_launcher_memory: self.create_use_launcher_memory,
             memory_mb: self.create_memory_mb,
+            tl_skin_cape: self.create_tl_skin_cape,
         };
         let minecraft_dir = self.settings.minecraft_dir.clone();
         let sender = self.sender.clone();
@@ -850,10 +957,7 @@ impl LauncherApp {
                         self.push_console(launch_error, true);
                     } else {
                         self.status = Some((
-                            tf!(
-                                "status.repair_required",
-                                version = plan.version_id()
-                            ),
+                            tf!("status.repair_required", version = plan.version_id()),
                             false,
                         ));
                         self.repair_pending = Some((plan, launch_error, settings));
@@ -884,14 +988,33 @@ impl LauncherApp {
                     match result {
                         Ok(()) => {
                             self.refresh_packs();
-                            self.status = Some((
-                                tf!("status.pack_deleted", version = version_id),
-                                false,
-                            ));
+                            self.status =
+                                Some((tf!("status.pack_deleted", version = version_id), false));
                             self.push_console(
                                 tf!("console.pack_deleted", version = version_id),
                                 false,
                             );
+                        }
+                        Err(error) => {
+                            self.status = Some((error.clone(), true));
+                            self.push_console(error, true);
+                        }
+                    }
+                }
+                AppEvent::PackSettingsFinished {
+                    previous_id,
+                    result,
+                } => {
+                    self.pack_settings_busy = false;
+                    match result {
+                        Ok(version_id) => {
+                            if self.settings.selected_modpack == previous_id {
+                                self.settings.selected_modpack = version_id.clone();
+                            }
+                            self.refresh_packs();
+                            self.pack_settings_open = false;
+                            self.pack_settings_draft = None;
+                            self.status = Some((t("status.settings_saved").to_owned(), false));
                         }
                         Err(error) => {
                             self.status = Some((error.clone(), true));
@@ -980,10 +1103,8 @@ impl LauncherApp {
                                 self.ely_error = Some(error);
                             } else {
                                 self.ely_error = None;
-                                self.ely_message = Some(tf!(
-                                    "ely.added_message",
-                                    name = account.username
-                                ));
+                                self.ely_message =
+                                    Some(tf!("ely.added_message", name = account.username));
                             }
                         }
                         Ok(ElyLoginResult::TwoFactorRequired) => {
@@ -1002,10 +1123,7 @@ impl LauncherApp {
                         }
                     }
                 }
-                AppEvent::ElyRefreshFinished {
-                    account_id,
-                    result,
-                } => {
+                AppEvent::ElyRefreshFinished { account_id, result } => {
                     if self.ely_refresh_busy.as_deref() == Some(account_id.as_str()) {
                         self.ely_refresh_busy = None;
                     }
@@ -1042,10 +1160,7 @@ impl LauncherApp {
                         }
                     }
                 }
-                AppEvent::ElySkinLoaded {
-                    account_id,
-                    result,
-                } => {
+                AppEvent::ElySkinLoaded { account_id, result } => {
                     self.skin_loading.remove(&account_id);
                     if !self
                         .ely_accounts
@@ -1204,10 +1319,6 @@ impl LauncherApp {
                                 self.settings_draft = Some(self.settings.clone());
                                 self.directory_edit =
                                     self.settings.minecraft_dir.display().to_string();
-                                self.pack_launch_settings = launcher::load_pack_launch_settings(
-                                    &self.settings.minecraft_dir,
-                                    &self.settings.selected_modpack,
-                                );
                                 self.settings_open = true;
                             }
                         }
@@ -1254,13 +1365,12 @@ impl LauncherApp {
                             ),
                     );
                     if response.lost_focus()
-                        || (response.has_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         nickname_commit = true;
                     }
                 }
-                if draw_ely_button(ui, active_ely.is_some(), &ely_tooltip) {
+                if draw_ely_button(ui, &ely_tooltip, &self.icons.ely) {
                     ely_clicked = true;
                 }
             });
@@ -1282,20 +1392,19 @@ impl LauncherApp {
                     .color(MUTED),
             );
             let mut selected_pack = self.settings.selected_modpack.clone();
-            let remove_requested = draw_pack_combo(ui, &mut selected_pack, &self.packs);
+            let settings_requested = draw_pack_combo(
+                ui,
+                &self.settings.minecraft_dir,
+                &mut selected_pack,
+                &self.packs,
+                &self.icons.modpack,
+                &self.icons.tlskincape,
+            );
             if selected_pack != self.settings.selected_modpack {
                 self.set_selected_pack(selected_pack);
             }
-            if let Some(version_id) = remove_requested {
-                if self.launch_in_progress
-                    || self.repair_busy
-                    || self.install_busy
-                    || self.pack_delete_busy
-                {
-                    self.status = Some((t("status.cannot_remove_pack_busy").to_owned(), true));
-                } else {
-                    self.delete_pack_pending = Some(version_id);
-                }
+            if let Some(version_id) = settings_requested {
+                self.open_pack_settings(version_id);
             }
             let create_clicked = draw_create_button(ui);
             if create_clicked
@@ -1303,12 +1412,10 @@ impl LauncherApp {
                 && !self.repair_busy
                 && !self.install_busy
                 && !self.pack_delete_busy
+                && !self.pack_settings_busy
             {
                 if self.create_open {
-                    ctx.send_viewport_cmd_to(
-                        create_viewport_id(),
-                        egui::ViewportCommand::Focus,
-                    );
+                    ctx.send_viewport_cmd_to(create_viewport_id(), egui::ViewportCommand::Focus);
                 } else {
                     self.create_open = true;
                     self.ensure_catalog();
@@ -1319,7 +1426,8 @@ impl LauncherApp {
                     !self.launch_in_progress
                         && !self.repair_busy
                         && !self.install_busy
-                        && !self.pack_delete_busy,
+                        && !self.pack_delete_busy
+                        && !self.pack_settings_busy,
                     egui::Button::new(
                         RichText::new(t("main.launch"))
                             .size(15.0)
@@ -1367,12 +1475,9 @@ impl LauncherApp {
                 ui.label(t("repair.description"));
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(tf!(
-                        "repair.reason",
-                        error = launch_error
-                    ))
-                    .size(11.0)
-                    .color(MUTED),
+                    RichText::new(tf!("repair.reason", error = launch_error))
+                        .size(11.0)
+                        .color(MUTED),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1468,10 +1573,7 @@ impl LauncherApp {
                     }
                     let console_button_size = Vec2::new(140.0, 24.0);
                     if ui
-                        .add(
-                            egui::Button::new(t("console.copy_all"))
-                                .min_size(console_button_size),
-                        )
+                        .add(egui::Button::new(t("console.copy_all")).min_size(console_button_size))
                         .clicked()
                     {
                         copy_all = true;
@@ -1979,10 +2081,8 @@ impl LauncherApp {
             .with_min_inner_size([460.0, 360.0])
             .with_resizable(true)
             .with_app_id("prplauncher-settings");
-        let (close, save, browse_directory, browse_java) = ctx.show_viewport_immediate(
-            settings_viewport_id(),
-            builder,
-            |ui, _class| {
+        let (close, save, browse_directory, browse_java) =
+            ctx.show_viewport_immediate(settings_viewport_id(), builder, |ui, _class| {
                 let mut close = ui.input(|i| i.viewport().close_requested());
                 let mut save = false;
                 let mut browse_directory = false;
@@ -2009,7 +2109,11 @@ impl LauncherApp {
                                     if response.changed() {
                                         draft.minecraft_dir = PathBuf::from(&self.directory_edit);
                                     }
-                                    if dialog_button(ui, t("common.browse"), Color32::from_rgb(34, 103, 126)) {
+                                    if dialog_button(
+                                        ui,
+                                        t("common.browse"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    ) {
                                         browse_directory = true;
                                     }
                                 });
@@ -2018,11 +2122,17 @@ impl LauncherApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(t("settings.resolution"));
                                     with_white_input(ui, |ui| {
-                                        ui.add(egui::DragValue::new(&mut draft.width).range(320..=7680));
+                                        ui.add(
+                                            egui::DragValue::new(&mut draft.width)
+                                                .range(320..=7680),
+                                        );
                                     });
                                     ui.label("×");
                                     with_white_input(ui, |ui| {
-                                        ui.add(egui::DragValue::new(&mut draft.height).range(240..=4320));
+                                        ui.add(
+                                            egui::DragValue::new(&mut draft.height)
+                                                .range(240..=4320),
+                                        );
                                     });
                                     ui.checkbox(&mut draft.fullscreen, t("settings.fullscreen"));
                                 });
@@ -2100,54 +2210,29 @@ impl LauncherApp {
                                         );
                                     });
                                 });
-                                ui.separator();
-                                ui.heading(tf!(
-                                    "settings.section.pack_memory",
-                                    pack = self.settings.selected_modpack
-                                ));
-                                ui.checkbox(
-                                    &mut self.pack_launch_settings.use_launcher_memory,
-                                    t("settings.use_launcher_memory"),
-                                );
-                                if !self.pack_launch_settings.use_launcher_memory {
-                                    ui.horizontal(|ui| {
-                                        ui.label(t("settings.pack_memory"));
-                                        with_visible_slider(ui, |ui| {
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.pack_launch_settings.memory_mb,
-                                                    512..=16247,
-                                                )
-                                                .step_by(256.0)
-                                                .show_value(false),
-                                            );
-                                        });
-                                        with_white_input(ui, |ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut self.pack_launch_settings.memory_mb)
-                                                    .range(512..=16247)
-                                                    .suffix(t("common.mb_suffix")),
-                                            );
-                                        });
-                                    });
-                                }
                                 if let Some((message, error)) = &self.status {
-                                    ui.colored_label(if *error { Color32::DARK_RED } else { GREEN }, message);
+                                    ui.colored_label(
+                                        if *error { Color32::DARK_RED } else { GREEN },
+                                        message,
+                                    );
                                 }
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     if dialog_button(ui, t("common.save"), PINK) {
                                         save = true;
                                     }
-                                    if dialog_button(ui, t("common.cancel"), Color32::from_rgb(34, 103, 126)) {
+                                    if dialog_button(
+                                        ui,
+                                        t("common.cancel"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    ) {
                                         close = true;
                                     }
                                 });
                             });
                     });
                 (close, save, browse_directory, browse_java)
-            },
-        );
+            });
         if browse_directory {
             let current = self
                 .settings_draft
@@ -2189,15 +2274,13 @@ impl LauncherApp {
                 self.status = Some((t("status.game_folder_not_found").to_owned(), true));
             } else if updated.width < 320 || updated.height < 240 {
                 self.status = Some((t("status.invalid_resolution").to_owned(), true));
-            } else if updated.java_path.as_ref().is_some_and(|path| !path.is_file()) {
+            } else if updated
+                .java_path
+                .as_ref()
+                .is_some_and(|path| !path.is_file())
+            {
                 self.status = Some((t("status.java_not_found").to_owned(), true));
             } else if let Err(error) = launcher::save_settings(&updated) {
-                self.status = Some((error, true));
-            } else if let Err(error) = launcher::save_pack_launch_settings(
-                &updated.minecraft_dir,
-                &self.settings.selected_modpack,
-                &self.pack_launch_settings,
-            ) {
                 self.status = Some((error, true));
             } else {
                 self.settings = updated;
@@ -2208,6 +2291,132 @@ impl LauncherApp {
                 self.status = Some((t("status.settings_saved").to_owned(), false));
                 self.push_console(t("console.settings_saved"), false);
             }
+        }
+    }
+
+    fn draw_pack_settings(&mut self, ctx: &egui::Context) {
+        if !self.pack_settings_open {
+            return;
+        }
+        let pack_name = self
+            .pack_settings_draft
+            .as_ref()
+            .map(|draft| draft.version_id.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let ely_active = self.active_ely_account().is_some();
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-pack-settings-modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(LIGHT)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(47, 76, 91)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.set_max_width(500.0);
+                ui.set_max_height(390.0);
+                set_light_controls(ui);
+                let mut save = false;
+                let mut cancel = false;
+                let mut delete = false;
+                let Some(draft) = self.pack_settings_draft.as_mut() else {
+                    return (save, cancel, delete);
+                };
+                egui::ScrollArea::vertical()
+                    .max_height(350.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading(tf!("pack.settings.title", pack = pack_name));
+                        ui.separator();
+                        ui.heading(t("pack.settings.name"));
+                        ui.add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::TextEdit::singleline(&mut draft.name).text_color(Color32::WHITE),
+                        );
+                        ui.separator();
+                        ui.heading(t("settings.launcher_memory"));
+                        ui.checkbox(
+                            &mut draft.launch.use_launcher_memory,
+                            t("settings.use_launcher_memory"),
+                        );
+                        if !draft.launch.use_launcher_memory {
+                            ui.horizontal(|ui| {
+                                ui.label(t("settings.pack_memory"));
+                                with_visible_slider(ui, |ui| {
+                                    ui.add(
+                                        egui::Slider::new(&mut draft.launch.memory_mb, 512..=16247)
+                                            .step_by(256.0)
+                                            .show_value(false),
+                                    );
+                                });
+                                with_white_input(ui, |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.launch.memory_mb)
+                                            .range(512..=16247)
+                                            .suffix(t("common.mb_suffix")),
+                                    );
+                                });
+                            });
+                        }
+                        ui.separator();
+                        ui.checkbox(
+                            &mut draft.launch.tl_skin_cape,
+                            t("pack.settings.enable_tl_skin_cape"),
+                        );
+                        ui.label(
+                            RichText::new(t("pack.settings.skin_help"))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        if draft.launch.tl_skin_cape && ely_active {
+                            ui.colored_label(
+                                Color32::from_rgb(156, 100, 34),
+                                t("skin.warning.ely_overlap"),
+                            );
+                        }
+                        if self.pack_settings_busy {
+                            ui.add_space(6.0);
+                            ui.label(t("status.saving_pack_settings"));
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if dialog_button(ui, t("common.save"), PINK) {
+                                save = true;
+                            }
+                            if dialog_button(
+                                ui,
+                                t("common.cancel"),
+                                Color32::from_rgb(30, 123, 148),
+                            ) {
+                                cancel = true;
+                            }
+                            if dialog_button(
+                                ui,
+                                t("pack.settings.delete"),
+                                Color32::from_rgb(156, 48, 65),
+                            ) {
+                                delete = true;
+                            }
+                        });
+                    });
+                (save, cancel, delete)
+            });
+        let close = modal.should_close();
+        let (save, cancel, delete) = modal.inner;
+        if delete && !self.pack_settings_busy {
+            if let Some(draft) = self.pack_settings_draft.as_ref() {
+                self.delete_pack_pending = Some(draft.version_id.clone());
+            }
+            self.pack_settings_open = false;
+            self.pack_settings_draft = None;
+        } else if (close || cancel) && !self.pack_settings_busy {
+            self.pack_settings_open = false;
+            self.pack_settings_draft = None;
+        }
+        if save {
+            self.save_pack_settings(ctx);
         }
     }
 
@@ -2223,10 +2432,8 @@ impl LauncherApp {
             .with_min_inner_size([500.0, 400.0])
             .with_resizable(true)
             .with_app_id("prplauncher-create");
-        let (close_requested, create, close) = ctx.show_viewport_immediate(
-            create_viewport_id(),
-            builder,
-            |ui, _class| {
+        let (close_requested, create, close) =
+            ctx.show_viewport_immediate(create_viewport_id(), builder, |ui, _class| {
                 let close_requested = ui.input(|i| i.viewport().close_requested());
                 let mut close = false;
                 let mut create = false;
@@ -2266,7 +2473,9 @@ impl LauncherApp {
                                                 .width(170.0)
                                                 .show_ui(ui, |ui| {
                                                     set_light_controls(ui);
-                                                    for (index, loader) in loaders.iter().enumerate() {
+                                                    for (index, loader) in
+                                                        loaders.iter().enumerate()
+                                                    {
                                                         if ui
                                                             .selectable_value(
                                                                 &mut self.selected_loader,
@@ -2329,32 +2538,36 @@ impl LauncherApp {
                                         ui.horizontal(|ui| {
                                             ui.label(t("create.loader_version"));
                                             with_white_input(ui, |ui| {
-                                                egui::ComboBox::from_id_salt("create-loader-version")
-                                                    .selected_text(selected)
-                                                    .width(250.0)
-                                                    .show_ui(ui, |ui| {
-                                                        set_light_controls(ui);
-                                                        for (index, version) in
-                                                            self.loader_versions.iter().enumerate()
-                                                        {
-                                                            let label =
-                                                                if version.maturity.as_deref().is_some_and(
-                                                                    |value| value.contains("recomme"),
-                                                                ) {
-                                                                    tf!(
-                                                                        "create.recommended",
-                                                                        version = version.name
-                                                                    )
-                                                                } else {
-                                                                    version.name.clone()
-                                                                };
-                                                            ui.selectable_value(
-                                                                &mut self.selected_loader_version,
-                                                                index,
-                                                                label,
-                                                            );
-                                                        }
-                                                    });
+                                                egui::ComboBox::from_id_salt(
+                                                    "create-loader-version",
+                                                )
+                                                .selected_text(selected)
+                                                .width(250.0)
+                                                .show_ui(ui, |ui| {
+                                                    set_light_controls(ui);
+                                                    for (index, version) in
+                                                        self.loader_versions.iter().enumerate()
+                                                    {
+                                                        let label = if version
+                                                            .maturity
+                                                            .as_deref()
+                                                            .is_some_and(|value| {
+                                                                value.contains("recomme")
+                                                            }) {
+                                                            tf!(
+                                                                "create.recommended",
+                                                                version = version.name
+                                                            )
+                                                        } else {
+                                                            version.name.clone()
+                                                        };
+                                                        ui.selectable_value(
+                                                            &mut self.selected_loader_version,
+                                                            index,
+                                                            label,
+                                                        );
+                                                    }
+                                                });
                                             });
                                         });
                                     }
@@ -2378,9 +2591,12 @@ impl LauncherApp {
                                         ui.label(t("settings.pack_memory"));
                                         with_visible_slider(ui, |ui| {
                                             ui.add(
-                                                egui::Slider::new(&mut self.create_memory_mb, 512..=16247)
-                                                    .step_by(256.0)
-                                                    .show_value(false),
+                                                egui::Slider::new(
+                                                    &mut self.create_memory_mb,
+                                                    512..=16247,
+                                                )
+                                                .step_by(256.0)
+                                                .show_value(false),
                                             );
                                         });
                                         with_white_input(ui, |ui| {
@@ -2392,6 +2608,17 @@ impl LauncherApp {
                                         });
                                     });
                                 }
+                                ui.separator();
+                                ui.checkbox(
+                                    &mut self.create_tl_skin_cape,
+                                    t("pack.settings.enable_tl_skin_cape"),
+                                );
+                                if self.create_tl_skin_cape && self.active_ely_account().is_some() {
+                                    ui.colored_label(
+                                        Color32::from_rgb(156, 100, 34),
+                                        t("skin.warning.ely_overlap"),
+                                    );
+                                }
                                 if let Some(progress) = &self.install_progress {
                                     ui.separator();
                                     ui.label(format!(
@@ -2402,7 +2629,9 @@ impl LauncherApp {
                                         egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
                                             .show_percentage(),
                                     );
-                                    ui.label(RichText::new(&progress.detail).size(11.0).color(MUTED));
+                                    ui.label(
+                                        RichText::new(&progress.detail).size(11.0).color(MUTED),
+                                    );
                                 }
                                 ui.separator();
                                 ui.horizontal(|ui| {
@@ -2424,7 +2653,8 @@ impl LauncherApp {
                                         .add_enabled(
                                             !self.install_busy,
                                             egui::Button::new(
-                                                RichText::new(t("common.cancel")).color(Color32::WHITE),
+                                                RichText::new(t("common.cancel"))
+                                                    .color(Color32::WHITE),
                                             )
                                             .fill(Color32::from_rgb(34, 103, 126)),
                                         )
@@ -2436,8 +2666,7 @@ impl LauncherApp {
                             });
                     });
                 (close_requested, create, close)
-            },
-        );
+            });
         let close = close || close_requested;
         if close && !self.install_busy {
             self.create_open = false;
@@ -2468,6 +2697,7 @@ impl eframe::App for LauncherApp {
                 });
             });
         self.draw_settings(&ctx);
+        self.draw_pack_settings(&ctx);
         self.draw_create(&ctx);
         self.draw_repair_confirmation(&ctx);
         self.draw_delete_confirmation(&ctx);
@@ -2475,6 +2705,7 @@ impl eframe::App for LauncherApp {
         if self.launch_in_progress
             || self.repair_busy
             || self.pack_delete_busy
+            || self.pack_settings_busy
             || self.catalog_loading
             || self.loader_versions_loading
             || self.install_busy
@@ -2494,33 +2725,55 @@ impl eframe::App for LauncherApp {
 }
 
 fn spawn_or_offer_repair(settings: LauncherSettings, sender: Sender<AppEvent>, ctx: egui::Context) {
-    thread::spawn(move || match launcher::spawn_game_timed(&settings) {
-        Ok((child, timing)) => wait_for_game(child, settings, timing, sender, ctx),
-        Err(launch_error) => {
-            match versions::inspect_profile_repair(
+    thread::spawn(move || {
+        let pack_skin = launcher::load_pack_launch_settings(
+            &settings.minecraft_dir,
+            &settings.selected_modpack,
+        );
+        if pack_skin.tl_skin_cape
+            && versions::vanilla_tl_skin_cape_needs_setup(
                 &settings.minecraft_dir,
                 &settings.selected_modpack,
-                settings.java_path.as_deref(),
+            )
+        {
+            if let Err(error) = versions::set_tl_skin_cape(
+                &settings.minecraft_dir,
+                &settings.selected_modpack,
+                true,
             ) {
-                Ok(plan) if plan.missing_files() > 0 => {
-                    let _ = sender.send(AppEvent::RepairAvailable {
-                        plan,
-                        launch_error,
-                        settings,
-                    });
-                }
-                Ok(_) => {
-                    let _ = sender.send(AppEvent::GameFailed(launch_error));
-                }
-                Err(repair_error) => {
-                    let _ = sender.send(AppEvent::GameFailed(tf!(
-                        "repair.preflight_failed",
-                        launch_error = launch_error,
-                        repair_error = repair_error
-                    )));
-                }
+                let _ = sender.send(AppEvent::GameFailed(error));
+                let _ = ctx.request_repaint();
+                return;
             }
-            let _ = ctx.request_repaint();
+        }
+        match launcher::spawn_game_timed(&settings) {
+            Ok((child, timing)) => wait_for_game(child, settings, timing, sender, ctx),
+            Err(launch_error) => {
+                match versions::inspect_profile_repair(
+                    &settings.minecraft_dir,
+                    &settings.selected_modpack,
+                    settings.java_path.as_deref(),
+                ) {
+                    Ok(plan) if plan.missing_files() > 0 => {
+                        let _ = sender.send(AppEvent::RepairAvailable {
+                            plan,
+                            launch_error,
+                            settings,
+                        });
+                    }
+                    Ok(_) => {
+                        let _ = sender.send(AppEvent::GameFailed(launch_error));
+                    }
+                    Err(repair_error) => {
+                        let _ = sender.send(AppEvent::GameFailed(tf!(
+                            "repair.preflight_failed",
+                            launch_error = launch_error,
+                            repair_error = repair_error
+                        )));
+                    }
+                }
+                let _ = ctx.request_repaint();
+            }
         }
     });
 }
@@ -2616,6 +2869,15 @@ fn spawn_reader<R: Read + Send + 'static>(
     })
 }
 
+fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let rgba = image::load_from_memory(bytes)
+        .expect("embedded launcher icon must be a valid PNG")
+        .to_rgba8();
+    let [width, height] = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
+    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+}
+
 fn load_tinted_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
     let rgba = image::load_from_memory(bytes)
         .expect("embedded launcher icon must be a valid PNG")
@@ -2663,25 +2925,17 @@ fn draw_icon_action(
     response.clicked()
 }
 
-fn draw_ely_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> bool {
+fn draw_ely_button(ui: &mut egui::Ui, tooltip: &str, icon: &egui::TextureHandle) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), egui::Sense::click());
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
-    let fill = if response.hovered() {
-        Color32::from_rgb(48, 172, 96)
-    } else if active {
-        Color32::from_rgb(26, 140, 72)
-    } else {
-        Color32::from_rgb(38, 132, 74)
-    };
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "E",
-        egui::FontId::proportional(13.0),
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+    painter.image(
+        icon.id(),
+        icon_rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
         Color32::WHITE,
     );
     response.clicked()
@@ -2713,73 +2967,228 @@ fn draw_create_button(ui: &mut egui::Ui) -> bool {
 
 fn draw_pack_combo(
     ui: &mut egui::Ui,
+    minecraft_dir: &std::path::Path,
     selected: &mut String,
     packs: &[ModpackInfo],
+    settings_icon: &egui::TextureHandle,
+    tlskincape_icon: &egui::TextureHandle,
 ) -> Option<String> {
-    let label = if selected.is_empty() {
-        t("main.no_packs").to_owned()
+    let button_size = Vec2::new(190.0, 36.0);
+    let (button_rect, _) = ui.allocate_exact_size(button_size, egui::Sense::hover());
+    let gear_width = 28.0;
+    let tl_icon_width = 22.0;
+    let selected_exists = packs.iter().any(|pack| pack.id == *selected);
+    let selected_has_skin =
+        selected_exists && versions::has_tl_skin_cape_support(minecraft_dir, selected);
+    let controls_width = gear_width
+        + if selected_has_skin {
+            tl_icon_width
+        } else {
+            0.0
+        };
+    let toggle_rect = egui::Rect::from_min_max(
+        button_rect.min,
+        egui::pos2(button_rect.right() - controls_width, button_rect.bottom()),
+    );
+    let gear_rect = egui::Rect::from_min_max(
+        egui::pos2(button_rect.right() - gear_width, button_rect.top()),
+        button_rect.max,
+    );
+    let gear_response = ui
+        .interact(
+            gear_rect,
+            ui.make_persistent_id("pack-list-current-settings"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let toggle_response = ui.interact(
+        toggle_rect,
+        ui.make_persistent_id("pack-list-toggle"),
+        egui::Sense::click(),
+    );
+    let button_fill = if selected_exists {
+        if toggle_response.hovered() || gear_response.hovered() {
+            PINK_LIGHT
+        } else {
+            PINK
+        }
+    } else if toggle_response.hovered() || gear_response.hovered() {
+        PANEL_LIGHT
     } else {
-        selected.clone()
+        PANEL
     };
-    let mut remove_requested = None;
-    egui::ComboBox::from_id_salt("pack-list")
-        .selected_text(RichText::new(label).color(PACK_LIST_TEXT))
-        .width(180.0)
-        .show_ui(ui, |ui| {
-            let visuals = ui.visuals_mut();
-            visuals.override_text_color = Some(PACK_LIST_TEXT);
-            visuals.window_fill = PANEL;
-            visuals.panel_fill = PANEL;
-            visuals.widgets.inactive.bg_fill = PANEL;
-            visuals.widgets.inactive.fg_stroke.color = PACK_LIST_TEXT;
-            visuals.widgets.hovered.bg_fill = PANEL_LIGHT;
-            visuals.widgets.hovered.fg_stroke.color = PACK_LIST_TEXT;
-            for pack in packs {
-                ui.horizontal(|ui| {
-                    let row_width = ui.available_width().min(180.0);
-                    let label_width = (row_width - 22.0).max(64.0);
-                    let row = ui.add_sized(
-                        [label_width, 22.0],
-                        egui::Button::selectable(
-                            *selected == pack.id,
-                            RichText::new(&pack.id).color(PACK_LIST_TEXT),
-                        )
-                        .truncate(),
-                    );
-                    if row.clicked() {
-                        *selected = pack.id.clone();
-                    }
-                    let (cross_rect, cross_response) =
-                        ui.allocate_exact_size(Vec2::new(20.0, 22.0), egui::Sense::click());
-                    let cross_response =
-                        cross_response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if row.hovered() || cross_response.hovered() {
-                        let painter = ui.painter();
-                        if cross_response.hovered() {
-                            painter.rect_filled(
-                                cross_rect.shrink(2.0),
-                                egui::CornerRadius::same(3),
-                                Color32::from_rgb(93, 42, 55),
+    let painter = ui.painter();
+    painter.rect_filled(button_rect, egui::CornerRadius::same(7), button_fill);
+    let button_label = if selected_exists {
+        selected.as_str()
+    } else {
+        t("main.no_packs")
+    };
+    let button_text_rect = egui::Rect::from_min_max(
+        egui::pos2(button_rect.left() + 10.0, button_rect.top()),
+        egui::pos2(
+            button_rect.right() - controls_width - 18.0,
+            button_rect.bottom(),
+        ),
+    );
+    painter.with_clip_rect(button_text_rect).text(
+        egui::pos2(button_rect.left() + 10.0, button_rect.center().y),
+        Align2::LEFT_CENTER,
+        button_label,
+        egui::FontId::proportional(12.5),
+        if selected_exists {
+            Color32::WHITE
+        } else {
+            PACK_LIST_TEXT
+        },
+    );
+    let arrow_x = button_rect.right() - controls_width - 10.0;
+    let arrow_y = button_rect.center().y + 1.0;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(arrow_x - 4.0, arrow_y - 2.0),
+            egui::pos2(arrow_x + 4.0, arrow_y - 2.0),
+            egui::pos2(arrow_x, arrow_y + 3.0),
+        ],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.image(
+        settings_icon.id(),
+        egui::Rect::from_center_size(gear_rect.center(), Vec2::splat(16.0)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    if selected_has_skin {
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(
+                gear_rect.left() - tl_icon_width * 0.5,
+                button_rect.center().y,
+            ),
+            Vec2::splat(16.0),
+        );
+        painter.image(
+            tlskincape_icon.id(),
+            badge_rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    let popup_id = ui.make_persistent_id("pack-list-popup");
+    let mut settings_requested = if gear_response.clicked() && selected_exists {
+        Some(selected.clone())
+    } else {
+        None
+    };
+    egui::Popup::menu(&toggle_response)
+        .id(popup_id)
+        .width(button_rect.width())
+        .frame(
+            egui::Frame::new()
+                .fill(Color32::BLACK)
+                .stroke(Stroke::NONE)
+                .corner_radius(egui::CornerRadius::ZERO)
+                .shadow(egui::Shadow::NONE)
+                .inner_margin(egui::Margin::same(0)),
+        )
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|popup_ui| {
+            popup_ui.visuals_mut().window_fill = Color32::BLACK;
+            popup_ui.visuals_mut().panel_fill = Color32::BLACK;
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
+                .auto_shrink([false, false])
+                .show(popup_ui, |popup_ui| {
+                    popup_ui.spacing_mut().item_spacing.y = 1.0;
+                    for pack in packs {
+                        let has_skin = versions::has_tl_skin_cape_support(minecraft_dir, &pack.id);
+                        let width = popup_ui.available_width().max(button_rect.width());
+                        let (row_rect, _) = popup_ui
+                            .allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
+                        let row_gear_width = 28.0;
+                        let badge_width = if has_skin { 22.0 } else { 0.0 };
+                        let row_controls_width = row_gear_width + badge_width;
+                        let row_main_rect = egui::Rect::from_min_max(
+                            row_rect.min,
+                            egui::pos2(row_rect.right() - row_controls_width, row_rect.bottom()),
+                        );
+                        let row_gear_rect = egui::Rect::from_min_max(
+                            egui::pos2(row_rect.right() - row_gear_width, row_rect.top()),
+                            row_rect.max,
+                        );
+                        let row_selected = *selected == pack.id;
+                        let row_id = popup_ui.make_persistent_id(("pack-row", &pack.id));
+                        let row_response =
+                            popup_ui.interact(row_main_rect, row_id, egui::Sense::click());
+                        let row_gear_response = popup_ui
+                            .interact(
+                                row_gear_rect,
+                                popup_ui.make_persistent_id(("pack-gear", &pack.id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let row_hovered = row_response.hovered() || row_gear_response.hovered();
+                        let row_fill = if row_selected {
+                            PINK
+                        } else if row_hovered {
+                            Color32::from_rgb(34, 34, 34)
+                        } else {
+                            Color32::BLACK
+                        };
+                        let row_painter = popup_ui.painter();
+                        row_painter.rect_filled(row_rect, egui::CornerRadius::ZERO, row_fill);
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(row_rect.left() + 8.0, row_rect.top()),
+                            egui::pos2(row_rect.right() - row_controls_width, row_rect.bottom()),
+                        );
+                        row_painter.with_clip_rect(text_rect).text(
+                            egui::pos2(row_rect.left() + 8.0, row_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &pack.id,
+                            egui::FontId::proportional(12.0),
+                            if row_selected || row_hovered {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(165, 165, 165)
+                            },
+                        );
+                        if has_skin {
+                            let badge_rect = egui::Rect::from_center_size(
+                                egui::pos2(
+                                    row_gear_rect.left() - badge_width * 0.5,
+                                    row_rect.center().y,
+                                ),
+                                Vec2::splat(16.0),
+                            );
+                            row_painter.image(
+                                tlskincape_icon.id(),
+                                badge_rect,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
                             );
                         }
-                        let center = cross_rect.center();
-                        let color = Color32::from_rgb(239, 79, 105);
-                        painter.line_segment(
-                            [center - Vec2::new(4.5, 4.5), center + Vec2::new(4.5, 4.5)],
-                            Stroke::new(2.5, color),
+                        row_painter.image(
+                            settings_icon.id(),
+                            egui::Rect::from_center_size(row_gear_rect.center(), Vec2::splat(16.0)),
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
                         );
-                        painter.line_segment(
-                            [center + Vec2::new(4.5, -4.5), center + Vec2::new(-4.5, 4.5)],
-                            Stroke::new(2.5, color),
-                        );
-                    }
-                    if cross_response.clicked() {
-                        remove_requested = Some(pack.id.clone());
+                        if row_response.clicked() {
+                            *selected = pack.id.clone();
+                            egui::Popup::close_id(popup_ui.ctx(), popup_id);
+                        }
+                        if row_gear_response.clicked() {
+                            settings_requested = Some(pack.id.clone());
+                            egui::Popup::close_id(popup_ui.ctx(), popup_id);
+                        }
                     }
                 });
-            }
         });
-    remove_requested
+    settings_requested
 }
 
 fn selected_games(catalog: &Catalog, loader_index: usize) -> Vec<GameVersion> {

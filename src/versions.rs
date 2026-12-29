@@ -20,7 +20,6 @@ const TLAUNCHER_VERSION: &str = "2.9361";
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_NATIVE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
-pub const OPTIFINE_PROFILE_LOADER_ID: u64 = u64::MAX;
 pub const OPTIFINE_INSTALLER_LOADER_ID: u64 = u64::MAX - 1;
 
 #[derive(Clone, Debug)]
@@ -40,17 +39,6 @@ pub struct LoaderType {
 pub struct GameVersion {
     pub id: u64,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_profile_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_profile_label: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct OptiFineProfile {
-    pub version_id: String,
-    pub game_version: String,
-    pub build: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -235,69 +223,6 @@ pub fn load_catalog() -> Result<Catalog, String> {
         loader_types,
         game_versions,
     })
-}
-
-pub fn discover_optifine_profiles(minecraft_dir: &Path) -> Vec<OptiFineProfile> {
-    let Ok(entries) = fs::read_dir(minecraft_dir.join("versions")) else {
-        return Vec::new();
-    };
-    let mut profiles = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let version_id = entry.file_name().to_string_lossy().into_owned();
-        if validate_pack_name(&version_id).is_err() {
-            continue;
-        }
-        let version_dir = entry.path();
-        let Ok(metadata) = read_json_file::<Value>(&version_dir.join(format!("{version_id}.json")))
-        else {
-            continue;
-        };
-        if metadata.get("id").and_then(Value::as_str) != Some(&version_id)
-            || metadata.get("mainClass").and_then(Value::as_str)
-                != Some("net.minecraft.launchwrapper.Launch")
-        {
-            continue;
-        }
-        let jar = version_dir.join(format!("{version_id}.jar"));
-        if !fs::symlink_metadata(&jar)
-            .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
-        {
-            continue;
-        }
-        let info = infer_local_pack_version(&version_id, &metadata);
-        if info.loader != "Vanilla + OptiFine" || info.game_version.is_empty() {
-            continue;
-        }
-        let has_optifine_launchwrapper = metadata
-            .get("libraries")
-            .and_then(Value::as_array)
-            .is_some_and(|libraries| {
-                libraries.iter().any(|library| {
-                    library
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| name.starts_with("optifine:launchwrapper-of:"))
-                })
-            });
-        if !has_optifine_launchwrapper {
-            continue;
-        }
-        profiles.push(OptiFineProfile {
-            version_id,
-            game_version: info.game_version,
-            build: info.loader_version,
-        });
-    }
-    profiles.sort_by(|left, right| {
-        right
-            .game_version
-            .cmp(&left.game_version)
-            .then_with(|| left.version_id.cmp(&right.version_id))
-    });
-    profiles
 }
 
 pub fn load_loader_versions(
@@ -642,171 +567,6 @@ where
             Err(error)
         }
     }
-}
-
-pub fn create_optifine_modpack<F>(
-    minecraft_dir: &Path,
-    source_profile_id: &str,
-    spec: &CreateSpec,
-    mut progress: F,
-) -> Result<(), String>
-where
-    F: FnMut(InstallProgress),
-{
-    validate_pack_name(&spec.name)?;
-    validate_pack_name(source_profile_id)?;
-    if spec.memory_mb < 512 {
-        return Err(t("install.error.memory_too_low").to_owned());
-    }
-    if spec.loader_type.id != 0 {
-        return Err(t("create.optifine_profile_missing").to_owned());
-    }
-    let source_dir = minecraft_dir.join("versions").join(source_profile_id);
-    let source_dir_metadata = fs::symlink_metadata(&source_dir).map_err(|error| {
-        tf!(
-            "file.error.read",
-            path = source_dir.display(),
-            error = error
-        )
-    })?;
-    if source_dir_metadata.file_type().is_symlink() || !source_dir_metadata.is_dir() {
-        return Err(tf!(
-            "file.error.read",
-            path = source_dir.display(),
-            error = "not a regular folder"
-        ));
-    }
-    let source_metadata_path = source_dir.join(format!("{source_profile_id}.json"));
-    let source_metadata: Value = read_json_file(&source_metadata_path)?;
-    if source_metadata.get("id").and_then(Value::as_str) != Some(source_profile_id) {
-        return Err(t("repair.error.metadata_id_mismatch").to_owned());
-    }
-    let source_info = infer_local_pack_version(source_profile_id, &source_metadata);
-    if source_info.loader != "Vanilla + OptiFine"
-        || source_info.game_version != spec.game_version.name
-    {
-        return Err(t("create.optifine_profile_missing").to_owned());
-    }
-    let source_jar = source_dir.join(format!("{source_profile_id}.jar"));
-    let source_jar_metadata = fs::symlink_metadata(&source_jar).map_err(|error| {
-        tf!(
-            "file.error.read",
-            path = source_jar.display(),
-            error = error
-        )
-    })?;
-    if source_jar_metadata.file_type().is_symlink() || !source_jar_metadata.is_file() {
-        return Err(tf!(
-            "file.error.read",
-            path = source_jar.display(),
-            error = "not a regular file"
-        ));
-    }
-    let source_additional: Value =
-        match read_json_file(&source_dir.join("TLauncherAdditional.json")) {
-            Ok(additional) => additional,
-            Err(_) => json!({}),
-        };
-    let versions_dir = minecraft_dir.join("versions");
-    let final_dir = versions_dir.join(&spec.name);
-    if final_dir.exists() {
-        return Err(tf!("install.error.version_exists", name = spec.name));
-    }
-    fs::create_dir_all(&versions_dir)
-        .map_err(|error| tf!("install.error.open_versions_folder", error = error))?;
-    let stage_dir = versions_dir.join(format!(".{}.installing-{}", spec.name, unique_suffix()));
-    fs::create_dir(&stage_dir)
-        .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
-
-    let result = (|| {
-        create_modpack_inner(minecraft_dir, &stage_dir, spec, &mut progress)?;
-        let staged_metadata_path = stage_dir.join(format!("{}.json", spec.name));
-        let mut metadata: Value = read_json_file(&staged_metadata_path)?;
-        let generated_libraries = metadata
-            .get("libraries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let profile_libraries = source_metadata
-            .get("libraries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| t("repair.error.local_no_library_list").to_owned())?;
-        let libraries = merge_optifine_profile_libraries(&generated_libraries, profile_libraries);
-        metadata["libraries"] = Value::Array(libraries.clone());
-        for key in ["assetIndex", "assets", "javaVersion", "logging"] {
-            if let Some(value) = source_metadata.get(key) {
-                metadata[key] = value.clone();
-            }
-        }
-        if source_metadata.get("arguments").is_some() {
-            metadata["arguments"] = source_metadata["arguments"].clone();
-        }
-        if let Some(main_class) = source_metadata.get("mainClass") {
-            metadata["mainClass"] = main_class.clone();
-        }
-        if let Some(client) = source_metadata
-            .get("downloads")
-            .and_then(|downloads| downloads.get("client"))
-            .cloned()
-        {
-            metadata["downloads"]["client"] = client;
-        }
-        metadata["id"] = Value::String(spec.name.clone());
-        metadata["type"] = Value::String("modified".to_owned());
-
-        let mut repair_plan = ProfileRepairPlan {
-            version_id: spec.name.clone(),
-            missing_files: 0,
-            download_bytes: 0,
-            files: Vec::new(),
-            native_extractions: Vec::new(),
-            natives_dir: stage_dir.join("natives"),
-            runtime_java: None,
-        };
-        plan_repair_libraries(minecraft_dir, &libraries, &mut repair_plan)?;
-        plan_repair_additional_files(minecraft_dir, &source_additional, &mut repair_plan)?;
-        if !repair_plan.files.is_empty() || !repair_plan.native_extractions.is_empty() {
-            execute_profile_repair(repair_plan, &mut progress)?;
-        }
-
-        let staged_jar = stage_dir.join(format!("{}.jar", spec.name));
-        fs::copy(&source_jar, &staged_jar).map_err(|error| {
-            tf!(
-                "file.error.write",
-                path = staged_jar.display(),
-                error = error
-            )
-        })?;
-        write_json_atomically(&staged_metadata_path, &metadata)?;
-
-        let staged_additional_path = stage_dir.join("TLauncherAdditional.json");
-        let mut additional: Value = read_json_file(&staged_additional_path)?;
-        merge_optifine_profile_additional(&source_additional, &mut additional);
-        write_json_atomically(&staged_additional_path, &additional)?;
-        if spec.tl_skin_cape {
-            set_tl_skin_cape_in_pack_dir(&stage_dir, true, false)?;
-        }
-        if !staged_jar.is_file()
-            || !staged_metadata_path.is_file()
-            || !stage_dir.join("natives").is_dir()
-        {
-            return Err(t("install.error.final_validation").to_owned());
-        }
-        fs::rename(&stage_dir, &final_dir)
-            .map_err(|error| tf!("install.error.finalize_pack_folder", error = error))?;
-        progress(InstallProgress {
-            stage: t("progress.stage.complete").to_owned(),
-            completed: 1,
-            total: 1,
-            detail: tf!("progress.detail.installed", name = spec.name),
-            fraction: 1.0,
-        });
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&stage_dir);
-    }
-    result
 }
 
 pub fn create_optifine_installation<F>(
@@ -1599,29 +1359,6 @@ fn merge_optifine_profile_libraries(base: &[Value], profile: &[Value]) -> Vec<Va
     }
     deduplicate_libraries(&mut libraries);
     libraries
-}
-
-fn merge_optifine_profile_additional(source: &Value, target: &mut Value) {
-    let (Some(source), Some(target)) = (source.as_object(), target.as_object_mut()) else {
-        return;
-    };
-    for (key, value) in source {
-        if matches!(
-            key.as_str(),
-            "modpack"
-                | "activateSkinCapeForUserVersion"
-                | "skinVersion"
-                | "jar"
-                | "source"
-                | "additionalFiles"
-        ) {
-            continue;
-        }
-        target.entry(key.clone()).or_insert_with(|| value.clone());
-    }
-    if let Some(files) = source.get("additionalFiles") {
-        target.insert("additionalFiles".to_owned(), files.clone());
-    }
 }
 
 const TL_SKIN_CAPE_MOD_ID: u64 = 10_000_020;
@@ -2576,8 +2313,6 @@ fn resolve_pack_spec(
             game_version: GameVersion {
                 id: 0,
                 name: info.game_version,
-                local_profile_id: None,
-                local_profile_label: None,
             },
             loader_version: LoaderVersion {
                 id: 0,
@@ -3232,8 +2967,6 @@ fn repair_spec_from_additional(version_id: &str, additional: &Value) -> Result<C
         game_version: GameVersion {
             id: game_id,
             name: name(game, "name", game_label)?,
-            local_profile_id: None,
-            local_profile_label: None,
         },
         loader_version: LoaderVersion {
             id: loader_version_id,
@@ -5090,38 +4823,6 @@ mod tests {
     }
 
     #[test]
-    fn installed_optifine_profiles_are_discovered_as_local_creation_sources() {
-        let directory = std::env::temp_dir().join(format!(
-            "prplauncher-optifine-source-test-{}",
-            unique_suffix()
-        ));
-        let version_dir = directory.join("versions").join("OptiFine 26.2");
-        std::fs::create_dir_all(&version_dir).unwrap();
-        std::fs::write(version_dir.join("OptiFine 26.2.jar"), b"optifine client").unwrap();
-        write_json_atomically(
-            &version_dir.join("OptiFine 26.2.json"),
-            &json!({
-                "id": "OptiFine 26.2",
-                "type": "modified",
-                "mainClass": "net.minecraft.launchwrapper.Launch",
-                "libraries": [
-                    {"name": "optifine:OptiFine:26.2_HD_U_K2_pre5"},
-                    {"name": "optifine:launchwrapper-of:2.3"}
-                ]
-            }),
-        )
-        .unwrap();
-
-        let profiles = discover_optifine_profiles(&directory);
-
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].version_id, "OptiFine 26.2");
-        assert_eq!(profiles[0].game_version, "26.2");
-        assert_eq!(profiles[0].build, "HD_U_K2_pre5");
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
     fn optifine_legacy_library_artifacts_are_normalized_for_prp_repair() {
         let merged = merge_optifine_profile_libraries(
             &[],
@@ -5300,8 +5001,6 @@ mod tests {
             game_version: GameVersion {
                 id: 46,
                 name: "1.20.1".to_owned(),
-                local_profile_id: None,
-                local_profile_label: None,
             },
             loader_version: LoaderVersion {
                 id: 4462,
@@ -5414,8 +5113,6 @@ mod tests {
             game_version: GameVersion {
                 id: 46,
                 name: "1.20.1".to_owned(),
-                local_profile_id: None,
-                local_profile_label: None,
             },
             loader_version: LoaderVersion {
                 id: 4462,
@@ -5656,8 +5353,6 @@ mod tests {
             game_version: GameVersion {
                 id: 74,
                 name: "26.4.1".to_owned(),
-                local_profile_id: None,
-                local_profile_label: None,
             },
             loader_version: LoaderVersion {
                 id: 0,

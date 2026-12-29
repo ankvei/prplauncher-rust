@@ -3526,10 +3526,7 @@ fn with_optifine_installer_entry(mut catalog: Catalog) -> Catalog {
 }
 
 fn game_selection_label(game: &GameVersion) -> String {
-    match game.local_profile_label.as_deref() {
-        Some(profile) => format!("{} · {}", game.name, profile),
-        None => game.name.clone(),
-    }
+    game.name.clone()
 }
 
 fn dialog_button(ui: &mut egui::Ui, label: &str, fill: Color32) -> bool {

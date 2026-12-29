@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 $msysBin = 'C:\msys64\mingw64\bin'
-$targetDir = Join-Path $env:LOCALAPPDATA 'Temp\opencode\pidorclient-target'
+$targetDir = Join-Path $env:LOCALAPPDATA 'Temp\opencode\prplauncher-target'
 
 if (-not (Test-Path $cargo)) {
     throw "Cargo was not found at $cargo"
@@ -16,7 +16,7 @@ $env:PATH = "$msysBin;$env:USERPROFILE\.cargo\bin;$env:PATH"
 $env:CARGO_TARGET_DIR = $targetDir
 
 if ($args.Count -eq 1 -and $args[0] -eq '--check') {
-    $existingExe = Join-Path $targetDir 'debug\pidorclient.exe'
+    $existingExe = Join-Path $targetDir 'debug\prplauncher.exe'
     if (Test-Path $existingExe) {
         $inputs = @(Get-Item (Join-Path $projectDir 'Cargo.toml'), (Join-Path $projectDir 'Cargo.lock'))
         $inputs += Get-ChildItem (Join-Path $projectDir 'src') -Recurse -File -Filter '*.rs'

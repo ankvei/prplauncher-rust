@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod ely;
 mod lang;
 mod launcher;
 mod ui;

@@ -101,7 +101,8 @@ pub fn t(key: &'static str) -> &'static str {
     key
 }
 
-/// Minecraft `--lang` code configured for the given launcher language id.
+/// Minecraft language code (`options.txt` `lang:` entry) configured for the
+/// given launcher language id.
 pub fn minecraft_code(id: &str) -> &'static str {
     loaded()
         .iter()

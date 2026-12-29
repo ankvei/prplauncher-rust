@@ -1,3 +1,4 @@
+use crate::ely;
 use crate::lang::{self, t, tf};
 use serde::Deserialize;
 use serde::Serialize;
@@ -31,6 +32,8 @@ pub struct LauncherSettings {
     pub java_path: Option<PathBuf>,
     pub memory_mb: u32,
     pub hide_launcher_during_game: bool,
+    #[serde(default)]
+    pub active_ely_account: Option<String>,
 }
 
 impl Default for LauncherSettings {
@@ -51,6 +54,7 @@ impl Default for LauncherSettings {
             java_path: None,
             memory_mb: DEFAULT_MEMORY_MB,
             hide_launcher_during_game: true,
+            active_ely_account: None,
         }
     }
 }
@@ -229,6 +233,7 @@ struct AuthContext {
     player_uuid: String,
     access_token: String,
     source: &'static str,
+    java_agent: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -629,7 +634,11 @@ pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
 
 pub fn spawn_game_timed(settings: &LauncherSettings) -> Result<(Child, LaunchTimings), String> {
     let preparation_started = Instant::now();
+    prepare_ely_launch(settings)?;
     let plan = build_plan(settings)?;
+    if settings.use_launcher_language {
+        apply_game_language(&plan.info.game_dir, &settings.launcher_language)?;
+    }
     let preparation = preparation_started.elapsed();
     let asset_validation = plan.asset_validation;
 
@@ -791,7 +800,7 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     if missing_assets > 0 {
         return Err(tf!("launch.error.missing_assets", count = missing_assets));
     }
-    let auth = load_auth(minecraft_dir)?;
+    let auth = load_auth(settings)?;
     let game_dir = version_dir
         .canonicalize()
         .map_err(|error| tf!("launch.error.open_pack_folder", error = error))?;
@@ -865,14 +874,14 @@ fn build_plan(settings: &LauncherSettings) -> Result<LaunchPlan, String> {
     java_args.retain(|argument| !argument.starts_with("-Xmx"));
     java_args.push(memory);
     replace_all(&mut java_args, &substitutions);
+    if let Some(agent) = &auth.java_agent {
+        let agent = path_to_str(agent)?;
+        java_args.push(format!("-javaagent:{agent}=ely.by"));
+    }
     let mut game_args = select_arguments(&version.arguments.game, &features)?;
     replace_all(&mut game_args, &substitutions);
     if settings.fullscreen && !game_args.iter().any(|arg| arg == "--fullscreen") {
         game_args.push("--fullscreen".to_owned());
-    }
-    if settings.use_launcher_language {
-        game_args.push("--lang".to_owned());
-        game_args.push(lang::minecraft_code(&settings.launcher_language).to_owned());
     }
     game_args.extend(split_arguments(&settings.minecraft_arguments));
 
@@ -1012,7 +1021,7 @@ pub fn open_modpack_folder(settings: &LauncherSettings) -> Result<(), String> {
         .map_err(|error| tf!("launcher.error.open_explorer", error = error))
 }
 
-fn load_auth(minecraft_dir: &Path) -> Result<AuthContext, String> {
+fn env_auth_values() -> Result<Option<(String, String, String)>, String> {
     let env_names = ["MC_PLAYER_NAME", "MC_PLAYER_UUID", "MC_ACCESS_TOKEN"];
     let provided = env_names.map(|name| env::var(name).ok());
     let provided_count = provided.iter().filter(|value| value.is_some()).count();
@@ -1021,23 +1030,134 @@ fn load_auth(minecraft_dir: &Path) -> Result<AuthContext, String> {
         if values.iter().any(|value| value.trim().is_empty()) {
             return Err(t("launch.error.mc_env_empty").to_owned());
         }
-        return Ok(AuthContext {
-            player_name: values[0].clone(),
-            player_uuid: values[1].clone(),
-            access_token: values[2].clone(),
-            source: t("launch.auth_source_env"),
-        });
+        return Ok(Some((
+            values[0].clone(),
+            values[1].clone(),
+            values[2].clone(),
+        )));
     }
     if provided_count != 0 {
         return Err(t("launch.error.mc_env_incomplete").to_owned());
     }
-    let profile = load_free_profile(minecraft_dir)?;
+    Ok(None)
+}
+
+fn prepare_ely_launch(settings: &LauncherSettings) -> Result<(), String> {
+    if env_auth_values()?.is_some() {
+        return Ok(());
+    }
+    let Some(active_id) = settings.active_ely_account.as_deref() else {
+        return Ok(());
+    };
+    let mut accounts = ely::load_accounts()?;
+    let index = accounts
+        .iter()
+        .position(|account| account.id == active_id)
+        .ok_or_else(|| t("ely.error.account_missing").to_owned())?;
+    let refreshed = ely::refresh_account(&accounts[index])?;
+    accounts[index] = refreshed;
+    ely::save_accounts(&accounts)?;
+    ely::ensure_authlib_injector()?;
+    Ok(())
+}
+
+fn load_auth(settings: &LauncherSettings) -> Result<AuthContext, String> {
+    if let Some((player_name, player_uuid, access_token)) = env_auth_values()? {
+        return Ok(AuthContext {
+            player_name,
+            player_uuid,
+            access_token,
+            source: t("launch.auth_source_env"),
+            java_agent: None,
+        });
+    }
+    if let Some(active_id) = settings.active_ely_account.as_deref() {
+        let accounts = ely::load_accounts()?;
+        let account = ely::find_account(&accounts, active_id)
+            .cloned()
+            .ok_or_else(|| t("ely.error.account_missing").to_owned())?;
+        return Ok(AuthContext {
+            player_name: account.username,
+            player_uuid: account.id,
+            access_token: account.access_token,
+            source: t("launch.auth_source_ely"),
+            java_agent: Some(ely::injector_path()),
+        });
+    }
+    let profile = load_free_profile(&settings.minecraft_dir)?;
     Ok(AuthContext {
         player_name: profile.username,
         player_uuid: profile.uuid,
         access_token: "null".to_owned(),
         source: t("launch.auth_source_free"),
+        java_agent: None,
     })
+}
+
+/// Updates the `lang:` entry in the modpack's `options.txt` while preserving
+/// every other line and the original line endings.
+fn apply_game_language(game_dir: &Path, language_id: &str) -> Result<(), String> {
+    let code = lang::minecraft_code(language_id);
+    let path = game_dir.join("options.txt");
+    let existing = match std::fs::read(&path) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(tf!(
+                "launch.error.read_options",
+                path = path.display(),
+                error = error
+            ))
+        }
+    };
+    let updated = options_with_language(existing.as_deref(), code);
+    if existing.as_deref() == Some(updated.as_str()) {
+        return Ok(());
+    }
+    ely::replace_file_atomically(&path, updated.as_bytes()).map_err(|error| {
+        tf!(
+            "launch.error.write_options",
+            path = path.display(),
+            error = error
+        )
+    })
+}
+
+fn options_with_language(existing: Option<&str>, code: &str) -> String {
+    let Some(text) = existing else {
+        return format!("lang:{code}\n");
+    };
+    if text.is_empty() {
+        return format!("lang:{code}\n");
+    }
+    let crlf = text.contains("\r\n");
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let mut lines = Vec::new();
+    let mut replaced = false;
+    for raw in text.split('\n') {
+        let content = raw.strip_suffix('\r').unwrap_or(raw);
+        if content.starts_with("lang:") {
+            if !replaced {
+                lines.push(format!(
+                    "lang:{code}{}",
+                    if raw.ends_with('\r') { "\r" } else { "" }
+                ));
+                replaced = true;
+            }
+        } else {
+            lines.push(raw.to_owned());
+        }
+    }
+    let mut result = lines.join("\n");
+    if !replaced {
+        if text.ends_with('\n') {
+            result.push_str(&format!("lang:{code}{eol}"));
+        } else {
+            result.push_str(eol);
+            result.push_str(&format!("lang:{code}{eol}"));
+        }
+    }
+    result
 }
 
 fn build_classpath(minecraft_dir: &Path, version: &Version) -> Result<Vec<PathBuf>, String> {
@@ -1453,5 +1573,69 @@ mod tests {
             split_arguments("--server example.test --name \"hello world\""),
             vec!["--server", "example.test", "--name", "hello world"]
         );
+    }
+
+    #[test]
+    fn language_options_replace_only_the_lang_line_and_keep_crlf() {
+        let existing = "version:3955\r\nlang:en_us\r\nfov:0.0\r\nrenderDistance:12\r\n";
+        let updated = options_with_language(Some(existing), "ru_ru");
+        assert_eq!(
+            updated,
+            "version:3955\r\nlang:ru_ru\r\nfov:0.0\r\nrenderDistance:12\r\n"
+        );
+    }
+
+    #[test]
+    fn language_options_append_when_missing_and_create_new_files() {
+        assert_eq!(options_with_language(None, "ru_ru"), "lang:ru_ru\n");
+        assert_eq!(
+            options_with_language(Some("fov:0.0\nrenderDistance:12\n"), "ru_ru"),
+            "fov:0.0\nrenderDistance:12\nlang:ru_ru\n"
+        );
+        assert_eq!(
+            options_with_language(Some("fov:0.0\r\nrenderDistance:12"), "en_us"),
+            "fov:0.0\r\nrenderDistance:12\r\nlang:en_us\r\n"
+        );
+    }
+
+    #[test]
+    fn language_options_drop_duplicate_lang_lines() {
+        let existing = "lang:en_us\nfov:0.0\nlang:de_de\n";
+        assert_eq!(
+            options_with_language(Some(existing), "ru_ru"),
+            "lang:ru_ru\nfov:0.0\n"
+        );
+    }
+
+    #[test]
+    fn applying_game_language_creates_and_updates_the_pack_options_file() {
+        let directory = temp_directory();
+        std::fs::create_dir_all(&directory).unwrap();
+
+        apply_game_language(&directory, "ru").unwrap();
+        let options_path = directory.join("options.txt");
+        assert_eq!(
+            std::fs::read_to_string(&options_path).unwrap(),
+            "lang:ru_ru\n"
+        );
+
+        std::fs::write(&options_path, "lang:en_us\nfov:0.0\n").unwrap();
+        apply_game_language(&directory, "en").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&options_path).unwrap(),
+            "lang:en_us\nfov:0.0\n"
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn old_settings_files_without_an_ely_account_still_load() {
+        let settings: LauncherSettings = serde_json::from_str(
+            r#"{"minecraft_dir":"C:\\games\\.minecraft","selected_modpack":"modpack1"}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.active_ely_account, None);
+        assert_eq!(settings.selected_modpack, "modpack1");
     }
 }

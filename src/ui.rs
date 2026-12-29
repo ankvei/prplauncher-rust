@@ -1,14 +1,16 @@
+use crate::ely::{self, ElyAccount, ElyLoginResult};
 use crate::lang::{self, t, tf};
 use crate::launcher::{self, LauncherSettings, ModpackInfo, PackLaunchSettings};
 use crate::versions::{
     self, Catalog, CreateSpec, GameVersion, InstallProgress, LoaderType, LoaderVersion,
 };
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Stroke, Vec2};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,6 +69,34 @@ enum AppEvent {
         version_id: String,
         result: Result<(), String>,
     },
+    ElyAuthFinished(Result<ElyLoginResult, String>),
+    ElyRefreshFinished {
+        account_id: String,
+        result: Result<ElyAccount, String>,
+    },
+    ElySkinLoaded {
+        account_id: String,
+        result: Result<Option<Vec<u8>>, String>,
+    },
+}
+
+fn load_app_icon() -> egui::IconData {
+    let icon_image = image::load_from_memory(include_bytes!("icons/icon.png"))
+        .expect("embedded launcher icon must be a valid PNG")
+        .into_rgba8();
+    egui::IconData {
+        width: icon_image.width(),
+        height: icon_image.height(),
+        rgba: icon_image.into_raw(),
+    }
+}
+
+fn settings_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("prplauncher-settings")
+}
+
+fn create_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("prplauncher-create")
 }
 
 #[derive(Clone)]
@@ -77,18 +107,10 @@ struct IconTextures {
 }
 
 pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
-    let icon_image = image::load_from_memory(include_bytes!("icons/icon.png"))
-        .expect("embedded launcher icon must be a valid PNG")
-        .into_rgba8();
-    let icon = egui::IconData {
-        width: icon_image.width(),
-        height: icon_image.height(),
-        rgba: icon_image.into_raw(),
-    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PRP Launcher · by ankvei")
-            .with_icon(icon)
+            .with_icon(load_app_icon())
             .with_inner_size([980.0, 700.0])
             .with_min_inner_size([700.0, 540.0]),
         ..Default::default()
@@ -102,6 +124,7 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
 
 struct LauncherApp {
     settings: LauncherSettings,
+    icon: Arc<egui::IconData>,
     packs: Vec<ModpackInfo>,
     nickname: String,
     console: VecDeque<ConsoleLine>,
@@ -140,6 +163,24 @@ struct LauncherApp {
     repair_busy: bool,
     delete_pack_pending: Option<String>,
     pack_delete_busy: bool,
+    ely_accounts: Vec<ElyAccount>,
+    ely_window_open: bool,
+    ely_add_open: bool,
+    ely_login: String,
+    ely_password: String,
+    ely_totp: String,
+    ely_awaiting_totp: bool,
+    ely_totp_needs_focus: bool,
+    ely_auth_busy: bool,
+    ely_refresh_busy: Option<String>,
+    ely_error: Option<String>,
+    ely_message: Option<String>,
+    ely_remove_pending: Option<String>,
+    ely_client_token: String,
+    skin_textures: HashMap<String, egui::TextureHandle>,
+    skin_loading: HashSet<String>,
+    skin_errors: HashMap<String, String>,
+    fallback_skin: egui::TextureHandle,
 }
 
 impl LauncherApp {
@@ -154,10 +195,38 @@ impl LauncherApp {
             &settings.minecraft_dir,
             &settings.selected_modpack,
         );
+        let (ely_accounts, ely_load_error) = match ely::load_accounts() {
+            Ok(accounts) => (accounts, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let mut settings = settings;
+        if ely_load_error.is_none() {
+            if let Some(active_id) = settings.active_ely_account.clone() {
+                if !ely_accounts.iter().any(|account| account.id == active_id) {
+                    settings.active_ely_account = None;
+                    let _ = launcher::save_settings(&settings);
+                }
+            }
+        }
+        let fallback_pixels = ely::fallback_skin_preview();
+        let fallback_skin = cc.egui_ctx.load_texture(
+            "ely-skin-fallback",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [ely::SKIN_PREVIEW_WIDTH, ely::SKIN_PREVIEW_HEIGHT],
+                &fallback_pixels,
+            ),
+            egui::TextureOptions::NEAREST,
+        );
+        let startup_error = workspace_status
+            .as_ref()
+            .err()
+            .cloned()
+            .or_else(|| ely_load_error.clone());
         let (sender, receiver) = mpsc::channel();
         let mut app = Self {
             directory_edit: settings.minecraft_dir.display().to_string(),
             settings,
+            icon: Arc::new(load_app_icon()),
             packs,
             nickname,
             console: VecDeque::new(),
@@ -187,10 +256,7 @@ impl LauncherApp {
             loading_screen_marker_seen: false,
             menu_marker_seen: false,
             world_marker_seen: false,
-            status: workspace_status
-                .as_ref()
-                .err()
-                .map(|error| (error.clone(), true)),
+            status: startup_error.map(|error| (error, true)),
             clipboard_notice: None,
             settings_open: false,
             settings_draft: None,
@@ -214,12 +280,33 @@ impl LauncherApp {
             repair_busy: false,
             delete_pack_pending: None,
             pack_delete_busy: false,
+            ely_accounts,
+            ely_window_open: false,
+            ely_add_open: false,
+            ely_login: String::new(),
+            ely_password: String::new(),
+            ely_totp: String::new(),
+            ely_awaiting_totp: false,
+            ely_totp_needs_focus: false,
+            ely_auth_busy: false,
+            ely_refresh_busy: None,
+            ely_error: None,
+            ely_message: None,
+            ely_remove_pending: None,
+            ely_client_token: ely::generate_client_token(),
+            skin_textures: HashMap::new(),
+            skin_loading: HashSet::new(),
+            skin_errors: HashMap::new(),
+            fallback_skin,
         };
         app.push_console(t("app.ready"), false);
         match workspace_status {
             Ok(true) => app.push_console(t("console.workspace_created"), false),
             Ok(false) => {}
             Err(error) => app.push_console(tf!("console.workspace_failed", error = error), true),
+        }
+        if let Some(error) = ely_load_error {
+            app.push_console(error, true);
         }
         app
     }
@@ -231,6 +318,224 @@ impl LauncherApp {
         });
         while self.console.len() > MAX_CONSOLE_LINES {
             self.console.pop_front();
+        }
+    }
+
+    fn active_ely_account(&self) -> Option<&ElyAccount> {
+        let active_id = self.settings.active_ely_account.as_deref()?;
+        self.ely_accounts
+            .iter()
+            .find(|account| account.id == active_id)
+    }
+
+    fn commit_nickname(&mut self, report_error: bool) -> bool {
+        if self.active_ely_account().is_some() {
+            return true;
+        }
+        match launcher::save_free_nickname(&self.settings.minecraft_dir, &self.nickname) {
+            Ok(profile) => {
+                self.nickname = profile.username;
+                true
+            }
+            Err(error) => {
+                if report_error {
+                    self.status = Some((error, true));
+                }
+                false
+            }
+        }
+    }
+
+    fn reset_ely_add_form(&mut self) {
+        self.ely_add_open = false;
+        self.ely_login.clear();
+        self.ely_password.clear();
+        self.ely_totp.clear();
+        self.ely_awaiting_totp = false;
+        self.ely_totp_needs_focus = false;
+        self.ely_client_token = ely::generate_client_token();
+    }
+
+    fn open_ely_window(&mut self, ctx: &egui::Context) {
+        self.ely_window_open = true;
+        self.ely_error = None;
+        self.ely_message = None;
+        self.ely_remove_pending = None;
+        self.ensure_ely_skins(ctx);
+    }
+
+    fn ensure_ely_skins(&mut self, ctx: &egui::Context) {
+        let accounts: Vec<(String, String)> = self
+            .ely_accounts
+            .iter()
+            .map(|account| (account.id.clone(), account.username.clone()))
+            .collect();
+        for (account_id, username) in accounts {
+            self.request_skin(ctx, &account_id, &username);
+        }
+    }
+
+    fn request_skin(&mut self, ctx: &egui::Context, account_id: &str, username: &str) {
+        if self.skin_textures.contains_key(account_id) || self.skin_loading.contains(account_id) {
+            return;
+        }
+        if let Some(bytes) = ely::load_cached_skin(account_id) {
+            if let Ok(preview) = ely::compose_skin_preview(&bytes) {
+                self.set_skin_texture(ctx, account_id, &preview);
+                self.skin_errors.remove(account_id);
+                return;
+            }
+        }
+        self.skin_loading.insert(account_id.to_owned());
+        self.skin_errors.remove(account_id);
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        let account_id = account_id.to_owned();
+        let username = username.to_owned();
+        thread::spawn(move || {
+            let result = ely::fetch_skin_bytes(&username);
+            let _ = sender.send(AppEvent::ElySkinLoaded { account_id, result });
+            let _ = ctx.request_repaint();
+        });
+    }
+
+    fn set_skin_texture(&mut self, ctx: &egui::Context, account_id: &str, preview: &[u8]) {
+        if preview.len() != ely::SKIN_PREVIEW_WIDTH * ely::SKIN_PREVIEW_HEIGHT * 4 {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [ely::SKIN_PREVIEW_WIDTH, ely::SKIN_PREVIEW_HEIGHT],
+            preview,
+        );
+        let texture = ctx.load_texture(
+            format!("ely-skin-{account_id}"),
+            image,
+            egui::TextureOptions::NEAREST,
+        );
+        self.skin_textures.insert(account_id.to_owned(), texture);
+    }
+
+    fn set_active_ely_account(&mut self, account_id: Option<String>, message: Option<String>) {
+        self.settings.active_ely_account = account_id;
+        match launcher::save_settings(&self.settings) {
+            Ok(()) => {
+                if let Some(message) = message {
+                    self.ely_message = Some(message);
+                    self.ely_error = None;
+                }
+            }
+            Err(error) => {
+                self.ely_message = None;
+                self.ely_error = Some(error);
+            }
+        }
+    }
+
+    fn select_ely_account(&mut self, account: &ElyAccount) {
+        self.set_active_ely_account(
+            Some(account.id.clone()),
+            Some(tf!("ely.selected_message", name = account.username)),
+        );
+        self.push_console(tf!("console.ely_selected", name = account.username), false);
+    }
+
+    fn remove_ely_account(&mut self, account: &ElyAccount) {
+        self.ely_accounts.retain(|existing| existing.id != account.id);
+        let mut error = ely::save_accounts(&self.ely_accounts).err();
+        let was_active =
+            self.settings.active_ely_account.as_deref() == Some(account.id.as_str());
+        if was_active {
+            self.settings.active_ely_account = None;
+            if error.is_none() {
+                error = launcher::save_settings(&self.settings).err();
+            }
+        }
+        self.ely_remove_pending = None;
+        self.skin_textures.remove(&account.id);
+        self.skin_errors.remove(&account.id);
+        self.skin_loading.remove(&account.id);
+        ely::remove_cached_skin(&account.id);
+        self.push_console(tf!("console.ely_removed", name = account.username), false);
+        if let Some(error) = error {
+            self.ely_message = None;
+            self.ely_error = Some(error);
+        } else {
+            self.ely_error = None;
+            self.ely_message = Some(if was_active {
+                t("ely.playing_offline_message").to_owned()
+            } else {
+                tf!("ely.removed_message", name = account.username)
+            });
+        }
+        let account = account.clone();
+        thread::spawn(move || {
+            let _ = ely::invalidate_account(&account);
+        });
+    }
+
+    fn start_ely_refresh(&mut self, ctx: &egui::Context, account: &ElyAccount) {
+        if self.ely_refresh_busy.is_some() {
+            return;
+        }
+        self.ely_refresh_busy = Some(account.id.clone());
+        self.ely_error = None;
+        self.ely_message = None;
+        let account = account.clone();
+        let account_id = account.id.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = ely::refresh_account(&account);
+            let _ = sender.send(AppEvent::ElyRefreshFinished { account_id, result });
+            let _ = ctx.request_repaint();
+        });
+    }
+
+    fn submit_ely_login(&mut self, ctx: &egui::Context) {
+        if self.ely_auth_busy {
+            return;
+        }
+        let login = self.ely_login.trim().to_owned();
+        let password = self.ely_password.clone();
+        if login.is_empty() || password.is_empty() {
+            self.ely_error = Some(t("ely.error.credentials_required").to_owned());
+            return;
+        }
+        let totp = if self.ely_awaiting_totp {
+            let code = self.ely_totp.trim().to_owned();
+            if code.is_empty() {
+                self.ely_error = Some(t("ely.error.totp_required").to_owned());
+                return;
+            }
+            Some(code)
+        } else {
+            None
+        };
+        self.ely_auth_busy = true;
+        self.ely_error = None;
+        self.ely_message = None;
+        let client_token = self.ely_client_token.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = ely::authenticate(&login, &password, totp.as_deref(), &client_token);
+            let _ = sender.send(AppEvent::ElyAuthFinished(result));
+            let _ = ctx.request_repaint();
+        });
+    }
+
+    fn set_child_viewports_visible(&self, ctx: &egui::Context, visible: bool) {
+        if self.settings_open {
+            ctx.send_viewport_cmd_to(
+                settings_viewport_id(),
+                egui::ViewportCommand::Visible(visible),
+            );
+        }
+        if self.create_open {
+            ctx.send_viewport_cmd_to(
+                create_viewport_id(),
+                egui::ViewportCommand::Visible(visible),
+            );
         }
     }
 
@@ -285,13 +590,15 @@ impl LauncherApp {
             return;
         }
         self.launch_clock = Some(Instant::now());
-        match launcher::save_free_nickname(&self.settings.minecraft_dir, &self.nickname) {
-            Ok(profile) => self.nickname = profile.username,
-            Err(error) => {
-                self.launch_clock = None;
-                self.status = Some((error.clone(), true));
-                self.push_console(error, true);
-                return;
+        if self.active_ely_account().is_none() {
+            match launcher::save_free_nickname(&self.settings.minecraft_dir, &self.nickname) {
+                Ok(profile) => self.nickname = profile.username,
+                Err(error) => {
+                    self.launch_clock = None;
+                    self.status = Some((error.clone(), true));
+                    self.push_console(error, true);
+                    return;
+                }
             }
         }
         self.launch_in_progress = true;
@@ -484,6 +791,7 @@ impl LauncherApp {
                     );
                     if self.settings.hide_launcher_during_game {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        self.set_child_viewports_visible(ctx, false);
                     }
                 }
                 AppEvent::GameExited(code) => {
@@ -492,6 +800,7 @@ impl LauncherApp {
                     self.status = Some((tf!("status.game_exited", code = code), code != 0));
                     self.push_console(tf!("console.game_exited", code = code), code != 0);
                     if self.settings.hide_launcher_during_game {
+                        self.set_child_viewports_visible(ctx, true);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -502,6 +811,7 @@ impl LauncherApp {
                     self.status = Some((error.clone(), true));
                     self.push_console(error, true);
                     if self.settings.hide_launcher_during_game {
+                        self.set_child_viewports_visible(ctx, true);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -613,6 +923,133 @@ impl LauncherApp {
                         Err(error) => {
                             self.status = Some((error.clone(), true));
                             self.push_console(error, true);
+                        }
+                    }
+                }
+                AppEvent::ElyAuthFinished(result) => {
+                    self.ely_auth_busy = false;
+                    match result {
+                        Ok(ElyLoginResult::Success(account)) => {
+                            match self
+                                .ely_accounts
+                                .iter_mut()
+                                .find(|existing| existing.id == account.id)
+                            {
+                                Some(existing) => *existing = account.clone(),
+                                None => self.ely_accounts.push(account.clone()),
+                            }
+                            let mut save_error = ely::save_accounts(&self.ely_accounts).err();
+                            self.reset_ely_add_form();
+                            self.skin_textures.remove(&account.id);
+                            self.skin_errors.remove(&account.id);
+                            self.skin_loading.remove(&account.id);
+                            ely::remove_cached_skin(&account.id);
+                            self.request_skin(ctx, &account.id, &account.username);
+                            self.settings.active_ely_account = Some(account.id.clone());
+                            if save_error.is_none() {
+                                save_error = launcher::save_settings(&self.settings).err();
+                            }
+                            self.push_console(
+                                tf!("console.ely_added", name = account.username),
+                                false,
+                            );
+                            if let Some(error) = save_error {
+                                self.ely_message = None;
+                                self.ely_error = Some(error);
+                            } else {
+                                self.ely_error = None;
+                                self.ely_message = Some(tf!(
+                                    "ely.added_message",
+                                    name = account.username
+                                ));
+                            }
+                        }
+                        Ok(ElyLoginResult::TwoFactorRequired) => {
+                            self.ely_awaiting_totp = true;
+                            self.ely_totp_needs_focus = true;
+                            self.ely_totp.clear();
+                            self.ely_error = None;
+                            self.ely_message = None;
+                        }
+                        Err(error) => {
+                            self.ely_message = None;
+                            self.ely_error = Some(error);
+                            if self.ely_awaiting_totp && self.ely_add_open {
+                                self.ely_totp_needs_focus = true;
+                            }
+                        }
+                    }
+                }
+                AppEvent::ElyRefreshFinished {
+                    account_id,
+                    result,
+                } => {
+                    if self.ely_refresh_busy.as_deref() == Some(account_id.as_str()) {
+                        self.ely_refresh_busy = None;
+                    }
+                    match result {
+                        Ok(updated) => {
+                            let Some(existing) =
+                                self.ely_accounts.iter_mut().find(|a| a.id == account_id)
+                            else {
+                                continue;
+                            };
+                            *existing = updated.clone();
+                            let save_error = ely::save_accounts(&self.ely_accounts).err();
+                            self.skin_textures.remove(&account_id);
+                            self.skin_errors.remove(&account_id);
+                            self.skin_loading.remove(&account_id);
+                            ely::remove_cached_skin(&account_id);
+                            self.request_skin(ctx, &updated.id, &updated.username);
+                            if let Some(error) = save_error {
+                                self.ely_message = None;
+                                self.ely_error = Some(error);
+                            } else {
+                                self.ely_error = None;
+                                self.ely_message =
+                                    Some(tf!("ely.refreshed_message", name = updated.username));
+                                self.push_console(
+                                    tf!("console.ely_refreshed", name = updated.username),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            self.ely_message = None;
+                            self.ely_error = Some(error);
+                        }
+                    }
+                }
+                AppEvent::ElySkinLoaded {
+                    account_id,
+                    result,
+                } => {
+                    self.skin_loading.remove(&account_id);
+                    if !self
+                        .ely_accounts
+                        .iter()
+                        .any(|account| account.id == account_id)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(bytes)) => match ely::compose_skin_preview(&bytes) {
+                            Ok(preview) => {
+                                self.skin_errors.remove(&account_id);
+                                self.set_skin_texture(ctx, &account_id, &preview);
+                                let _ = ely::cache_skin(&account_id, &bytes);
+                            }
+                            Err(error) => {
+                                self.skin_errors.insert(account_id, error);
+                            }
+                        },
+                        Ok(None) => {
+                            self.skin_errors.remove(&account_id);
+                            self.skin_textures.remove(&account_id);
+                            ely::remove_cached_skin(&account_id);
+                        }
+                        Err(error) => {
+                            self.skin_errors.insert(account_id, error);
                         }
                     }
                 }
@@ -736,18 +1173,33 @@ impl LauncherApp {
                             t("header.settings"),
                             PANEL_LIGHT,
                         ) {
-                            self.settings_draft = Some(self.settings.clone());
-                            self.directory_edit = self.settings.minecraft_dir.display().to_string();
-                            self.pack_launch_settings = launcher::load_pack_launch_settings(
-                                &self.settings.minecraft_dir,
-                                &self.settings.selected_modpack,
-                            );
-                            self.settings_open = true;
+                            if self.settings_open {
+                                ctx.send_viewport_cmd_to(
+                                    settings_viewport_id(),
+                                    egui::ViewportCommand::Focus,
+                                );
+                            } else {
+                                self.settings_draft = Some(self.settings.clone());
+                                self.directory_edit =
+                                    self.settings.minecraft_dir.display().to_string();
+                                self.pack_launch_settings = launcher::load_pack_launch_settings(
+                                    &self.settings.minecraft_dir,
+                                    &self.settings.selected_modpack,
+                                );
+                                self.settings_open = true;
+                            }
                         }
                     });
                 });
             });
         ui.add_space(14.0);
+        let active_ely = self.active_ely_account().cloned();
+        let ely_tooltip = match &active_ely {
+            Some(account) => tf!("main.ely_account_active", account = account.username),
+            None => t("main.ely_account").to_owned(),
+        };
+        let mut nickname_commit = false;
+        let mut ely_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(t("main.nickname"))
@@ -758,16 +1210,44 @@ impl LauncherApp {
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding.y = 0.0;
                 ui.spacing_mut().interact_size.y = 18.0;
-                ui.add_sized(
-                    [ui.available_width().min(205.0), 18.0],
-                    egui::TextEdit::singleline(&mut self.nickname)
-                        .text_color(Color32::WHITE)
-                        .hint_text(
-                            RichText::new(t("main.nickname_hint"))
-                                .color(Color32::from_rgb(175, 190, 198)),
-                        ),
-                );
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let width = ui.available_width().min(205.0);
+                if let Some(account) = &active_ely {
+                    let mut display = account.username.clone();
+                    ui.add_sized(
+                        [width, 18.0],
+                        egui::TextEdit::singleline(&mut display)
+                            .interactive(false)
+                            .text_color(MUTED),
+                    )
+                    .on_hover_text(t("main.nickname_ely_locked"));
+                } else {
+                    let response = ui.add_sized(
+                        [width, 18.0],
+                        egui::TextEdit::singleline(&mut self.nickname)
+                            .text_color(Color32::WHITE)
+                            .hint_text(
+                                RichText::new(t("main.nickname_hint"))
+                                    .color(Color32::from_rgb(175, 190, 198)),
+                            ),
+                    );
+                    if response.lost_focus()
+                        || (response.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        nickname_commit = true;
+                    }
+                }
+                if draw_ely_button(ui, active_ely.is_some(), &ely_tooltip) {
+                    ely_clicked = true;
+                }
             });
+            if nickname_commit {
+                self.commit_nickname(true);
+            }
+            if ely_clicked {
+                self.open_ely_window(ctx);
+            }
             ui.add_space(14.0);
             ui.label(
                 RichText::new(t("main.pack"))
@@ -798,8 +1278,15 @@ impl LauncherApp {
                 && !self.install_busy
                 && !self.pack_delete_busy
             {
-                self.create_open = true;
-                self.ensure_catalog();
+                if self.create_open {
+                    ctx.send_viewport_cmd_to(
+                        create_viewport_id(),
+                        egui::ViewportCommand::Focus,
+                    );
+                } else {
+                    self.create_open = true;
+                    self.ensure_catalog();
+                }
             }
             if ui
                 .add_enabled(
@@ -1026,173 +1513,586 @@ impl LauncherApp {
         }
     }
 
+    fn draw_ely_window(&mut self, ctx: &egui::Context) {
+        if !self.ely_window_open {
+            return;
+        }
+        let mut open = true;
+        let accounts = self.ely_accounts.clone();
+        let active_id = self.settings.active_ely_account.clone();
+        let mut select_id: Option<String> = None;
+        let mut refresh_id: Option<String> = None;
+        let mut open_skin_page = false;
+        let mut confirm_remove_id: Option<String> = None;
+        let mut cancel_remove = false;
+        let mut remove_id: Option<String> = None;
+        let mut play_without = false;
+        let mut start_add = false;
+        let mut submit_login = false;
+        let mut cancel_add = false;
+        let mut close_window = false;
+        let active_account_missing = active_id
+            .as_deref()
+            .is_some_and(|id| !accounts.iter().any(|account| account.id == id));
+
+        egui::Window::new(t("ely.window_title"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                set_light_controls(ui);
+                ui.label(
+                    RichText::new(t("ely.info"))
+                        .size(11.0)
+                        .color(Color32::from_rgb(90, 110, 118)),
+                );
+                ui.add_space(2.0);
+                if let Some(message) = &self.ely_message {
+                    ui.colored_label(Color32::from_rgb(24, 118, 68), message);
+                }
+                if let Some(error) = &self.ely_error {
+                    ui.colored_label(Color32::DARK_RED, error);
+                }
+                ui.add_space(4.0);
+                if accounts.is_empty() {
+                    ui.label(t("ely.no_accounts"));
+                    if active_account_missing
+                        && dialog_button(
+                            ui,
+                            t("ely.play_without"),
+                            Color32::from_rgb(34, 103, 126),
+                        )
+                    {
+                        play_without = true;
+                    }
+                } else {
+                    for account in &accounts {
+                        let is_active = active_id.as_deref() == Some(account.id.as_str());
+                        let removing =
+                            self.ely_remove_pending.as_deref() == Some(account.id.as_str());
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(222, 234, 239))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_active {
+                                    Color32::from_rgb(46, 140, 80)
+                                } else {
+                                    Color32::from_rgb(198, 213, 220)
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let texture = self
+                                        .skin_textures
+                                        .get(&account.id)
+                                        .unwrap_or(&self.fallback_skin);
+                                    ui.add(
+                                        egui::Image::new((
+                                            texture.id(),
+                                            Vec2::new(32.0, 64.0),
+                                        ))
+                                        .fit_to_exact_size(Vec2::new(32.0, 64.0)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&account.username)
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(DARK_TEXT),
+                                            );
+                                            if is_active {
+                                                ui.label(
+                                                    RichText::new(t("ely.active_badge"))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(24, 118, 68)),
+                                                );
+                                            }
+                                        });
+                                        if !account.login.trim().is_empty() {
+                                            ui.label(
+                                                RichText::new(tf!(
+                                                    "ely.login_label",
+                                                    login = account.login
+                                                ))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(90, 110, 118)),
+                                            );
+                                        }
+                                        if self.skin_loading.contains(&account.id) {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new(t("ely.skin_loading"))
+                                                        .size(11.0)
+                                                        .color(DARK_TEXT),
+                                                );
+                                            });
+                                        } else if let Some(error) =
+                                            self.skin_errors.get(&account.id)
+                                        {
+                                            ui.label(
+                                                RichText::new(tf!(
+                                                    "ely.skin_error",
+                                                    error = error
+                                                ))
+                                                .size(11.0)
+                                                .color(Color32::DARK_RED),
+                                            );
+                                        }
+                                        ui.add_space(2.0);
+                                        if removing {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(t("ely.remove_confirm"))
+                                                        .strong()
+                                                        .color(DARK_TEXT),
+                                                );
+                                                if dialog_button(
+                                                    ui,
+                                                    t("ely.remove"),
+                                                    Color32::from_rgb(177, 52, 70),
+                                                ) {
+                                                    remove_id = Some(account.id.clone());
+                                                }
+                                                if dialog_button(
+                                                    ui,
+                                                    t("common.cancel"),
+                                                    Color32::from_rgb(34, 103, 126),
+                                                ) {
+                                                    cancel_remove = true;
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                if is_active {
+                                                    if dialog_button(
+                                                        ui,
+                                                        t("ely.play_without"),
+                                                        Color32::from_rgb(34, 103, 126),
+                                                    ) {
+                                                        play_without = true;
+                                                    }
+                                                } else if dialog_button(
+                                                    ui,
+                                                    t("ely.select"),
+                                                    Color32::from_rgb(34, 103, 126),
+                                                ) {
+                                                    select_id = Some(account.id.clone());
+                                                }
+                                                let refreshing = self
+                                                    .ely_refresh_busy
+                                                    .as_deref()
+                                                    == Some(account.id.as_str());
+                                                if ui
+                                                    .add_enabled(
+                                                        self.ely_refresh_busy.is_none(),
+                                                        egui::Button::new(
+                                                            RichText::new(if refreshing {
+                                                                t("ely.refreshing")
+                                                            } else {
+                                                                t("ely.refresh")
+                                                            })
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                        )
+                                                        .fill(PINK)
+                                                        .min_size(Vec2::new(92.0, 34.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    refresh_id = Some(account.id.clone());
+                                                }
+                                                if dialog_button(
+                                                    ui,
+                                                    t("ely.change_skin"),
+                                                    Color32::from_rgb(34, 103, 126),
+                                                ) {
+                                                    open_skin_page = true;
+                                                }
+                                                if dialog_button(
+                                                    ui,
+                                                    t("ely.remove"),
+                                                    Color32::from_rgb(150, 60, 72),
+                                                ) {
+                                                    confirm_remove_id = Some(account.id.clone());
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                if !self.ely_add_open {
+                    ui.horizontal(|ui| {
+                        let label = if accounts.is_empty() {
+                            t("ely.add_account")
+                        } else {
+                            t("ely.add_another")
+                        };
+                        if dialog_button(ui, label, PINK) {
+                            start_add = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.heading(if accounts.is_empty() {
+                            t("ely.add_heading")
+                        } else {
+                            t("ely.add_another_heading")
+                        });
+                        if self.ely_auth_busy {
+                            ui.spinner();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(t("ely.add_hint"))
+                            .size(11.0)
+                            .color(Color32::from_rgb(90, 110, 118)),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(t("ely.login"));
+                        ui.add_sized(
+                            [ui.available_width().min(320.0), 28.0],
+                            egui::TextEdit::singleline(&mut self.ely_login)
+                                .text_color(Color32::WHITE)
+                                .hint_text(t("ely.login_hint")),
+                        );
+                    });
+                    let mut password_enter = false;
+                    ui.horizontal(|ui| {
+                        ui.label(t("ely.password"));
+                        let response = ui.add_sized(
+                            [ui.available_width().min(320.0), 28.0],
+                            egui::TextEdit::singleline(&mut self.ely_password)
+                                .password(true)
+                                .text_color(Color32::WHITE)
+                                .hint_text(t("ely.password_hint")),
+                        );
+                        if !self.ely_awaiting_totp
+                            && response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            password_enter = true;
+                        }
+                    });
+                    if self.ely_awaiting_totp {
+                        ui.label(
+                            RichText::new(t("ely.totp_required"))
+                                .size(11.0)
+                                .strong()
+                                .color(DARK_TEXT),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(t("ely.totp"));
+                            let response = ui.add_sized(
+                                [ui.available_width().min(220.0), 28.0],
+                                egui::TextEdit::singleline(&mut self.ely_totp)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(t("ely.totp_hint")),
+                            );
+                            if self.ely_totp_needs_focus {
+                                response.request_focus();
+                                self.ely_totp_needs_focus = false;
+                            }
+                            if response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                submit_login = true;
+                            }
+                        });
+                    }
+                    if password_enter {
+                        submit_login = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let submit_label = if self.ely_awaiting_totp {
+                            t("ely.submit_totp")
+                        } else {
+                            t("ely.sign_in")
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.ely_auth_busy,
+                                egui::Button::new(
+                                    RichText::new(submit_label)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(PINK)
+                                .min_size(Vec2::new(120.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            submit_login = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.ely_auth_busy,
+                                egui::Button::new(
+                                    RichText::new(t("common.cancel")).color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(34, 103, 126))
+                                .min_size(Vec2::new(92.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel_add = true;
+                        }
+                        if self.ely_auth_busy {
+                            ui.label(t("ely.signing_in"));
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if dialog_button(ui, t("ely.close"), Color32::from_rgb(34, 103, 126)) {
+                        close_window = true;
+                    }
+                });
+            });
+
+        if !open || close_window {
+            self.ely_window_open = false;
+            self.ely_remove_pending = None;
+            if !self.ely_auth_busy {
+                self.reset_ely_add_form();
+            }
+        }
+        if let Some(id) = confirm_remove_id {
+            self.ely_remove_pending = Some(id);
+        }
+        if cancel_remove {
+            self.ely_remove_pending = None;
+        }
+        if let Some(id) = remove_id {
+            if let Some(account) = accounts.iter().find(|account| account.id == id).cloned() {
+                self.remove_ely_account(&account);
+            }
+        }
+        if let Some(id) = select_id {
+            if let Some(account) = accounts.iter().find(|account| account.id == id).cloned() {
+                self.select_ely_account(&account);
+            }
+        }
+        if let Some(id) = refresh_id {
+            if let Some(account) = accounts.iter().find(|account| account.id == id).cloned() {
+                self.start_ely_refresh(ctx, &account);
+            }
+        }
+        if open_skin_page {
+            if let Err(error) = ely::open_url(ely::SKIN_PAGE_URL) {
+                self.ely_message = None;
+                self.ely_error = Some(error);
+            }
+        }
+        if play_without {
+            self.set_active_ely_account(None, Some(t("ely.playing_offline_message").to_owned()));
+            self.push_console(t("console.ely_offline").to_owned(), false);
+        }
+        if start_add {
+            self.reset_ely_add_form();
+            self.ely_add_open = true;
+            self.ely_error = None;
+            self.ely_message = None;
+        }
+        if cancel_add {
+            self.reset_ely_add_form();
+        }
+        if submit_login {
+            self.submit_ely_login(ctx);
+        }
+    }
+
     fn draw_settings(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
         }
-        let mut close = false;
-        let mut window_open = true;
-        let mut save = false;
-        let mut browse_directory = false;
-        let mut browse_java = false;
-        egui::Window::new(t("settings.window_title"))
-            .open(&mut window_open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([620.0, 600.0])
-            .show(ctx, |ui| {
-                set_light_controls(ui);
-                let Some(draft) = self.settings_draft.as_mut() else {
-                    return;
-                };
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading(t("settings.section.game_folder"));
-                    ui.horizontal_wrapped(|ui| {
-                        let response = ui.add_sized(
-                            [ui.available_width().min(430.0), 32.0],
-                            egui::TextEdit::singleline(&mut self.directory_edit)
-                                .text_color(Color32::WHITE),
-                        );
-                        if response.changed() {
-                            draft.minecraft_dir = PathBuf::from(&self.directory_edit);
-                        }
-                        if dialog_button(ui, t("common.browse"), Color32::from_rgb(34, 103, 126)) {
-                            browse_directory = true;
-                        }
-                    });
-                    ui.separator();
-                    ui.heading(t("settings.section.window_language"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(t("settings.resolution"));
-                        with_white_input(ui, |ui| {
-                            ui.add(egui::DragValue::new(&mut draft.width).range(320..=7680));
-                        });
-                        ui.label("×");
-                        with_white_input(ui, |ui| {
-                            ui.add(egui::DragValue::new(&mut draft.height).range(240..=4320));
-                        });
-                        ui.checkbox(&mut draft.fullscreen, t("settings.fullscreen"));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(t("settings.launcher_language"));
-                        let languages = lang::available();
-                        let selected_name = languages
-                            .iter()
-                            .find(|language| language.id == draft.launcher_language)
-                            .map(|language| language.name.clone())
-                            .unwrap_or_else(|| draft.launcher_language.clone());
-                        with_white_input(ui, |ui| {
-                            egui::ComboBox::from_id_salt("settings-launcher-language")
-                                .selected_text(selected_name)
-                                .width(150.0)
-                                .show_ui(ui, |ui| {
-                                    set_light_controls(ui);
-                                    for language in &languages {
-                                        ui.selectable_value(
-                                            &mut draft.launcher_language,
-                                            language.id.to_owned(),
-                                            &language.name,
-                                        );
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("settings.window_title"))
+            .with_icon(self.icon.clone())
+            .with_inner_size([620.0, 600.0])
+            .with_min_inner_size([460.0, 360.0])
+            .with_resizable(true)
+            .with_app_id("prplauncher-settings");
+        let (close, save, browse_directory, browse_java) = ctx.show_viewport_immediate(
+            settings_viewport_id(),
+            builder,
+            |ui, _class| {
+                let mut close = ui.input(|i| i.viewport().close_requested());
+                let mut save = false;
+                let mut browse_directory = false;
+                let mut browse_java = false;
+                egui::Frame::new()
+                    .fill(LIGHT)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        set_light_controls(ui);
+                        let Some(draft) = self.settings_draft.as_mut() else {
+                            return;
+                        };
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.heading(t("settings.section.game_folder"));
+                                ui.horizontal_wrapped(|ui| {
+                                    let response = ui.add_sized(
+                                        [ui.available_width().min(430.0), 32.0],
+                                        egui::TextEdit::singleline(&mut self.directory_edit)
+                                            .text_color(Color32::WHITE),
+                                    );
+                                    if response.changed() {
+                                        draft.minecraft_dir = PathBuf::from(&self.directory_edit);
+                                    }
+                                    if dialog_button(ui, t("common.browse"), Color32::from_rgb(34, 103, 126)) {
+                                        browse_directory = true;
                                     }
                                 });
-                        });
-                    });
-                    ui.checkbox(
-                        &mut draft.use_launcher_language,
-                        t("settings.use_launcher_language"),
-                    );
-                    ui.checkbox(
-                        &mut draft.hide_launcher_during_game,
-                        t("settings.hide_launcher"),
-                    );
-                    ui.separator();
-                    ui.heading(t("settings.section.arguments"));
-                    ui.add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::TextEdit::singleline(&mut draft.minecraft_arguments)
-                            .text_color(Color32::WHITE)
-                            .hint_text(t("settings.arguments_hint")),
-                    );
-                    ui.separator();
-                    ui.heading(t("settings.section.java_memory"));
-                    ui.horizontal_wrapped(|ui| {
-                        let java = draft
-                            .java_path
-                            .as_ref()
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| t("settings.java_auto").to_owned());
-                        ui.label(RichText::new(java).color(DARK_TEXT));
-                        if dialog_button(
-                            ui,
-                            t("settings.browse_java"),
-                            Color32::from_rgb(34, 103, 126),
-                        ) {
-                            browse_java = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(t("settings.launcher_memory"));
-                        with_visible_slider(ui, |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut draft.memory_mb, 512..=16247)
-                                    .step_by(256.0)
-                                    .show_value(false),
-                            );
-                        });
-                        with_white_input(ui, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut draft.memory_mb)
-                                    .range(512..=16247)
-                                    .suffix(t("common.mb_suffix")),
-                            );
-                        });
-                    });
-                    ui.separator();
-                    ui.heading(tf!(
-                        "settings.section.pack_memory",
-                        pack = self.settings.selected_modpack
-                    ));
-                    ui.checkbox(
-                        &mut self.pack_launch_settings.use_launcher_memory,
-                        t("settings.use_launcher_memory"),
-                    );
-                    if !self.pack_launch_settings.use_launcher_memory {
-                        ui.horizontal(|ui| {
-                            ui.label(t("settings.pack_memory"));
-                            with_visible_slider(ui, |ui| {
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.pack_launch_settings.memory_mb,
-                                        512..=16247,
-                                    )
-                                    .step_by(256.0)
-                                    .show_value(false),
+                                ui.separator();
+                                ui.heading(t("settings.section.window_language"));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(t("settings.resolution"));
+                                    with_white_input(ui, |ui| {
+                                        ui.add(egui::DragValue::new(&mut draft.width).range(320..=7680));
+                                    });
+                                    ui.label("├Ч");
+                                    with_white_input(ui, |ui| {
+                                        ui.add(egui::DragValue::new(&mut draft.height).range(240..=4320));
+                                    });
+                                    ui.checkbox(&mut draft.fullscreen, t("settings.fullscreen"));
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(t("settings.launcher_language"));
+                                    let languages = lang::available();
+                                    let selected_name = languages
+                                        .iter()
+                                        .find(|language| language.id == draft.launcher_language)
+                                        .map(|language| language.name.clone())
+                                        .unwrap_or_else(|| draft.launcher_language.clone());
+                                    with_white_input(ui, |ui| {
+                                        egui::ComboBox::from_id_salt("settings-launcher-language")
+                                            .selected_text(selected_name)
+                                            .width(150.0)
+                                            .show_ui(ui, |ui| {
+                                                set_light_controls(ui);
+                                                for language in &languages {
+                                                    ui.selectable_value(
+                                                        &mut draft.launcher_language,
+                                                        language.id.to_owned(),
+                                                        &language.name,
+                                                    );
+                                                }
+                                            });
+                                    });
+                                });
+                                ui.checkbox(
+                                    &mut draft.use_launcher_language,
+                                    t("settings.use_launcher_language"),
                                 );
-                            });
-                            with_white_input(ui, |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.pack_launch_settings.memory_mb)
-                                        .range(512..=16247)
-                                        .suffix(t("common.mb_suffix")),
+                                ui.checkbox(
+                                    &mut draft.hide_launcher_during_game,
+                                    t("settings.hide_launcher"),
                                 );
+                                ui.separator();
+                                ui.heading(t("settings.section.arguments"));
+                                ui.add_sized(
+                                    [ui.available_width(), 34.0],
+                                    egui::TextEdit::singleline(&mut draft.minecraft_arguments)
+                                        .text_color(Color32::WHITE)
+                                        .hint_text(t("settings.arguments_hint")),
+                                );
+                                ui.separator();
+                                ui.heading(t("settings.section.java_memory"));
+                                ui.horizontal_wrapped(|ui| {
+                                    let java = draft
+                                        .java_path
+                                        .as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| t("settings.java_auto").to_owned());
+                                    ui.label(RichText::new(java).color(DARK_TEXT));
+                                    if dialog_button(
+                                        ui,
+                                        t("settings.browse_java"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    ) {
+                                        browse_java = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(t("settings.launcher_memory"));
+                                    with_visible_slider(ui, |ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut draft.memory_mb, 512..=16247)
+                                                .step_by(256.0)
+                                                .show_value(false),
+                                        );
+                                    });
+                                    with_white_input(ui, |ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut draft.memory_mb)
+                                                .range(512..=16247)
+                                                .suffix(t("common.mb_suffix")),
+                                        );
+                                    });
+                                });
+                                ui.separator();
+                                ui.heading(tf!(
+                                    "settings.section.pack_memory",
+                                    pack = self.settings.selected_modpack
+                                ));
+                                ui.checkbox(
+                                    &mut self.pack_launch_settings.use_launcher_memory,
+                                    t("settings.use_launcher_memory"),
+                                );
+                                if !self.pack_launch_settings.use_launcher_memory {
+                                    ui.horizontal(|ui| {
+                                        ui.label(t("settings.pack_memory"));
+                                        with_visible_slider(ui, |ui| {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.pack_launch_settings.memory_mb,
+                                                    512..=16247,
+                                                )
+                                                .step_by(256.0)
+                                                .show_value(false),
+                                            );
+                                        });
+                                        with_white_input(ui, |ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.pack_launch_settings.memory_mb)
+                                                    .range(512..=16247)
+                                                    .suffix(t("common.mb_suffix")),
+                                            );
+                                        });
+                                    });
+                                }
+                                if let Some((message, error)) = &self.status {
+                                    ui.colored_label(if *error { Color32::DARK_RED } else { GREEN }, message);
+                                }
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if dialog_button(ui, t("common.save"), PINK) {
+                                        save = true;
+                                    }
+                                    if dialog_button(ui, t("common.cancel"), Color32::from_rgb(34, 103, 126)) {
+                                        close = true;
+                                    }
+                                });
                             });
-                        });
-                    }
-                    if let Some((message, error)) = &self.status {
-                        ui.colored_label(if *error { Color32::DARK_RED } else { GREEN }, message);
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if dialog_button(ui, t("common.save"), PINK) {
-                            save = true;
-                        }
-                        if dialog_button(ui, t("common.cancel"), Color32::from_rgb(34, 103, 126)) {
-                            close = true;
-                        }
                     });
-                });
-            });
-        close |= !window_open;
+                (close, save, browse_directory, browse_java)
+            },
+        );
         if browse_directory {
             let current = self
                 .settings_draft
@@ -1228,22 +2128,24 @@ impl LauncherApp {
             let Some(draft) = self.settings_draft.as_ref() else {
                 return;
             };
-            if !draft.minecraft_dir.is_dir() {
+            let mut updated = draft.clone();
+            updated.active_ely_account = self.settings.active_ely_account.clone();
+            if !updated.minecraft_dir.is_dir() {
                 self.status = Some((t("status.game_folder_not_found").to_owned(), true));
-            } else if draft.width < 320 || draft.height < 240 {
+            } else if updated.width < 320 || updated.height < 240 {
                 self.status = Some((t("status.invalid_resolution").to_owned(), true));
-            } else if draft.java_path.as_ref().is_some_and(|path| !path.is_file()) {
+            } else if updated.java_path.as_ref().is_some_and(|path| !path.is_file()) {
                 self.status = Some((t("status.java_not_found").to_owned(), true));
-            } else if let Err(error) = launcher::save_settings(draft) {
+            } else if let Err(error) = launcher::save_settings(&updated) {
                 self.status = Some((error, true));
             } else if let Err(error) = launcher::save_pack_launch_settings(
-                &draft.minecraft_dir,
+                &updated.minecraft_dir,
                 &self.settings.selected_modpack,
                 &self.pack_launch_settings,
             ) {
                 self.status = Some((error, true));
             } else {
-                self.settings = draft.clone();
+                self.settings = updated;
                 lang::set_language(&self.settings.launcher_language);
                 self.refresh_packs();
                 self.settings_draft = None;
@@ -1259,214 +2161,229 @@ impl LauncherApp {
             return;
         }
         self.request_loader_versions();
-        let mut close = false;
-        let mut window_open = true;
-        let mut create = false;
-        egui::Window::new(t("create.window_title"))
-            .open(&mut window_open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([650.0, 590.0])
-            .show(ctx, |ui| {
-                set_light_controls(ui);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading(t("create.heading"));
-                    ui.label(
-                        RichText::new(t("create.description"))
-                            .size(12.0)
-                            .color(MUTED),
-                    );
-                    ui.add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::TextEdit::singleline(&mut self.create_name)
-                            .text_color(Color32::WHITE)
-                            .hint_text(t("create.name_hint")),
-                    );
-                    ui.separator();
-                    if let Some(catalog) = self.catalog.as_ref() {
-                        let loaders = catalog.loader_types.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(t("create.loader"));
-                            let selected = loaders
-                                .get(self.selected_loader)
-                                .map(|loader| loader.name.as_str())
-                                .unwrap_or_else(|| t("create.no_loaders"));
-                            with_white_input(ui, |ui| {
-                                egui::ComboBox::from_id_salt("create-loader")
-                                    .selected_text(selected)
-                                    .width(170.0)
-                                    .show_ui(ui, |ui| {
-                                        set_light_controls(ui);
-                                        for (index, loader) in loaders.iter().enumerate() {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.selected_loader,
-                                                    index,
-                                                    &loader.name,
-                                                )
-                                                .changed()
-                                            {
-                                                self.selected_game_version = 0;
-                                                self.selected_loader_version = 0;
-                                                self.loader_versions_key = None;
-                                                self.loader_versions.clear();
-                                            }
-                                        }
-                                    });
-                            });
-                            let games = selected_games(catalog, self.selected_loader);
-                            if self.selected_game_version >= games.len() {
-                                self.selected_game_version = 0;
-                            }
-                            ui.label("Minecraft");
-                            let game_name = games
-                                .get(self.selected_game_version)
-                                .map(|game| game.name.as_str())
-                                .unwrap_or_else(|| t("create.no_versions"));
-                            with_white_input(ui, |ui| {
-                                egui::ComboBox::from_id_salt("create-game")
-                                    .selected_text(game_name)
-                                    .width(150.0)
-                                    .show_ui(ui, |ui| {
-                                        set_light_controls(ui);
-                                        for (index, game) in games.iter().enumerate() {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.selected_game_version,
-                                                    index,
-                                                    &game.name,
-                                                )
-                                                .changed()
-                                            {
-                                                self.loader_versions_key = None;
-                                                self.loader_versions.clear();
-                                                self.selected_loader_version = 0;
-                                            }
-                                        }
-                                    });
-                            });
-                        });
-                        if self.loader_versions_loading {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(t("create.loading_loader_versions"));
-                            });
-                        } else if !self.loader_versions.is_empty() {
-                            let selected = self
-                                .loader_versions
-                                .get(self.selected_loader_version)
-                                .map(|version| version.name.as_str())
-                                .unwrap_or_else(|| t("create.select_version"));
-                            ui.horizontal(|ui| {
-                                ui.label(t("create.loader_version"));
-                                with_white_input(ui, |ui| {
-                                    egui::ComboBox::from_id_salt("create-loader-version")
-                                        .selected_text(selected)
-                                        .width(250.0)
-                                        .show_ui(ui, |ui| {
-                                            set_light_controls(ui);
-                                            for (index, version) in
-                                                self.loader_versions.iter().enumerate()
-                                            {
-                                                let label =
-                                                    if version.maturity.as_deref().is_some_and(
-                                                        |value| value.contains("recomme"),
-                                                    ) {
-                                                        tf!(
-                                                            "create.recommended",
-                                                            version = version.name
-                                                        )
-                                                    } else {
-                                                        version.name.clone()
-                                                    };
-                                                ui.selectable_value(
-                                                    &mut self.selected_loader_version,
-                                                    index,
-                                                    label,
-                                                );
-                                            }
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("create.window_title"))
+            .with_icon(self.icon.clone())
+            .with_inner_size([650.0, 590.0])
+            .with_min_inner_size([500.0, 400.0])
+            .with_resizable(true)
+            .with_app_id("prplauncher-create");
+        let (close_requested, create, close) = ctx.show_viewport_immediate(
+            create_viewport_id(),
+            builder,
+            |ui, _class| {
+                let close_requested = ui.input(|i| i.viewport().close_requested());
+                let mut close = false;
+                let mut create = false;
+                egui::Frame::new()
+                    .fill(LIGHT)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        set_light_controls(ui);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.heading(t("create.heading"));
+                                ui.label(
+                                    RichText::new(t("create.description"))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                );
+                                ui.add_sized(
+                                    [ui.available_width(), 34.0],
+                                    egui::TextEdit::singleline(&mut self.create_name)
+                                        .text_color(Color32::WHITE)
+                                        .hint_text(t("create.name_hint")),
+                                );
+                                ui.separator();
+                                if let Some(catalog) = self.catalog.as_ref() {
+                                    let loaders = catalog.loader_types.clone();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(t("create.loader"));
+                                        let selected = loaders
+                                            .get(self.selected_loader)
+                                            .map(|loader| loader.name.as_str())
+                                            .unwrap_or_else(|| t("create.no_loaders"));
+                                        with_white_input(ui, |ui| {
+                                            egui::ComboBox::from_id_salt("create-loader")
+                                                .selected_text(selected)
+                                                .width(170.0)
+                                                .show_ui(ui, |ui| {
+                                                    set_light_controls(ui);
+                                                    for (index, loader) in loaders.iter().enumerate() {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.selected_loader,
+                                                                index,
+                                                                &loader.name,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.selected_game_version = 0;
+                                                            self.selected_loader_version = 0;
+                                                            self.loader_versions_key = None;
+                                                            self.loader_versions.clear();
+                                                        }
+                                                    }
+                                                });
                                         });
+                                        let games = selected_games(catalog, self.selected_loader);
+                                        if self.selected_game_version >= games.len() {
+                                            self.selected_game_version = 0;
+                                        }
+                                        ui.label("Minecraft");
+                                        let game_name = games
+                                            .get(self.selected_game_version)
+                                            .map(|game| game.name.as_str())
+                                            .unwrap_or_else(|| t("create.no_versions"));
+                                        with_white_input(ui, |ui| {
+                                            egui::ComboBox::from_id_salt("create-game")
+                                                .selected_text(game_name)
+                                                .width(150.0)
+                                                .show_ui(ui, |ui| {
+                                                    set_light_controls(ui);
+                                                    for (index, game) in games.iter().enumerate() {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.selected_game_version,
+                                                                index,
+                                                                &game.name,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.loader_versions_key = None;
+                                                            self.loader_versions.clear();
+                                                            self.selected_loader_version = 0;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    });
+                                    if self.loader_versions_loading {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(t("create.loading_loader_versions"));
+                                        });
+                                    } else if !self.loader_versions.is_empty() {
+                                        let selected = self
+                                            .loader_versions
+                                            .get(self.selected_loader_version)
+                                            .map(|version| version.name.as_str())
+                                            .unwrap_or_else(|| t("create.select_version"));
+                                        ui.horizontal(|ui| {
+                                            ui.label(t("create.loader_version"));
+                                            with_white_input(ui, |ui| {
+                                                egui::ComboBox::from_id_salt("create-loader-version")
+                                                    .selected_text(selected)
+                                                    .width(250.0)
+                                                    .show_ui(ui, |ui| {
+                                                        set_light_controls(ui);
+                                                        for (index, version) in
+                                                            self.loader_versions.iter().enumerate()
+                                                        {
+                                                            let label =
+                                                                if version.maturity.as_deref().is_some_and(
+                                                                    |value| value.contains("recomme"),
+                                                                ) {
+                                                                    tf!(
+                                                                        "create.recommended",
+                                                                        version = version.name
+                                                                    )
+                                                                } else {
+                                                                    version.name.clone()
+                                                                };
+                                                            ui.selectable_value(
+                                                                &mut self.selected_loader_version,
+                                                                index,
+                                                                label,
+                                                            );
+                                                        }
+                                                    });
+                                            });
+                                        });
+                                    }
+                                } else if self.catalog_loading {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(t("create.loading_catalog"));
+                                    });
+                                }
+                                if let Some(error) = &self.catalog_error {
+                                    ui.colored_label(Color32::DARK_RED, error);
+                                }
+                                ui.separator();
+                                ui.heading(t("create.memory_heading"));
+                                ui.checkbox(
+                                    &mut self.create_use_launcher_memory,
+                                    t("create.use_launcher_memory"),
+                                );
+                                if !self.create_use_launcher_memory {
+                                    ui.horizontal(|ui| {
+                                        ui.label(t("settings.pack_memory"));
+                                        with_visible_slider(ui, |ui| {
+                                            ui.add(
+                                                egui::Slider::new(&mut self.create_memory_mb, 512..=16247)
+                                                    .step_by(256.0)
+                                                    .show_value(false),
+                                            );
+                                        });
+                                        with_white_input(ui, |ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.create_memory_mb)
+                                                    .range(512..=16247)
+                                                    .suffix(t("common.mb_suffix")),
+                                            );
+                                        });
+                                    });
+                                }
+                                if let Some(progress) = &self.install_progress {
+                                    ui.separator();
+                                    ui.label(format!(
+                                        "{} ┬╖ {}/{}",
+                                        progress.stage, progress.completed, progress.total
+                                    ));
+                                    ui.add(
+                                        egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
+                                            .show_percentage(),
+                                    );
+                                    ui.label(RichText::new(&progress.detail).size(11.0).color(MUTED));
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.install_busy,
+                                            egui::Button::new(
+                                                RichText::new(t("create.create_button"))
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(PINK),
+                                        )
+                                        .clicked()
+                                    {
+                                        create = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.install_busy,
+                                            egui::Button::new(
+                                                RichText::new(t("common.cancel")).color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(34, 103, 126)),
+                                        )
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
                                 });
                             });
-                        }
-                    } else if self.catalog_loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(t("create.loading_catalog"));
-                        });
-                    }
-                    if let Some(error) = &self.catalog_error {
-                        ui.colored_label(Color32::DARK_RED, error);
-                    }
-                    ui.separator();
-                    ui.heading(t("create.memory_heading"));
-                    ui.checkbox(
-                        &mut self.create_use_launcher_memory,
-                        t("create.use_launcher_memory"),
-                    );
-                    if !self.create_use_launcher_memory {
-                        ui.horizontal(|ui| {
-                            ui.label(t("settings.pack_memory"));
-                            with_visible_slider(ui, |ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut self.create_memory_mb, 512..=16247)
-                                        .step_by(256.0)
-                                        .show_value(false),
-                                );
-                            });
-                            with_white_input(ui, |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.create_memory_mb)
-                                        .range(512..=16247)
-                                        .suffix(t("common.mb_suffix")),
-                                );
-                            });
-                        });
-                    }
-                    if let Some(progress) = &self.install_progress {
-                        ui.separator();
-                        ui.label(format!(
-                            "{} · {}/{}",
-                            progress.stage, progress.completed, progress.total
-                        ));
-                        ui.add(
-                            egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
-                                .show_percentage(),
-                        );
-                        ui.label(RichText::new(&progress.detail).size(11.0).color(MUTED));
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.install_busy,
-                                egui::Button::new(
-                                    RichText::new(t("create.create_button"))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(PINK),
-                            )
-                            .clicked()
-                        {
-                            create = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.install_busy,
-                                egui::Button::new(
-                                    RichText::new(t("common.cancel")).color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(34, 103, 126)),
-                            )
-                            .clicked()
-                        {
-                            close = true;
-                        }
                     });
-                });
-            });
-        close |= !window_open;
+                (close_requested, create, close)
+            },
+        );
+        let close = close || close_requested;
         if close && !self.install_busy {
             self.create_open = false;
         }
@@ -1499,14 +2416,24 @@ impl eframe::App for LauncherApp {
         self.draw_create(&ctx);
         self.draw_repair_confirmation(&ctx);
         self.draw_delete_confirmation(&ctx);
+        self.draw_ely_window(&ctx);
         if self.launch_in_progress
             || self.repair_busy
             || self.pack_delete_busy
             || self.catalog_loading
             || self.loader_versions_loading
             || self.install_busy
+            || self.ely_auth_busy
+            || self.ely_refresh_busy.is_some()
+            || !self.skin_loading.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.active_ely_account().is_none() {
+            let _ = self.commit_nickname(false);
         }
     }
 }
@@ -1677,6 +2604,30 @@ fn draw_icon_action(
         label,
         egui::FontId::proportional(10.5),
         TEXT,
+    );
+    response.clicked()
+}
+
+fn draw_ely_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let fill = if response.hovered() {
+        Color32::from_rgb(48, 172, 96)
+    } else if active {
+        Color32::from_rgb(26, 140, 72)
+    } else {
+        Color32::from_rgb(38, 132, 74)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(4), fill);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "E",
+        egui::FontId::proportional(13.0),
+        Color32::WHITE,
     );
     response.clicked()
 }

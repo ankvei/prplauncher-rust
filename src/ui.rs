@@ -172,6 +172,7 @@ struct PackSettingsDraft {
     loader_versions_checked: bool,
     update_loader: bool,
     loader_versions_error: Option<String>,
+    is_modpack: bool,
     launch: PackLaunchSettings,
 }
 
@@ -648,9 +649,12 @@ impl LauncherApp {
                 .unwrap_or_default();
         let tlauncher_native_profile =
             launcher::is_external_tlauncher_profile(&self.settings.minecraft_dir, &version_id);
+        let is_modpack = launcher::profile_kind(&self.settings.minecraft_dir, &version_id)
+            == launcher::ProfileKind::Modpack;
         self.pack_settings_draft = Some(PackSettingsDraft {
             name: version_id.clone(),
             tlauncher_native_profile,
+            is_modpack,
             version_info,
             loader_versions: Vec::new(),
             selected_loader_version: 0,
@@ -699,11 +703,14 @@ impl LauncherApp {
         let Some(draft) = self.pack_settings_draft.clone() else {
             return;
         };
-        let previous_id = draft.version_id;
-        let new_id = draft.name.trim().to_owned();
+        let previous_id = draft.version_id.clone();
+        let new_id = if draft.is_modpack {
+            draft.name.trim().to_owned()
+        } else {
+            previous_id.clone()
+        };
         let requested_settings = draft.launch;
-        let update_loader_id = draft
-            .update_loader
+        let update_loader_id = (draft.is_modpack && draft.update_loader)
             .then(|| draft.loader_versions.get(draft.selected_loader_version))
             .flatten()
             .filter(|candidate| candidate.name != draft.version_info.loader_version)
@@ -1470,7 +1477,7 @@ impl LauncherApp {
                         }
                         if draw_icon_action(ui, &self.icons.folder, t("header.folder"), PANEL_LIGHT)
                         {
-                            match launcher::open_modpack_folder(&self.settings) {
+                            match launcher::open_profile_game_folder(&self.settings) {
                                 Ok(()) => {}
                                 Err(error) => {
                                     self.status = Some((error.clone(), true));

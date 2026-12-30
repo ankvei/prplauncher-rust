@@ -93,6 +93,42 @@ pub(super) fn local_pack_settings_path(minecraft_dir: &Path, version_id: &str) -
         .join("PRPLauncherSettings.json")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileKind {
+    Version,
+    Modpack,
+}
+
+/// Determines whether a TLauncher profile has its own isolated game directory.
+/// Modpacks have a `modpack` object in TLauncherAdditional.json; ordinary game
+/// versions (including standalone OptiFine) do not. Keep isolation even if a
+/// user has renamed the profile folder without updating the metadata name.
+pub fn profile_kind(minecraft_dir: &Path, version_id: &str) -> ProfileKind {
+    let path = minecraft_dir
+        .join("versions")
+        .join(version_id)
+        .join("TLauncherAdditional.json");
+    let value = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let is_modpack = value
+        .as_ref()
+        .and_then(|value| value.get("modpack"))
+        .is_some_and(Value::is_object);
+    if is_modpack {
+        ProfileKind::Modpack
+    } else {
+        ProfileKind::Version
+    }
+}
+
+pub fn profile_game_directory(minecraft_dir: &Path, version_id: &str) -> PathBuf {
+    match profile_kind(minecraft_dir, version_id) {
+        ProfileKind::Version => minecraft_dir.to_owned(),
+        ProfileKind::Modpack => minecraft_dir.join("versions").join(version_id),
+    }
+}
+
 pub fn is_external_tlauncher_profile(minecraft_dir: &Path, version_id: &str) -> bool {
     let path = minecraft_dir
         .join("versions")

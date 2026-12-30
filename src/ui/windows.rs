@@ -718,7 +718,13 @@ impl LauncherApp {
                                 &draft.version_info.loader_version
                             }
                         ));
-                        if draft.tlauncher_native_profile {
+                        if !draft.is_modpack {
+                            ui.label(
+                                RichText::new(t("pack.settings.version_profile_info"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        } else if draft.tlauncher_native_profile {
                             ui.label(
                                 RichText::new(t("pack.settings.tlauncher_native_profile_info"))
                                     .size(11.0)
@@ -799,10 +805,15 @@ impl LauncherApp {
                         }
                         ui.separator();
                         ui.heading(t("pack.settings.name"));
-                        ui.add_sized(
-                            [ui.available_width(), 32.0],
-                            egui::TextEdit::singleline(&mut draft.name).text_color(Color32::WHITE),
-                        );
+                        if draft.is_modpack {
+                            ui.add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::TextEdit::singleline(&mut draft.name)
+                                    .text_color(Color32::WHITE),
+                            );
+                        } else {
+                            ui.label(&draft.version_id);
+                        }
                         ui.separator();
                         ui.heading(t("settings.launcher_memory"));
                         ui.checkbox(
@@ -878,11 +889,13 @@ impl LauncherApp {
                             ) {
                                 cancel = true;
                             }
-                            if dialog_button(
-                                ui,
-                                t("pack.settings.delete"),
-                                Color32::from_rgb(156, 48, 65),
-                            ) {
+                            if draft.is_modpack
+                                && dialog_button(
+                                    ui,
+                                    t("pack.settings.delete"),
+                                    Color32::from_rgb(156, 48, 65),
+                                )
+                            {
                                 delete = true;
                             }
                         });

@@ -3576,6 +3576,7 @@ mod tests {
         let archive_path = root.join("native.jar");
         let natives_dir = root.join("natives");
         fs::create_dir_all(&natives_dir).unwrap();
+        assert!(natives_dir.is_dir());
         let file = File::create(&archive_path).unwrap();
         let mut archive = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default();
@@ -3585,11 +3586,15 @@ mod tests {
         archive.write_all(b"second").unwrap();
         archive.finish().unwrap();
         fs::write(natives_dir.join("first.dll"), b"first").unwrap();
+        fs::write(natives_dir.join("second.dll"), b"second").unwrap();
         let extractions = vec![NativeExtraction {
             archive: archive_path,
             excludes: None,
         }];
 
+        assert_eq!(count_missing_native_files(&extractions, &natives_dir), 0);
+        fs::remove_file(natives_dir.join("second.dll")).unwrap();
+        assert!(natives_dir.is_dir());
         assert_eq!(count_missing_native_files(&extractions, &natives_dir), 1);
         fs::remove_dir_all(root).unwrap();
     }
@@ -4233,6 +4238,26 @@ mod tests {
         assert_eq!(downloads.len(), 2);
         assert!(!downloads[0].1);
         assert!(downloads[1].1);
+    }
+
+    #[test]
+    fn windows_x64_library_selection_skips_x86_native_archives() {
+        let x86_library = json!({
+            "name": "org.lwjgl:lwjgl:3.4.1:natives-windows-x86",
+            "rules": [{"action":"allow", "os":{"name":"windows"}}],
+            "downloads": {"artifact": {
+                "path":"org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86.jar",
+                "url":"https://libraries.example.invalid/lwjgl-x86.jar"
+            }}
+        });
+        let x64_library = json!({
+            "name": "org.lwjgl:lwjgl:3.4.1:natives-windows",
+            "rules": [{"action":"allow", "os":{"name":"windows"}}]
+        });
+
+        assert!(!library_rules_allow_windows(&x86_library));
+        assert!(library_rules_allow_windows(&x64_library));
+        assert!(library_download_items(&x86_library).unwrap().0.is_empty());
     }
 
     #[test]

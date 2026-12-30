@@ -379,6 +379,13 @@ pub(super) fn clone_download_job(job: &DownloadJob) -> DownloadJob {
 }
 
 pub(super) fn library_rules_allow_windows(library: &Value) -> bool {
+    if library
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(crate::launcher::is_unsupported_windows_native_classifier)
+    {
+        return false;
+    }
     let Some(rules) = library.get("rules").and_then(Value::as_array) else {
         return true;
     };
@@ -408,6 +415,9 @@ pub(super) fn library_download_items(library: &Value) -> Result<LibraryDownloadI
     let parts: Vec<&str> = name.split(':').collect();
     if parts.len() < 3 {
         return Err(tf!("library.error.invalid_coordinate", name = name));
+    }
+    if crate::launcher::is_unsupported_windows_native_classifier(name) {
+        return Ok((Vec::new(), None));
     }
     let downloads = library.get("downloads");
     let artifacts = downloads.and_then(|downloads| downloads.get("artifact"));

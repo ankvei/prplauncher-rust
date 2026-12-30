@@ -21,15 +21,15 @@ mod modpacks;
 pub(crate) use accounts::write_json_atomically;
 pub use accounts::{
     discover_modpacks, initialize_workspace, is_external_tlauncher_profile, load_free_profile,
-    load_pack_launch_settings, load_settings, save_free_nickname, save_pack_launch_settings,
-    save_settings,
+    load_pack_launch_settings, load_settings, profile_game_directory, profile_kind,
+    save_free_nickname, save_pack_launch_settings, save_settings, ProfileKind,
 };
 #[cfg(test)]
 use accounts::{local_pack_settings_path, local_profile_path, offline_uuid};
 pub use launch::{check_installation, launch_and_wait, spawn_game_timed};
 #[cfg(test)]
 use launch::{ensure_classpath_argument, ensure_natives_argument};
-pub use modpacks::{move_modpack_to_recycle_bin, open_modpack_folder, rename_modpack};
+pub use modpacks::{move_modpack_to_recycle_bin, open_profile_game_folder, rename_modpack};
 use modpacks::{path_without_windows_extended_prefix, validate_modpack_id};
 
 pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
@@ -1163,6 +1163,16 @@ fn build_profile_classpath(
     Ok(classpath)
 }
 
+pub(crate) fn is_unsupported_windows_native_classifier(name: &str) -> bool {
+    let Some(classifier) = name.split(':').nth(3) else {
+        return false;
+    };
+    classifier.contains("natives-windows")
+        && (classifier.contains("arm64")
+            || classifier.contains("aarch64")
+            || classifier.ends_with("-x86"))
+}
+
 fn build_classpath(
     minecraft_dir: &Path,
     version: &Version,
@@ -1175,7 +1185,9 @@ fn build_classpath(
     let mut skin_cape_compatibility_libraries = Vec::new();
     let mut classpath = Vec::new();
     for library in &version.libraries {
-        if !rules_allow(library.rules.as_deref(), &HashMap::new())? {
+        if is_unsupported_windows_native_classifier(&library.name)
+            || !rules_allow(library.rules.as_deref(), &HashMap::new())?
+        {
             continue;
         }
         // Keep OS-specific native classifier jars on the classpath. Recent
@@ -1485,11 +1497,102 @@ mod tests {
     }
 
     #[test]
+    fn windows_x64_native_filter_excludes_x86_and_arm_archives() {
+        assert!(is_unsupported_windows_native_classifier(
+            "org.lwjgl:lwjgl:3.4.1:natives-windows-x86"
+        ));
+        assert!(is_unsupported_windows_native_classifier(
+            "org.lwjgl:lwjgl:3.4.1:natives-windows-arm64"
+        ));
+        assert!(is_unsupported_windows_native_classifier(
+            "org.lwjgl:lwjgl:3.4.1:natives-windows-aarch64"
+        ));
+        assert!(!is_unsupported_windows_native_classifier(
+            "org.lwjgl:lwjgl:3.4.1:natives-windows"
+        ));
+        assert!(!is_unsupported_windows_native_classifier(
+            "org.lwjgl:lwjgl:3.4.1"
+        ));
+    }
+
+    #[test]
     fn java_paths_convert_windows_extended_unc_prefix() {
         assert_eq!(
             path_without_windows_extended_prefix(Path::new(r"\\?\UNC\server\share\minecraft")),
             PathBuf::from(r"\\server\share\minecraft")
         );
+    }
+
+    #[test]
+    fn profile_game_directory_distinguishes_versions_from_modpacks() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("OptiFine 26.1.2");
+        let modpack_dir = directory.join("versions").join("modpack4.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::create_dir_all(&modpack_dir).unwrap();
+        std::fs::write(
+            version_dir.join("TLauncherAdditional.json"),
+            br#"{"source":"local_version_repo","jar":"26.1.2","skinVersion":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            modpack_dir.join("TLauncherAdditional.json"),
+            br#"{"jar":"26.4.1","modpack":{"name":"modpack4.1","version":{"minecraftVersionTypes":[{"id":2,"name":"fabric"}]}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            profile_kind(&directory, "OptiFine 26.1.2"),
+            ProfileKind::Version
+        );
+        assert_eq!(profile_kind(&directory, "modpack4.1"), ProfileKind::Modpack);
+        assert!(is_external_tlauncher_profile(&directory, "OptiFine 26.1.2"));
+        assert!(!is_external_tlauncher_profile(&directory, "modpack4.1"));
+        assert_eq!(
+            profile_game_directory(&directory, "OptiFine 26.1.2"),
+            directory
+        );
+        assert_eq!(
+            profile_game_directory(&directory, "modpack4.1"),
+            modpack_dir
+        );
+        apply_game_language(&profile_game_directory(&directory, "OptiFine 26.1.2"), "ru").unwrap();
+        apply_game_language(&profile_game_directory(&directory, "modpack4.1"), "en").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.join("options.txt")).unwrap(),
+            "lang:ru_ru\n"
+        );
+        assert!(!version_dir.join("options.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(modpack_dir.join("options.txt")).unwrap(),
+            "lang:en_us\n"
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn modpack_metadata_keeps_renamed_profiles_isolated() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("renamed-profile");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("TLauncherAdditional.json"),
+            br#"{"modpack":{"name":"old-profile"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            profile_kind(&directory, "renamed-profile"),
+            ProfileKind::Modpack
+        );
+        assert_eq!(
+            profile_game_directory(&directory, "renamed-profile"),
+            version_dir
+        );
+        assert!(is_external_tlauncher_profile(&directory, "renamed-profile"));
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2042,7 +2145,9 @@ mod tests {
         std::fs::create_dir_all(&version_dir).unwrap();
         std::fs::create_dir_all(&native_library).unwrap();
         let native_jar = native_library.join("lwjgl-3.4.3-natives-windows.jar");
+        let x86_native_jar = native_library.join("lwjgl-3.4.3-natives-windows-x86.jar");
         std::fs::write(&native_jar, b"native classifier jar").unwrap();
+        std::fs::write(&x86_native_jar, b"32-bit native classifier jar").unwrap();
         std::fs::write(version_dir.join("test.jar"), b"client jar").unwrap();
 
         let version = Version {
@@ -2059,23 +2164,39 @@ mod tests {
                 jvm: Vec::new(),
             },
             minecraft_arguments: None,
-            libraries: vec![Library {
-                name: "org.lwjgl:lwjgl:3.4.3:natives-windows".to_owned(),
-                rules: Some(vec![Rule {
-                    action: "allow".to_owned(),
-                    os: Some(OsRule {
-                        name: Some("windows".to_owned()),
-                        arch: None,
-                    }),
-                    features: None,
-                }]),
-                natives: None,
-                downloads: None,
-            }],
+            libraries: vec![
+                Library {
+                    name: "org.lwjgl:lwjgl:3.4.3:natives-windows".to_owned(),
+                    rules: Some(vec![Rule {
+                        action: "allow".to_owned(),
+                        os: Some(OsRule {
+                            name: Some("windows".to_owned()),
+                            arch: None,
+                        }),
+                        features: None,
+                    }]),
+                    natives: None,
+                    downloads: None,
+                },
+                Library {
+                    name: "org.lwjgl:lwjgl:3.4.3:natives-windows-x86".to_owned(),
+                    rules: Some(vec![Rule {
+                        action: "allow".to_owned(),
+                        os: Some(OsRule {
+                            name: Some("windows".to_owned()),
+                            arch: None,
+                        }),
+                        features: None,
+                    }]),
+                    natives: None,
+                    downloads: None,
+                },
+            ],
         };
 
         let classpath = build_classpath(&directory, &version, true).unwrap();
         assert!(classpath.contains(&native_jar));
+        assert!(!classpath.contains(&x86_native_jar));
         assert_eq!(classpath.len(), 2);
 
         std::fs::remove_dir_all(directory).unwrap();

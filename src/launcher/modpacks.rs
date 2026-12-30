@@ -286,14 +286,11 @@ pub(super) fn path_without_windows_extended_prefix(path: &Path) -> PathBuf {
     }
 }
 
-pub fn open_modpack_folder(settings: &LauncherSettings) -> Result<(), String> {
-    let path = settings
-        .minecraft_dir
-        .join("versions")
-        .join(&settings.selected_modpack);
+pub fn open_profile_game_folder(settings: &LauncherSettings) -> Result<(), String> {
+    let path = profile_game_directory(&settings.minecraft_dir, &settings.selected_modpack);
     if !path.is_dir() {
         return Err(tf!(
-            "launcher.error.pack_folder_not_found",
+            "launcher.error.profile_game_folder_not_found",
             path = path.display()
         ));
     }

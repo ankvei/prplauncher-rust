@@ -217,13 +217,19 @@ fn build_plan_with_offline_skin(
         .map(|path| path_without_windows_extended_prefix(path))
         .collect::<Vec<_>>();
     let natives_dir = version_dir.join("natives");
-    if !natives_dir.is_dir()
-        || crate::versions::missing_profile_native_files(minecraft_dir, &settings.selected_modpack)?
-            > 0
-    {
+    if !natives_dir.is_dir() {
         return Err(tf!(
             "launch.error.natives_missing",
             path = natives_dir.display()
+        ));
+    }
+    let missing_native_files =
+        crate::versions::missing_profile_native_files(minecraft_dir, &settings.selected_modpack)?;
+    if missing_native_files > 0 {
+        return Err(tf!(
+            "launch.error.natives_incomplete",
+            path = natives_dir.display(),
+            count = missing_native_files
         ));
     }
     let asset_index_id = version
@@ -247,10 +253,11 @@ fn build_plan_with_offline_skin(
         return Err(tf!("launch.error.missing_assets", count = missing_assets));
     }
     let auth = load_auth(settings, offline_skin_server)?;
+    let profile_game_dir = profile_game_directory(minecraft_dir, &settings.selected_modpack);
     let game_dir = path_without_windows_extended_prefix(
-        &version_dir
+        &profile_game_dir
             .canonicalize()
-            .map_err(|error| tf!("launch.error.open_pack_folder", error = error))?,
+            .map_err(|error| tf!("launch.error.open_game_folder", error = error))?,
     );
     let assets_dir = path_without_windows_extended_prefix(
         &minecraft_dir

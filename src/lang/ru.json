@@ -516,6 +516,7 @@
     "status.cannot_edit_pack_busy": "Нельзя менять настройки сборки во время запуска, установки или удаления",
     "status.cannot_remove_pack_busy": "Нельзя убрать сборку во время запуска или установки",
     "status.create_pack_required": "Сначала создайте сборку",
+    "status.create_window_limit": "Достигнут предел окон создания сборки; активировано существующее окно",
     "status.game_exited": "Minecraft завершил работу · код {code}",
     "status.game_folder_not_found": "Указанная папка игры не найдена",
     "status.game_started": "Запущена сборка {version}",

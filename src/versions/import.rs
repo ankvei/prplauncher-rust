@@ -42,6 +42,7 @@ struct ParsedPack {
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const CURSEFORGE_API_DEFAULT_BASE: &str = "https://api.curseforge.com";
 const GENERIC_DIRS: &[&str] = &["mods", "config", "shaderpacks", "resourcepacks"];
 const COPY_DIRS: &[&str] = &[
     "mods",
@@ -60,7 +61,11 @@ pub fn curseforge_proxy_configured() -> bool {
 fn curseforge_api_base() -> &'static str {
     option_env!("PRP_CF_PROXY_URL")
         .filter(|url| !url.trim().is_empty())
-        .unwrap_or("https://curseforge.com")
+        .unwrap_or(CURSEFORGE_API_DEFAULT_BASE)
+}
+
+fn curseforge_api_url(base: &str, path: &str) -> String {
+    format!("{}/v1/{path}", base.trim_end_matches('/'))
 }
 
 fn archive_root(archive: &mut ZipArchive<File>) -> String {
@@ -1018,8 +1023,7 @@ fn cf_post(
     ids: &[u64],
     api_key: Option<&str>,
 ) -> Result<Vec<Value>, String> {
-    let base = curseforge_api_base().trim_end_matches('/');
-    let url = format!("{base}/v1/{path}");
+    let url = curseforge_api_url(curseforge_api_base(), path);
     if !url.starts_with("https://") {
         return Err("CurseForge API endpoint must use HTTPS".to_owned());
     }
@@ -1182,6 +1186,18 @@ mod tests {
     use super::*;
     use std::env;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn curseforge_api_urls_use_core_api_host_and_keep_proxy_base() {
+        assert_eq!(
+            curseforge_api_url(CURSEFORGE_API_DEFAULT_BASE, "mods/files"),
+            "https://api.curseforge.com/v1/mods/files"
+        );
+        assert_eq!(
+            curseforge_api_url("https://proxy.example/", "mods"),
+            "https://proxy.example/v1/mods"
+        );
+    }
 
     fn temp_zip(name: &str, entries: &[(&str, &str)]) -> PathBuf {
         let stamp = SystemTime::now()

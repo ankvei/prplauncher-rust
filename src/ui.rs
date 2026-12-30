@@ -32,6 +32,7 @@ const CONSOLE: Color32 = Color32::from_rgba_unmultiplied_const(9, 12, 18, 220);
 const RED: Color32 = Color32::from_rgb(255, 133, 145);
 const GREEN: Color32 = Color32::from_rgb(145, 220, 173);
 const MAX_CONSOLE_LINES: usize = 900;
+const MAX_CREATE_WINDOWS: usize = 5;
 
 #[derive(Clone)]
 struct ConsoleLine {
@@ -125,6 +126,12 @@ fn create_viewport_id(window_id: u64) -> egui::ViewportId {
 
 fn ely_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("prplauncher-ely")
+}
+
+fn restore_viewport(ctx: &egui::Context, viewport_id: egui::ViewportId) {
+    ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
 }
 
 fn loader_versions_result_matches(
@@ -249,6 +256,25 @@ struct CreateWindowState {
     install_busy: bool,
     install_progress: Option<InstallProgress>,
     install_cancellation: Option<versions::InstallCancellation>,
+    minimized: bool,
+}
+
+fn create_window_to_reuse(
+    windows: &HashMap<u64, CreateWindowState>,
+    limit: usize,
+) -> Option<(u64, bool)> {
+    windows
+        .iter()
+        .filter(|(_, window)| window.minimized)
+        .map(|(id, _)| *id)
+        .max()
+        .map(|id| (id, true))
+        .or_else(|| {
+            (windows.len() >= limit)
+                .then(|| windows.keys().copied().max())
+                .flatten()
+                .map(|id| (id, false))
+        })
 }
 
 struct LauncherApp {
@@ -528,6 +554,15 @@ impl LauncherApp {
         self.ely_message = None;
         self.ely_remove_pending = None;
         self.ensure_ely_skins(ctx);
+    }
+
+    fn open_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            self.settings_draft = Some(self.settings.clone());
+            self.directory_edit = self.settings.minecraft_dir.display().to_string();
+            self.settings_open = true;
+        }
+        restore_viewport(ctx, settings_viewport_id());
     }
 
     fn ensure_ely_skins(&mut self, ctx: &egui::Context) {
@@ -1000,12 +1035,25 @@ impl LauncherApp {
     }
 
     fn open_create_window(&mut self, ctx: &egui::Context) {
+        if let Some((window_id, was_minimized)) =
+            create_window_to_reuse(&self.create_windows, MAX_CREATE_WINDOWS)
+        {
+            if let Some(window) = self.create_windows.get_mut(&window_id) {
+                window.minimized = false;
+            }
+            restore_viewport(ctx, create_viewport_id(window_id));
+            if !was_minimized {
+                self.status = Some((t("status.create_window_limit").to_owned(), false));
+            }
+            return;
+        }
+
         let window_id = self.next_create_window_id;
         self.next_create_window_id = self.next_create_window_id.wrapping_add(1).max(1);
         self.create_windows
             .insert(window_id, CreateWindowState::default());
         self.ensure_catalog();
-        ctx.send_viewport_cmd_to(create_viewport_id(window_id), egui::ViewportCommand::Focus);
+        restore_viewport(ctx, create_viewport_id(window_id));
     }
 
     fn load_create_window_state(&mut self, window_id: u64) {
@@ -1981,17 +2029,7 @@ impl LauncherApp {
                             t("header.settings"),
                             PANEL_LIGHT,
                         ) {
-                            if self.settings_open {
-                                ctx.send_viewport_cmd_to(
-                                    settings_viewport_id(),
-                                    egui::ViewportCommand::Focus,
-                                );
-                            } else {
-                                self.settings_draft = Some(self.settings.clone());
-                                self.directory_edit =
-                                    self.settings.minecraft_dir.display().to_string();
-                                self.settings_open = true;
-                            }
+                            self.open_settings_window(ctx);
                         }
                     });
                 });
@@ -2566,7 +2604,43 @@ fn wait_for_game(
 
 #[cfg(test)]
 mod tests {
-    use super::loader_versions_result_matches;
+    use super::{create_window_to_reuse, loader_versions_result_matches, CreateWindowState};
+    use std::collections::HashMap;
+
+    #[test]
+    fn create_button_reuses_minimized_windows_newest_first() {
+        let mut windows = HashMap::new();
+        windows.insert(
+            2,
+            CreateWindowState {
+                minimized: true,
+                ..Default::default()
+            },
+        );
+        windows.insert(5, CreateWindowState::default());
+        windows.insert(
+            8,
+            CreateWindowState {
+                minimized: true,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(create_window_to_reuse(&windows, 5), Some((8, true)));
+        windows.get_mut(&8).unwrap().minimized = false;
+        assert_eq!(create_window_to_reuse(&windows, 5), Some((2, true)));
+    }
+
+    #[test]
+    fn create_window_limit_prevents_new_windows_and_focuses_latest() {
+        let mut windows = HashMap::new();
+        for id in 1..=5 {
+            windows.insert(id, CreateWindowState::default());
+        }
+
+        assert_eq!(create_window_to_reuse(&windows, 5), Some((5, false)));
+        assert_eq!(create_window_to_reuse(&windows, 6), None);
+    }
 
     #[test]
     fn loader_version_results_from_old_selections_are_ignored() {

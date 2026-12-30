@@ -516,6 +516,7 @@
     "status.cannot_edit_pack_busy": "Modpack settings cannot be changed while launching, installing, or removing a modpack",
     "status.cannot_remove_pack_busy": "You cannot remove a modpack while launching or installing",
     "status.create_pack_required": "Create a modpack first",
+    "status.create_window_limit": "The modpack creation window limit has been reached; an existing window was focused",
     "status.game_exited": "Minecraft exited · code {code}",
     "status.game_folder_not_found": "The specified game folder was not found",
     "status.game_started": "Modpack {version} launched",

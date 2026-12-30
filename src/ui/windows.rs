@@ -986,6 +986,7 @@ impl LauncherApp {
             .with_app_id("prplauncher-create");
         let (
             close_requested,
+            minimized,
             create,
             choose_mrpack,
             install_mrpack,
@@ -995,6 +996,7 @@ impl LauncherApp {
             open_settings,
         ) = ctx.show_viewport_immediate(create_viewport_id(window_id), builder, |ui, _class| {
             let close_requested = ui.input(|i| i.viewport().close_requested());
+            let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
             let mut close = false;
             let mut create = false;
             let mut choose_mrpack = false;
@@ -1459,6 +1461,7 @@ impl LauncherApp {
                 });
             (
                 close_requested,
+                minimized,
                 create,
                 choose_mrpack,
                 install_mrpack,
@@ -1468,10 +1471,12 @@ impl LauncherApp {
                 open_settings,
             )
         });
+        if let Some(window) = self.create_windows.get_mut(&window_id) {
+            window.minimized = minimized;
+        }
         let close = close || close_requested;
         if open_settings {
-            self.settings_draft = Some(self.settings.clone());
-            self.settings_open = true;
+            self.open_settings_window(ctx);
         }
         if cancel_import && !self.install_busy {
             self.cancel_import_selection();

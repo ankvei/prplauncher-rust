@@ -3,6 +3,7 @@ use crate::launcher::PackLaunchSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -18,8 +19,11 @@ mod catalog;
 mod install;
 pub(crate) use install::validate_pack_name;
 use install::*;
+mod import;
 mod modrinth;
-pub use modrinth::{inspect_mrpack, install_mrpack, MrpackPreview};
+pub use import::{
+    curseforge_proxy_configured, inspect_import, install_import, ImportFormat, ImportPreview,
+};
 mod repair;
 #[cfg(test)]
 use catalog::parse_optifine_versions;
@@ -29,6 +33,17 @@ pub use catalog::{
 };
 use repair::*;
 pub use repair::{execute_profile_repair, inspect_profile_repair, missing_profile_native_files};
+
+pub fn execute_profile_repair_cancellable<F>(
+    plan: ProfileRepairPlan,
+    cancellation: InstallCancellation,
+    progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    with_install_cancellation(cancellation, || execute_profile_repair(plan, progress))
+}
 
 const MPS_API: &str = "https://mps.tlauncher.org/api/";
 const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -40,6 +55,96 @@ const DISK_SPACE_SAFETY_MARGIN: u64 = 128 * 1024 * 1024;
 pub const OPTIFINE_INSTALLER_LOADER_ID: u64 = u64::MAX - 1;
 
 static DOWNLOAD_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CURRENT_INSTALL_CANCELLATION: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InstallCancellation(Arc<AtomicBool>);
+
+impl InstallCancellation {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn enter_scope(&self) -> InstallCancellationScope {
+        let previous =
+            CURRENT_INSTALL_CANCELLATION.with(|current| current.replace(Some(Arc::clone(&self.0))));
+        InstallCancellationScope(previous)
+    }
+}
+
+struct InstallCancellationScope(Option<Arc<AtomicBool>>);
+
+impl Drop for InstallCancellationScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CURRENT_INSTALL_CANCELLATION.with(|current| {
+            current.replace(previous);
+        });
+    }
+}
+
+fn current_install_cancellation() -> Option<InstallCancellation> {
+    CURRENT_INSTALL_CANCELLATION.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map(|token| InstallCancellation(Arc::clone(token)))
+    })
+}
+
+fn check_install_cancelled() -> Result<(), String> {
+    if CURRENT_INSTALL_CANCELLATION.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Acquire))
+    }) {
+        Err(t("install.error.cancelled").to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn with_install_cancellation<T>(
+    cancellation: InstallCancellation,
+    action: impl FnOnce() -> T,
+) -> T {
+    let _scope = cancellation.enter_scope();
+    action()
+}
+
+pub(in crate::versions) fn copy_with_install_cancellation(
+    mut input: impl Read,
+    mut output: impl Write,
+) -> Result<u64, String> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        check_install_cancelled()?;
+        let count = input.read(&mut buffer).map_err(|error| error.to_string())?;
+        if count == 0 {
+            check_install_cancelled()?;
+            return Ok(copied);
+        }
+        output
+            .write_all(&buffer[..count])
+            .map_err(|error| error.to_string())?;
+        copied = copied
+            .checked_add(count as u64)
+            .ok_or("Copied byte count overflow")?;
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Catalog {
@@ -395,14 +500,24 @@ fn fetch_combined_metadata(
     Ok(combined)
 }
 
-pub fn create_modpack<F>(
+#[allow(dead_code)]
+pub fn create_modpack<F>(minecraft_dir: &Path, spec: &CreateSpec, progress: F) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    create_modpack_cancellable(minecraft_dir, spec, InstallCancellation::new(), progress)
+}
+
+pub fn create_modpack_cancellable<F>(
     minecraft_dir: &Path,
     spec: &CreateSpec,
+    cancellation: InstallCancellation,
     mut progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(InstallProgress),
 {
+    let _cancellation_scope = cancellation.enter_scope();
     validate_pack_name(&spec.name)?;
     if spec.memory_mb < 512 {
         return Err(t("install.error.memory_too_low").to_owned());
@@ -419,10 +534,16 @@ where
         .map_err(|error| tf!("install.error.create_stage_folder", error = error))?;
 
     let result = create_modpack_inner(minecraft_dir, &stage_dir, spec, &mut progress);
-    match result {
+    let result = match result {
         Ok(()) => {
-            fs::rename(&stage_dir, &final_dir)
-                .map_err(|error| tf!("install.error.finalize_pack_folder", error = error))?;
+            if let Err(error) = check_install_cancelled() {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(error);
+            }
+            if let Err(error) = fs::rename(&stage_dir, &final_dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(tf!("install.error.finalize_pack_folder", error = error));
+            }
             progress(InstallProgress {
                 stage: t("progress.stage.complete").to_owned(),
                 completed: 1,
@@ -436,18 +557,40 @@ where
             let _ = fs::remove_dir_all(&stage_dir);
             Err(error)
         }
-    }
+    };
+    result
 }
 
+#[allow(dead_code)]
 pub fn create_optifine_installation<F>(
     minecraft_dir: &Path,
     spec: &CreateSpec,
     optifine_file: &str,
+    progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(InstallProgress),
+{
+    create_optifine_installation_cancellable(
+        minecraft_dir,
+        spec,
+        optifine_file,
+        InstallCancellation::new(),
+        progress,
+    )
+}
+
+pub fn create_optifine_installation_cancellable<F>(
+    minecraft_dir: &Path,
+    spec: &CreateSpec,
+    optifine_file: &str,
+    cancellation: InstallCancellation,
     mut progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(InstallProgress),
 {
+    let _cancellation_scope = cancellation.enter_scope();
     validate_pack_name(&spec.name)?;
     validate_pack_name(&spec.game_version.name)?;
     if spec.memory_mb < 512 {
@@ -766,6 +909,7 @@ where
             {
                 return Err(t("install.error.final_validation").to_owned());
             }
+            check_install_cancelled()?;
             fs::rename(&stage_dir, &final_dir)
                 .map_err(|error| tf!("install.error.finalize_pack_folder", error = error))?;
             progress(InstallProgress {
@@ -832,6 +976,11 @@ fn wait_for_optifine_installer(
 ) -> Result<(std::process::ExitStatus, bool), String> {
     let started = Instant::now();
     loop {
+        if let Err(error) = check_install_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok((status, false)),
             Ok(None) if started.elapsed() < Duration::from_secs(20 * 60) => {
@@ -2866,6 +3015,7 @@ where
     let jobs = Arc::new(jobs);
     let next = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
+    let cancellation = current_install_cancellation();
     let (sender, receiver) = mpsc::channel::<DownloadMessage>();
 
     thread::scope(|scope| {
@@ -2874,9 +3024,17 @@ where
             let jobs = Arc::clone(&jobs);
             let next = &next;
             let cancelled = &cancelled;
+            let cancellation = cancellation.clone();
             scope.spawn(move || {
+                let _cancellation_scope =
+                    cancellation.as_ref().map(InstallCancellation::enter_scope);
                 loop {
                     if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(error) = check_install_cancelled() {
+                        cancelled.store(true, Ordering::Release);
+                        let _ = sender.send(DownloadMessage::Finished(Err(error)));
                         break;
                     }
                     let index = next.fetch_add(1, Ordering::Relaxed);
@@ -2993,6 +3151,7 @@ where
         index,
         total,
     } = download_progress;
+    check_install_cancelled()?;
     if expected_sha1.is_some_and(|hash| file_matches_download(destination, hash, expected_size)) {
         notify(
             progress,
@@ -3052,6 +3211,10 @@ where
     let mut downloaded = 0u64;
     let mut last_reported = 0u64;
     loop {
+        if let Err(error) = check_install_cancelled() {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         let count = reader
             .read(&mut buffer)
             .map_err(|error| tf!("download.error.interrupted", url = url, error = error))?;
@@ -3085,6 +3248,7 @@ where
             last_reported = downloaded;
         }
     }
+    check_install_cancelled()?;
     file.flush()
         .map_err(|error| tf!("download.error.flush", error = error))?;
     drop(file);
@@ -3104,8 +3268,15 @@ where
             ));
         }
     }
-    finalize_download_file(&temporary, destination)
-        .map_err(|error| tf!("download.error.finalize", error = error))?;
+    if let Err(error) = finalize_download_file(&temporary, destination) {
+        if expected_sha1.is_some_and(|sha1| file_matches_download(destination, sha1, expected_size))
+        {
+            let _ = fs::remove_file(&temporary);
+        } else {
+            let _ = fs::remove_file(&temporary);
+            return Err(tf!("download.error.finalize", error = error));
+        }
+    }
     notify(
         progress,
         stage,
@@ -3548,6 +3719,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_cancellation_is_scoped_to_the_worker_and_observed() {
+        let cancellation = InstallCancellation::new();
+        assert!(check_install_cancelled().is_ok());
+        cancellation.cancel();
+        let result = with_install_cancellation(cancellation, check_install_cancelled);
+        assert_eq!(result, Err(t("install.error.cancelled").to_owned()));
+        assert!(check_install_cancelled().is_ok());
+    }
 
     #[test]
     fn download_finalization_replaces_existing_file_without_a_delete_gap() {

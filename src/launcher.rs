@@ -55,6 +55,8 @@ pub struct LauncherSettings {
     pub hide_launcher_during_game: bool,
     #[serde(default)]
     pub active_ely_account: Option<String>,
+    #[serde(default)]
+    pub curseforge_api_key: Option<String>,
 }
 
 impl Default for LauncherSettings {
@@ -76,6 +78,7 @@ impl Default for LauncherSettings {
             memory_mb: DEFAULT_MEMORY_MB,
             hide_launcher_during_game: true,
             active_ely_account: None,
+            curseforge_api_key: None,
         }
     }
 }
@@ -477,6 +480,27 @@ fn tlauncher_has_neoforge_client_artifacts(version_dir: &Path) -> bool {
         })
 }
 
+fn tlauncher_has_forge_client_artifacts(version_dir: &Path) -> bool {
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let Ok(bytes) = std::fs::read(additional_path) else {
+        return false;
+    };
+    let Ok(additional) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    additional
+        .get("additionalFiles")
+        .and_then(Value::as_array)
+        .is_some_and(|files| {
+            files.iter().any(|entry| {
+                entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| is_forge_client_patch(Path::new(path)))
+            })
+        })
+}
+
 fn tlauncher_has_transformed_client(version_dir: &Path) -> bool {
     let additional_path = version_dir.join("TLauncherAdditional.json");
     let Ok(bytes) = std::fs::read(additional_path) else {
@@ -494,7 +518,9 @@ fn tlauncher_has_transformed_client(version_dir: &Path) -> bool {
                     return false;
                 };
                 let relative = Path::new(path);
-                is_minecraft_client_srg(relative) || is_neoforge_patched_minecraft(relative)
+                is_minecraft_client_srg(relative)
+                    || is_neoforge_patched_minecraft(relative)
+                    || is_forge_client_patch(relative)
             })
         })
 }
@@ -703,6 +729,15 @@ fn is_minecraft_client_slim(path: &Path) -> bool {
             .is_some_and(|name| name.starts_with("client-") && name.ends_with("-slim.jar"))
 }
 
+fn is_forge_client_patch(path: &Path) -> bool {
+    let normalized = normalized_library_path(path);
+    normalized.starts_with("libraries/net/minecraftforge/forge/")
+        && normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("forge-") && name.ends_with("-client.jar"))
+}
+
 fn is_neoforge_client_patch(path: &Path) -> bool {
     let normalized = normalized_library_path(path);
     normalized.starts_with("libraries/net/neoforged/neoforge/")
@@ -798,6 +833,7 @@ fn tlauncher_additional_classpath(
 ) -> Result<Vec<PathBuf>, String> {
     let additional = additional_jar_paths(version_dir, minecraft_dir)?;
     let has_transformed_client = tlauncher_has_transformed_client(version_dir);
+    let has_forge_client = tlauncher_has_forge_client_artifacts(version_dir);
     let mut result = Vec::new();
     for path in additional {
         let relative = path.strip_prefix(minecraft_dir).unwrap_or(&path);
@@ -807,6 +843,11 @@ fn tlauncher_additional_classpath(
             // NeoForge's GameLocator loads these files directly from libraries/. Putting them on
             // the bootstrap classpath either duplicates the Minecraft module or triggers dev-mode
             // distribution cleaning for an installed production profile.
+            continue;
+        }
+        if has_forge_client && is_minecraft_client_srg(relative) {
+            // Forge's `*-client.jar` already contains the transformed game classes.
+            // Keep the Forge client artifact and avoid loading the duplicate SRG client jar.
             continue;
         }
         if has_transformed_client && is_minecraft_client_slim(relative) {
@@ -1463,6 +1504,7 @@ fn path_to_str(path: &Path) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     fn temp_directory() -> PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -1815,7 +1857,7 @@ mod tests {
     }
 
     #[test]
-    fn forge_additional_jars_are_not_filtered_by_neoforge_role_rules() {
+    fn forge_additional_classpath_keeps_forge_client_and_tools_but_omits_duplicate_srg_client() {
         let minecraft_dir = temp_directory();
         let version_dir = minecraft_dir.join("versions").join("forge-test");
         let client =
@@ -1843,7 +1885,8 @@ mod tests {
         let classpath =
             tlauncher_additional_classpath(&minecraft_dir, &version_dir, false).unwrap();
 
-        assert_eq!(classpath, vec![client, forge_client, install_tool]);
+        assert_eq!(classpath, vec![forge_client, install_tool]);
+        assert!(!classpath.contains(&client));
         std::fs::remove_dir_all(minecraft_dir).unwrap();
     }
 
@@ -2338,6 +2381,68 @@ mod tests {
         let classpath = tlauncher_additional_classpath(&directory, &version_dir, false).unwrap();
 
         assert_eq!(classpath, vec![directory.join(srg_relative)]);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn forge_transformed_client_replaces_the_duplicate_srg_client_jar() {
+        let directory = temp_directory();
+        let version_dir = directory.join("versions").join("forge-test");
+        let vanilla_jar = version_dir.join("forge-test.jar");
+        let srg_relative = PathBuf::from(
+            "libraries/net/minecraft/client/1.20.1-20230612.114412/client-1.20.1-20230612.114412-srg.jar",
+        );
+        let forge_relative = PathBuf::from(
+            "libraries/net/minecraftforge/forge/1.20.1-47.4.0/forge-1.20.1-47.4.0-client.jar",
+        );
+        let srg_jar = directory.join(&srg_relative);
+        let forge_jar = directory.join(&forge_relative);
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::create_dir_all(srg_jar.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(forge_jar.parent().unwrap()).unwrap();
+        std::fs::write(&vanilla_jar, b"vanilla client").unwrap();
+        for path in [&srg_jar, &forge_jar] {
+            let mut archive = zip::ZipWriter::new(File::create(path).unwrap());
+            archive
+                .start_file(
+                    "net/minecraft/client/Main.class",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(b"class bytes").unwrap();
+            archive.finish().unwrap();
+        }
+        write_json_atomically(
+            &version_dir.join("TLauncherAdditional.json"),
+            &json!({"additionalFiles":[
+                {"path":srg_relative.to_string_lossy()},
+                {"path":forge_relative.to_string_lossy()}
+            ]}),
+        )
+        .unwrap();
+        let version = Version {
+            id: "forge-test".to_owned(),
+            version_type: Some("modified".to_owned()),
+            main_class: "cpw.mods.bootstraplauncher.BootstrapLauncher".to_owned(),
+            assets: Some("test".to_owned()),
+            asset_index: AssetIndex {
+                id: "test".to_owned(),
+            },
+            java_version: None,
+            arguments: Arguments {
+                game: Vec::new(),
+                jvm: Vec::new(),
+            },
+            minecraft_arguments: None,
+            libraries: Vec::new(),
+        };
+
+        let classpath = build_profile_classpath(&directory, &version_dir, &version, false).unwrap();
+
+        assert!(tlauncher_has_forge_client_artifacts(&version_dir));
+        assert!(tlauncher_has_transformed_client(&version_dir));
+        assert_eq!(classpath, vec![forge_jar]);
+        assert!(minecraft_package_conflicts(&classpath).is_empty());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

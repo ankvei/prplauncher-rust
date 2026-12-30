@@ -328,9 +328,19 @@ fn build_plan_with_offline_skin(
     if main_class == "cpw.mods.bootstraplauncher.BootstrapLauncher" {
         let conflicts = super::minecraft_package_conflicts(&classpath);
         if !conflicts.is_empty() {
+            const MAX_SHOWN_CONFLICTS: usize = 8;
+            let mut shown = conflicts
+                .iter()
+                .take(MAX_SHOWN_CONFLICTS)
+                .cloned()
+                .collect::<Vec<_>>();
+            let remaining = conflicts.len().saturating_sub(shown.len());
+            if remaining > 0 {
+                shown.push(tf!("launch.error.jpms_more_conflicts", count = remaining));
+            }
             return Err(tf!(
                 "launch.error.jpms_minecraft_package_conflict",
-                providers = conflicts.join("; ")
+                providers = shown.join("; ")
             ));
         }
     }

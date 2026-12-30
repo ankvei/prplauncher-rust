@@ -11,60 +11,70 @@ mod versions;
 
 use std::process::ExitCode;
 
+fn import_cli(args: &[String], settings: &launcher::LauncherSettings) -> ExitCode {
+    let Some(path) = args.get(1) else {
+        eprintln!("missing archive path");
+        return ExitCode::FAILURE;
+    };
+    let mut name = None;
+    let mut game = None;
+    let mut loader = None;
+    let mut index = 2;
+    while index < args.len() {
+        let Some(value) = args.get(index + 1) else {
+            eprintln!("missing value for {}", args[index]);
+            return ExitCode::FAILURE;
+        };
+        match args[index].as_str() {
+            "--name" => name = Some(value.as_str()),
+            "--mc-version" => game = Some(value.as_str()),
+            "--loader" => loader = Some((value.as_str(), "")),
+            other => {
+                eprintln!("unknown import option: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+        index += 2;
+    }
+    match versions::install_import(
+        &settings.minecraft_dir,
+        std::path::Path::new(path),
+        name,
+        true,
+        4096,
+        false,
+        true,
+        true,
+        game,
+        loader,
+        None,
+        settings.curseforge_api_key.as_deref(),
+        versions::InstallCancellation::new(),
+        |progress| {
+            println!(
+                "{} ({}/{}): {}",
+                progress.stage, progress.completed, progress.total, progress.detail
+            )
+        },
+    ) {
+        Ok(name) => {
+            println!("Modpack installed: {name}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Modpack import failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let settings = launcher::load_settings();
     lang::set_language(&settings.launcher_language);
     match args.as_slice() {
-        [flag, path] if flag == "--import-mrpack" => {
-            match versions::install_mrpack(
-                &settings.minecraft_dir,
-                std::path::Path::new(path),
-                None,
-                true,
-                4096,
-                false,
-                |progress| {
-                    println!(
-                        "{} ({}/{}): {}",
-                        progress.stage, progress.completed, progress.total, progress.detail
-                    );
-                },
-            ) {
-                Ok(name) => {
-                    println!("Modrinth modpack installed: {name}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("Modrinth import failed: {error}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        [flag, path, name_flag, name] if flag == "--import-mrpack" && name_flag == "--name" => {
-            match versions::install_mrpack(
-                &settings.minecraft_dir,
-                std::path::Path::new(path),
-                Some(name),
-                true,
-                4096,
-                false,
-                |progress| {
-                    println!(
-                        "{} ({}/{}): {}",
-                        progress.stage, progress.completed, progress.total, progress.detail
-                    );
-                },
-            ) {
-                Ok(name) => {
-                    println!("Modrinth modpack installed: {name}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("Modrinth import failed: {error}");
-                    ExitCode::FAILURE
-                }
-            }
+        [flag, ..] if flag == "--import-pack" || flag == "--import-mrpack" => {
+            import_cli(&args, &settings)
         }
         [] => match ui::run(settings) {
             Ok(()) => ExitCode::SUCCESS,
@@ -217,7 +227,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: prplauncher [--check | --check-version <id> | --repair-check <id> | --launch | --launch-version <id> | --installer-check | --catalog-check | --import-mrpack <path> [--name <custom_name>]]");
+            eprintln!("usage: prplauncher [--check | --check-version <id> | --repair-check <id> | --launch | --launch-version <id> | --installer-check | --catalog-check | --import-pack <path> [--name <name>] [--mc-version <ver>] [--loader <type>] | --import-mrpack <path> (alias)]");
             ExitCode::FAILURE
         }
     }

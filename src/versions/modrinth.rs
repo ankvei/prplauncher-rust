@@ -152,20 +152,26 @@ fn read_archive_index(
     parse_index(&bytes)
 }
 
-pub fn inspect_mrpack(path: &Path) -> Result<MrpackPreview, String> {
-    let file = File::open(path).map_err(|error| {
-        tf!(
-            "mrpack.error.open_archive",
-            path = path.display(),
-            error = error
-        )
-    })?;
-    let mut archive = ZipArchive::new(file)
-        .map_err(|error| tf!("mrpack.error.invalid_archive", error = error))?;
-    read_archive_index(&mut archive).map(|(_, preview)| preview)
+pub(in crate::versions) fn inspect_archive(
+    archive: &mut ZipArchive<File>,
+) -> Result<super::ImportPreview, String> {
+    let (_, preview) = read_archive_index(archive)?;
+    Ok(super::ImportPreview {
+        format: super::ImportFormat::Modrinth,
+        name: preview.name,
+        version_id: preview.version_id,
+        game_version: preview.game_version,
+        loader: preview.loader,
+        loader_version: preview.loader_version,
+        file_count: preview.file_count,
+        mod_count: preview.mod_count,
+        memory_mb: None,
+        profiles: Vec::new(),
+        selected_profile_id: None,
+    })
 }
 
-fn validate_relative_pack_path(value: &str) -> Result<PathBuf, String> {
+pub(in crate::versions) fn validate_relative_pack_path(value: &str) -> Result<PathBuf, String> {
     let invalid = || tf!("mrpack.error.unsafe_path", path = value);
     if value.is_empty()
         || value.starts_with('/')
@@ -383,6 +389,7 @@ where
             .collect::<Vec<_>>();
         let file_total = client_files.len();
         for (file_index, pack_file) in client_files.into_iter().enumerate() {
+            check_install_cancelled()?;
             let relative = validate_relative_pack_path(&pack_file.path)?;
             let destination = stage_dir.join(relative);
             download_mrpack_file(
@@ -404,6 +411,7 @@ where
         if final_dir.exists() {
             return Err(tf!("install.error.version_exists", name = spec.name));
         }
+        check_install_cancelled()?;
         fs::rename(&stage_dir, &final_dir)
             .map_err(|error| tf!("install.error.finalize_pack_folder", error = error))?;
         notify(
@@ -442,6 +450,7 @@ where
         .map_err(|error| tf!("download.error.create_folder", error = error))?;
     let mut errors = Vec::new();
     for url in &pack_file.downloads {
+        check_install_cancelled()?;
         let url = match validate_mrpack_url(url) {
             Ok(url) => url,
             Err(error) => {
@@ -484,6 +493,7 @@ where
             let mut last_reported = 0u64;
             let mut buffer = [0u8; 64 * 1024];
             loop {
+                check_install_cancelled()?;
                 let count = reader
                     .read(&mut buffer)
                     .map_err(|error| tf!("download.error.interrupted", url = url, error = error))?;
@@ -591,6 +601,7 @@ fn extract_overrides(
 ) -> Result<(), String> {
     let mut expanded = 0u64;
     for index in 0..archive.len() {
+        check_install_cancelled()?;
         let entry = archive
             .by_index(index)
             .map_err(|error| tf!("mrpack.error.read_archive_entry", error = error))?;
@@ -633,14 +644,17 @@ fn extract_overrides(
         let result = (|| {
             let mut file = File::create(&temporary)
                 .map_err(|error| tf!("download.error.create_temp", error = error))?;
-            let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut file)
-                .map_err(|error| {
-                    tf!(
-                        "mrpack.error.extract_override",
-                        path = entry_name,
-                        error = error
-                    )
-                })?;
+            let copied = copy_with_install_cancellation(
+                &mut entry.take(remaining.saturating_add(1)),
+                &mut file,
+            )
+            .map_err(|error| {
+                tf!(
+                    "mrpack.error.extract_override",
+                    path = entry_name,
+                    error = error
+                )
+            })?;
             if copied > remaining {
                 return Err(tf!("mrpack.error.overrides_too_large", prefix = prefix));
             }
@@ -652,6 +666,7 @@ fn extract_overrides(
                 ));
             }
             expanded = expanded.saturating_add(copied);
+            check_install_cancelled()?;
             file.flush()
                 .map_err(|error| tf!("download.error.flush", error = error))?;
             finalize_download_file(&temporary, &output)

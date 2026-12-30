@@ -49,17 +49,27 @@ enum AppEvent {
     },
     GameExited(u8),
     GameFailed(String),
+    GameCancelled,
     CatalogLoaded(Result<Catalog, String>),
     LoaderVersionsLoaded {
+        window_id: u64,
         loader_id: u64,
         game_id: u64,
         result: Result<Vec<LoaderVersion>, String>,
     },
     InstallProgress(InstallProgress),
-    InstallFinished(Result<String, String>),
+    CreateInstallProgress {
+        window_id: u64,
+        progress: InstallProgress,
+    },
+    CreateInstallFinished {
+        window_id: u64,
+        result: Result<String, String>,
+    },
     MrpackPreviewLoaded {
+        window_id: u64,
         path: PathBuf,
-        result: Result<versions::MrpackPreview, String>,
+        result: Result<versions::ImportPreview, String>,
     },
     RepairAvailable {
         plan: versions::ProfileRepairPlan,
@@ -109,8 +119,8 @@ fn settings_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("prplauncher-settings")
 }
 
-fn create_viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("prplauncher-create")
+fn create_viewport_id(window_id: u64) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("prplauncher-create", window_id))
 }
 
 fn ely_viewport_id() -> egui::ViewportId {
@@ -188,6 +198,59 @@ struct PackSettingsDraft {
     launch: PackLaunchSettings,
 }
 
+#[derive(Clone)]
+struct CreateFormState {
+    name: String,
+    selected_loader: usize,
+    selected_game_version: usize,
+    selected_loader_version: usize,
+    loader_versions: Vec<LoaderVersion>,
+    loader_versions_loading: bool,
+    loader_versions_key: Option<(u64, u64)>,
+    loader_versions_error: Option<String>,
+    use_launcher_memory: bool,
+    memory_mb: u32,
+    tl_skin_cape: bool,
+    include_saves: bool,
+    include_options: bool,
+    import_path: Option<PathBuf>,
+    import_preview: Option<versions::ImportPreview>,
+    import_preview_loading: bool,
+    import_preview_error: Option<String>,
+}
+
+impl Default for CreateFormState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            selected_loader: 0,
+            selected_game_version: 0,
+            selected_loader_version: 0,
+            loader_versions: Vec::new(),
+            loader_versions_loading: false,
+            loader_versions_key: None,
+            loader_versions_error: None,
+            use_launcher_memory: true,
+            memory_mb: 4096,
+            tl_skin_cape: false,
+            include_saves: true,
+            include_options: true,
+            import_path: None,
+            import_preview: None,
+            import_preview_loading: false,
+            import_preview_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct CreateWindowState {
+    form: CreateFormState,
+    install_busy: bool,
+    install_progress: Option<InstallProgress>,
+    install_cancellation: Option<versions::InstallCancellation>,
+}
+
 struct LauncherApp {
     settings: LauncherSettings,
     icon: Arc<egui::IconData>,
@@ -198,6 +261,8 @@ struct LauncherApp {
     sender: Sender<AppEvent>,
     receiver: Receiver<AppEvent>,
     launch_in_progress: bool,
+    game_started: bool,
+    launch_cancellation: Option<versions::InstallCancellation>,
     launch_clock: Option<Instant>,
     minecraft_boot_marker_seen: bool,
     first_window_seen: bool,
@@ -212,7 +277,9 @@ struct LauncherApp {
     pack_settings_draft: Option<PackSettingsDraft>,
     pack_settings_busy: bool,
     directory_edit: String,
-    create_open: bool,
+    create_windows: HashMap<u64, CreateWindowState>,
+    active_create_window: Option<u64>,
+    next_create_window_id: u64,
     create_name: String,
     catalog: Option<Catalog>,
     catalog_loading: bool,
@@ -227,12 +294,15 @@ struct LauncherApp {
     create_use_launcher_memory: bool,
     create_memory_mb: u32,
     create_tl_skin_cape: bool,
+    import_include_saves: bool,
+    import_include_options: bool,
     mrpack_path: Option<PathBuf>,
-    mrpack_preview: Option<versions::MrpackPreview>,
+    mrpack_preview: Option<versions::ImportPreview>,
     mrpack_preview_loading: bool,
     mrpack_preview_error: Option<String>,
     install_busy: bool,
     install_progress: Option<InstallProgress>,
+    install_cancellation: Option<versions::InstallCancellation>,
     repair_pending: Option<(versions::ProfileRepairPlan, String, LauncherSettings)>,
     repair_busy: bool,
     delete_pack_pending: Option<String>,
@@ -331,6 +401,8 @@ impl LauncherApp {
             sender,
             receiver,
             launch_in_progress: false,
+            game_started: false,
+            launch_cancellation: None,
             launch_clock: None,
             minecraft_boot_marker_seen: false,
             first_window_seen: false,
@@ -344,7 +416,9 @@ impl LauncherApp {
             pack_settings_open: false,
             pack_settings_draft: None,
             pack_settings_busy: false,
-            create_open: false,
+            create_windows: HashMap::new(),
+            active_create_window: None,
+            next_create_window_id: 1,
             create_name: String::new(),
             catalog: None,
             catalog_loading: false,
@@ -359,12 +433,15 @@ impl LauncherApp {
             create_use_launcher_memory: true,
             create_memory_mb: 4096,
             create_tl_skin_cape: false,
+            import_include_saves: true,
+            import_include_options: true,
             mrpack_path: None,
             mrpack_preview: None,
             mrpack_preview_loading: false,
             mrpack_preview_error: None,
             install_busy: false,
             install_progress: None,
+            install_cancellation: None,
             repair_pending: None,
             repair_busy: false,
             delete_pack_pending: None,
@@ -619,9 +696,9 @@ impl LauncherApp {
                 egui::ViewportCommand::Visible(visible),
             );
         }
-        if self.create_open {
+        for window_id in self.create_windows.keys().copied() {
             ctx.send_viewport_cmd_to(
-                create_viewport_id(),
+                create_viewport_id(window_id),
                 egui::ViewportCommand::Visible(visible),
             );
         }
@@ -794,6 +871,24 @@ impl LauncherApp {
         });
     }
 
+    fn cancel_launch(&mut self) {
+        let Some(cancellation) = self.launch_cancellation.as_ref() else {
+            return;
+        };
+        cancellation.cancel();
+        let had_pending_repair = self.repair_pending.take().is_some() && !self.repair_busy;
+        self.status = Some((t("status.cancelling_launch").to_owned(), false));
+        if had_pending_repair {
+            self.launch_in_progress = false;
+            self.game_started = false;
+            self.launch_clock = None;
+            self.launch_cancellation = None;
+            let message = t("status.launch_cancelled").to_owned();
+            self.status = Some((message.clone(), false));
+            self.push_console(message, false);
+        }
+    }
+
     fn start_game(&mut self, ctx: &egui::Context) {
         if self.launch_in_progress
             || self.repair_busy
@@ -834,6 +929,9 @@ impl LauncherApp {
             }
         }
         self.launch_in_progress = true;
+        self.game_started = false;
+        let cancellation = versions::InstallCancellation::new();
+        self.launch_cancellation = Some(cancellation.clone());
         self.minecraft_boot_marker_seen = false;
         self.first_window_seen = false;
         self.loading_screen_marker_seen = false;
@@ -848,7 +946,7 @@ impl LauncherApp {
             false,
         );
         let settings = self.settings.clone();
-        spawn_or_offer_repair(settings, self.sender.clone(), ctx.clone());
+        spawn_or_offer_repair(settings, self.sender.clone(), ctx.clone(), cancellation);
     }
 
     fn confirm_profile_repair(&mut self, ctx: &egui::Context) {
@@ -856,6 +954,7 @@ impl LauncherApp {
             return;
         };
         self.repair_busy = true;
+        let cancellation = self.launch_cancellation.clone().unwrap_or_default();
         self.install_progress = None;
         self.status = Some((t("status.restoring_files").to_owned(), false));
         self.push_console(
@@ -865,10 +964,11 @@ impl LauncherApp {
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = versions::execute_profile_repair(plan, |progress| {
-                let _ = sender.send(AppEvent::RepairProgress(progress));
-                ctx.request_repaint();
-            });
+            let result =
+                versions::execute_profile_repair_cancellable(plan, cancellation, |progress| {
+                    let _ = sender.send(AppEvent::RepairProgress(progress));
+                    ctx.request_repaint();
+                });
             let _ = sender.send(AppEvent::RepairFinished { result, settings });
             ctx.request_repaint();
         });
@@ -899,6 +999,72 @@ impl LauncherApp {
         });
     }
 
+    fn open_create_window(&mut self, ctx: &egui::Context) {
+        let window_id = self.next_create_window_id;
+        self.next_create_window_id = self.next_create_window_id.wrapping_add(1).max(1);
+        self.create_windows
+            .insert(window_id, CreateWindowState::default());
+        self.ensure_catalog();
+        ctx.send_viewport_cmd_to(create_viewport_id(window_id), egui::ViewportCommand::Focus);
+    }
+
+    fn load_create_window_state(&mut self, window_id: u64) {
+        let Some(window) = self.create_windows.get(&window_id).cloned() else {
+            return;
+        };
+        let form = window.form;
+        self.create_name = form.name;
+        self.selected_loader = form.selected_loader;
+        self.selected_game_version = form.selected_game_version;
+        self.selected_loader_version = form.selected_loader_version;
+        self.loader_versions = form.loader_versions;
+        self.loader_versions_loading = form.loader_versions_loading;
+        self.loader_versions_key = form.loader_versions_key;
+        self.loader_versions_error = form.loader_versions_error;
+        self.create_use_launcher_memory = form.use_launcher_memory;
+        self.create_memory_mb = form.memory_mb;
+        self.create_tl_skin_cape = form.tl_skin_cape;
+        self.import_include_saves = form.include_saves;
+        self.import_include_options = form.include_options;
+        self.mrpack_path = form.import_path;
+        self.mrpack_preview = form.import_preview;
+        self.mrpack_preview_loading = form.import_preview_loading;
+        self.mrpack_preview_error = form.import_preview_error;
+        self.install_busy = window.install_busy;
+        self.install_progress = window.install_progress;
+        self.install_cancellation = window.install_cancellation;
+        self.active_create_window = Some(window_id);
+    }
+
+    fn save_create_window_state(&mut self, window_id: u64) {
+        let form = CreateFormState {
+            name: self.create_name.clone(),
+            selected_loader: self.selected_loader,
+            selected_game_version: self.selected_game_version,
+            selected_loader_version: self.selected_loader_version,
+            loader_versions: self.loader_versions.clone(),
+            loader_versions_loading: self.loader_versions_loading,
+            loader_versions_key: self.loader_versions_key,
+            loader_versions_error: self.loader_versions_error.clone(),
+            use_launcher_memory: self.create_use_launcher_memory,
+            memory_mb: self.create_memory_mb,
+            tl_skin_cape: self.create_tl_skin_cape,
+            include_saves: self.import_include_saves,
+            include_options: self.import_include_options,
+            import_path: self.mrpack_path.clone(),
+            import_preview: self.mrpack_preview.clone(),
+            import_preview_loading: self.mrpack_preview_loading,
+            import_preview_error: self.mrpack_preview_error.clone(),
+        };
+        if let Some(window) = self.create_windows.get_mut(&window_id) {
+            window.form = form;
+            window.install_busy = self.install_busy;
+            window.install_progress = self.install_progress.clone();
+            window.install_cancellation = self.install_cancellation.clone();
+        }
+        self.active_create_window = None;
+    }
+
     fn ensure_catalog(&mut self) {
         if self.catalog.is_some() || self.catalog_loading {
             return;
@@ -924,15 +1090,10 @@ impl LauncherApp {
         Some((loader, game))
     }
 
-    fn reset_create_loader_versions(&mut self) {
-        self.loader_versions.clear();
-        self.selected_loader_version = 0;
-        self.loader_versions_loading = false;
-        self.loader_versions_key = None;
-        self.loader_versions_error = None;
-    }
-
     fn request_loader_versions(&mut self) {
+        let Some(window_id) = self.active_create_window else {
+            return;
+        };
         let Some((loader, game)) = self.current_selection() else {
             return;
         };
@@ -949,6 +1110,7 @@ impl LauncherApp {
             thread::spawn(move || {
                 let result = versions::load_optifine_versions(&game);
                 let _ = sender.send(AppEvent::LoaderVersionsLoaded {
+                    window_id,
                     loader_id: loader.id,
                     game_id: game.id,
                     result,
@@ -969,6 +1131,7 @@ impl LauncherApp {
         thread::spawn(move || {
             let result = versions::load_loader_versions(&game, &loader);
             let _ = sender.send(AppEvent::LoaderVersionsLoaded {
+                window_id,
                 loader_id: loader.id,
                 game_id: game.id,
                 result,
@@ -976,12 +1139,26 @@ impl LauncherApp {
         });
     }
 
-    fn choose_mrpack(&mut self, ctx: &egui::Context) {
+    fn cancel_import_selection(&mut self) {
+        self.mrpack_path = None;
+        self.mrpack_preview = None;
+        self.mrpack_preview_loading = false;
+        self.mrpack_preview_error = None;
+    }
+
+    fn cancel_current_install(&mut self) {
+        if let Some(cancellation) = &self.install_cancellation {
+            cancellation.cancel();
+            self.status = Some((t("status.cancelling_install").to_owned(), false));
+        }
+    }
+
+    fn choose_mrpack(&mut self, window_id: u64, ctx: &egui::Context) {
         if self.install_busy {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Modrinth modpack", &["mrpack"])
+            .add_filter("Minecraft modpacks", &["mrpack", "zip"])
             .pick_file()
         else {
             return;
@@ -993,13 +1170,17 @@ impl LauncherApp {
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = versions::inspect_mrpack(&path);
-            let _ = sender.send(AppEvent::MrpackPreviewLoaded { path, result });
+            let result = versions::inspect_import(&path);
+            let _ = sender.send(AppEvent::MrpackPreviewLoaded {
+                window_id,
+                path,
+                result,
+            });
             ctx.request_repaint();
         });
     }
 
-    fn start_mrpack_install(&mut self, ctx: &egui::Context) {
+    fn start_mrpack_install(&mut self, window_id: u64, ctx: &egui::Context) {
         if self.install_busy
             || self.launch_in_progress
             || self.repair_busy
@@ -1029,34 +1210,73 @@ impl LauncherApp {
             self.push_console(error, true);
             return;
         }
+        let mut game_override = None;
+        let mut loader_override = None;
+        if self.mrpack_preview.as_ref().is_some_and(|preview| {
+            preview.format == versions::ImportFormat::GenericZip && preview.profiles.is_empty()
+        }) {
+            if let Some((loader, game)) = self.current_selection() {
+                game_override = Some(game.name);
+                let loader_version = if loader.id == 0 {
+                    "Vanilla".to_owned()
+                } else {
+                    self.loader_versions
+                        .get(self.selected_loader_version)
+                        .map(|version| version.name.clone())
+                        .unwrap_or_default()
+                };
+                loader_override = Some((loader.name, loader_version));
+            }
+        }
         self.install_busy = true;
         self.install_progress = None;
-        self.push_console(tf!("console.importing_mrpack", name = name), false);
+        let cancellation = versions::InstallCancellation::new();
+        self.install_cancellation = Some(cancellation.clone());
+        self.push_console(tf!("console.importing_pack", name = name), false);
         let minecraft_dir = self.settings.minecraft_dir.clone();
         let use_launcher_memory = self.create_use_launcher_memory;
         let memory_mb = self.create_memory_mb;
         let tl_skin_cape = self.create_tl_skin_cape;
+        let include_saves = self.import_include_saves;
+        let include_options = self.import_include_options;
+        let curseforge_api_key = self.settings.curseforge_api_key.clone();
+        let selected_import_profile = self
+            .mrpack_preview
+            .as_ref()
+            .and_then(|preview| preview.selected_profile_id.clone());
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = versions::install_mrpack(
+            let result = versions::install_import(
                 &minecraft_dir,
                 &path,
                 Some(&name),
                 use_launcher_memory,
                 memory_mb,
                 tl_skin_cape,
+                include_saves,
+                include_options,
+                game_override.as_deref(),
+                loader_override
+                    .as_ref()
+                    .map(|(loader, version)| (loader.as_str(), version.as_str())),
+                selected_import_profile.as_deref(),
+                curseforge_api_key.as_deref(),
+                cancellation,
                 |progress| {
-                    let _ = sender.send(AppEvent::InstallProgress(progress));
+                    let _ = sender.send(AppEvent::CreateInstallProgress {
+                        window_id,
+                        progress,
+                    });
                     ctx.request_repaint();
                 },
             );
-            let _ = sender.send(AppEvent::InstallFinished(result));
+            let _ = sender.send(AppEvent::CreateInstallFinished { window_id, result });
             ctx.request_repaint();
         });
     }
 
-    fn start_install(&mut self, ctx: &egui::Context) {
+    fn start_install(&mut self, window_id: u64, ctx: &egui::Context) {
         if self.install_busy
             || self.launch_in_progress
             || self.repair_busy
@@ -1118,43 +1338,37 @@ impl LauncherApp {
         let ctx = ctx.clone();
         self.install_busy = true;
         self.install_progress = None;
+        let cancellation = versions::InstallCancellation::new();
+        self.install_cancellation = Some(cancellation.clone());
         self.push_console(tf!("console.creating_pack", name = name), false);
         thread::spawn(move || {
             let mut progress = |progress| {
-                let _ = sender.send(AppEvent::InstallProgress(progress));
+                let _ = sender.send(AppEvent::CreateInstallProgress {
+                    window_id,
+                    progress,
+                });
                 ctx.request_repaint();
             };
             let created = if let Some(optifine_file) = optifine_file.as_deref() {
-                versions::create_optifine_installation(
+                versions::create_optifine_installation_cancellable(
                     &minecraft_dir,
                     &spec,
                     optifine_file,
+                    cancellation.clone(),
                     &mut progress,
                 )
             } else {
-                versions::create_modpack(&minecraft_dir, &spec, &mut progress)
+                versions::create_modpack_cancellable(
+                    &minecraft_dir,
+                    &spec,
+                    cancellation,
+                    &mut progress,
+                )
             };
             let result = created.map(|()| name);
-            let _ = sender.send(AppEvent::InstallFinished(result));
+            let _ = sender.send(AppEvent::CreateInstallFinished { window_id, result });
             ctx.request_repaint();
         });
-    }
-
-    fn reset_create_form(&mut self) {
-        self.create_name.clear();
-        self.selected_loader = 0;
-        self.selected_game_version = 0;
-        self.selected_loader_version = 0;
-        self.reset_create_loader_versions();
-        self.create_use_launcher_memory = true;
-        self.create_memory_mb = 4096;
-        self.create_tl_skin_cape = false;
-        self.mrpack_path = None;
-        self.mrpack_preview = None;
-        self.mrpack_preview_loading = false;
-        self.mrpack_preview_error = None;
-        self.install_progress = None;
-        self.catalog_error = None;
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -1170,6 +1384,7 @@ impl LauncherApp {
                     asset_validation,
                     spawn,
                 } => {
+                    self.game_started = true;
                     self.status = Some((tf!("status.game_started", version = version), false));
                     let click_to_spawn = self
                         .launch_clock
@@ -1192,6 +1407,8 @@ impl LauncherApp {
                 }
                 AppEvent::GameExited(code) => {
                     self.launch_in_progress = false;
+                    self.game_started = false;
+                    self.launch_cancellation = None;
                     self.launch_clock = None;
                     self.status = Some((tf!("status.game_exited", code = code), code != 0));
                     self.push_console(tf!("console.game_exited", code = code), code != 0);
@@ -1202,7 +1419,28 @@ impl LauncherApp {
                     }
                 }
                 AppEvent::GameFailed(error) => {
+                    if self
+                        .launch_cancellation
+                        .as_ref()
+                        .is_some_and(versions::InstallCancellation::is_cancelled)
+                    {
+                        self.launch_in_progress = false;
+                        self.game_started = false;
+                        self.launch_cancellation = None;
+                        self.launch_clock = None;
+                        let message = t("status.launch_cancelled").to_owned();
+                        self.status = Some((message.clone(), false));
+                        self.push_console(message, false);
+                        if self.settings.hide_launcher_during_game {
+                            self.set_child_viewports_visible(ctx, true);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                        continue;
+                    }
                     self.launch_in_progress = false;
+                    self.game_started = false;
+                    self.launch_cancellation = None;
                     self.launch_clock = None;
                     self.status = Some((error.clone(), true));
                     self.push_console(error, true);
@@ -1212,21 +1450,56 @@ impl LauncherApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                 }
-                AppEvent::MrpackPreviewLoaded { path, result } => {
-                    if self.mrpack_path.as_ref() == Some(&path) {
-                        self.mrpack_preview_loading = false;
-                        match result {
-                            Ok(preview) => {
-                                self.create_name = preview.name.clone();
-                                self.mrpack_preview = Some(preview);
-                                self.mrpack_preview_error = None;
-                            }
-                            Err(error) => {
-                                self.mrpack_preview = None;
-                                self.mrpack_preview_error = Some(error.clone());
-                                self.push_console(error, true);
+                AppEvent::GameCancelled => {
+                    self.launch_in_progress = false;
+                    self.game_started = false;
+                    self.launch_cancellation = None;
+                    self.launch_clock = None;
+                    self.repair_busy = false;
+                    self.repair_pending = None;
+                    self.install_progress = None;
+                    let message = t("status.launch_cancelled").to_owned();
+                    self.status = Some((message.clone(), false));
+                    self.push_console(message, false);
+                    if self.settings.hide_launcher_during_game {
+                        self.set_child_viewports_visible(ctx, true);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                AppEvent::MrpackPreviewLoaded {
+                    window_id,
+                    path,
+                    result,
+                } => {
+                    let mut error_to_log = None;
+                    if let Some(form) = self
+                        .create_windows
+                        .get_mut(&window_id)
+                        .map(|window| &mut window.form)
+                    {
+                        if form.import_path.as_ref() == Some(&path) {
+                            form.import_preview_loading = false;
+                            match result {
+                                Ok(preview) => {
+                                    form.name = preview.name.clone();
+                                    if let Some(memory) = preview.memory_mb {
+                                        form.memory_mb = memory;
+                                        form.use_launcher_memory = false;
+                                    }
+                                    form.import_preview = Some(preview);
+                                    form.import_preview_error = None;
+                                }
+                                Err(error) => {
+                                    form.import_preview = None;
+                                    form.import_preview_error = Some(error.clone());
+                                    error_to_log = Some(error);
+                                }
                             }
                         }
+                    }
+                    if let Some(error) = error_to_log {
+                        self.push_console(error, true);
                     }
                 }
                 AppEvent::RepairAvailable {
@@ -1234,7 +1507,19 @@ impl LauncherApp {
                     launch_error,
                     settings,
                 } => {
-                    if plan.missing_files() == 0 {
+                    if self
+                        .launch_cancellation
+                        .as_ref()
+                        .is_some_and(versions::InstallCancellation::is_cancelled)
+                    {
+                        self.launch_in_progress = false;
+                        self.game_started = false;
+                        self.launch_cancellation = None;
+                        self.launch_clock = None;
+                        let message = t("status.launch_cancelled").to_owned();
+                        self.status = Some((message.clone(), false));
+                        self.push_console(message, false);
+                    } else if plan.missing_files() == 0 {
                         self.launch_in_progress = false;
                         self.launch_clock = None;
                         self.status = Some((launch_error.clone(), true));
@@ -1253,16 +1538,39 @@ impl LauncherApp {
                 AppEvent::RepairFinished { result, settings } => {
                     self.repair_busy = false;
                     self.install_progress = None;
-                    match result {
-                        Ok(()) => {
-                            self.push_console(t("console.repair_complete"), false);
-                            spawn_game_process(settings, self.sender.clone(), ctx.clone());
-                        }
-                        Err(error) => {
-                            self.launch_in_progress = false;
-                            self.launch_clock = None;
-                            self.status = Some((error.clone(), true));
-                            self.push_console(error, true);
+                    if self
+                        .launch_cancellation
+                        .as_ref()
+                        .is_some_and(versions::InstallCancellation::is_cancelled)
+                    {
+                        self.launch_in_progress = false;
+                        self.game_started = false;
+                        self.launch_clock = None;
+                        self.launch_cancellation = None;
+                        let message = t("status.launch_cancelled").to_owned();
+                        self.status = Some((message.clone(), false));
+                        self.push_console(message, false);
+                    } else {
+                        match result {
+                            Ok(()) => {
+                                self.push_console(t("console.repair_complete"), false);
+                                let cancellation =
+                                    self.launch_cancellation.clone().unwrap_or_default();
+                                spawn_game_process(
+                                    settings,
+                                    self.sender.clone(),
+                                    ctx.clone(),
+                                    cancellation,
+                                );
+                            }
+                            Err(error) => {
+                                self.launch_in_progress = false;
+                                self.game_started = false;
+                                self.launch_clock = None;
+                                self.launch_cancellation = None;
+                                self.status = Some((error.clone(), true));
+                                self.push_console(error, true);
+                            }
                         }
                     }
                 }
@@ -1327,35 +1635,92 @@ impl LauncherApp {
                 AppEvent::CatalogLoaded(result) => {
                     self.catalog_loading = false;
                     match result {
-                        Ok(catalog) => {
-                            self.catalog = Some(catalog);
-                            self.selected_loader = 0;
-                            self.selected_game_version = 0;
-                            self.reset_create_loader_versions();
-                            self.request_loader_versions();
-                        }
+                        Ok(catalog) => self.catalog = Some(catalog),
                         Err(error) => self.catalog_error = Some(error),
                     }
                 }
                 AppEvent::LoaderVersionsLoaded {
+                    window_id,
                     loader_id,
                     game_id,
                     result,
                 } => {
-                    let current_key = self
-                        .current_selection()
-                        .map(|(loader, game)| (loader.id, game.id));
-                    let is_current =
-                        loader_versions_result_matches(current_key, loader_id, game_id);
-                    if is_current {
-                        self.loader_versions_loading = false;
-                        match result {
-                            Ok(versions) => {
-                                self.loader_versions = versions;
-                                self.selected_loader_version = 0;
-                                self.loader_versions_error = None;
+                    if let Some(form) = self
+                        .create_windows
+                        .get_mut(&window_id)
+                        .map(|window| &mut window.form)
+                    {
+                        if loader_versions_result_matches(
+                            form.loader_versions_key,
+                            loader_id,
+                            game_id,
+                        ) {
+                            form.loader_versions_loading = false;
+                            match result {
+                                Ok(versions) => {
+                                    form.loader_versions = versions;
+                                    form.selected_loader_version = 0;
+                                    form.loader_versions_error = None;
+                                }
+                                Err(error) => form.loader_versions_error = Some(error),
                             }
-                            Err(error) => self.loader_versions_error = Some(error),
+                        }
+                    }
+                }
+                AppEvent::CreateInstallProgress {
+                    window_id,
+                    progress,
+                } => {
+                    let mut console_detail = None;
+                    if let Some(window) = self.create_windows.get_mut(&window_id) {
+                        let completed_mrpack_file = progress.stage
+                            == t("progress.stage.mrpack_files")
+                            && window.install_progress.as_ref().is_none_or(|previous| {
+                                previous.stage != progress.stage
+                                    || previous.completed < progress.completed
+                            });
+                        if progress.stage == t("progress.stage.skin_mod_unavailable")
+                            || completed_mrpack_file
+                        {
+                            console_detail = Some(progress.detail.clone());
+                        }
+                        window.install_progress = Some(progress);
+                    }
+                    if let Some(detail) = console_detail {
+                        self.push_console(detail, false);
+                    }
+                }
+                AppEvent::CreateInstallFinished { window_id, result } => {
+                    let was_cancelled = self
+                        .create_windows
+                        .get(&window_id)
+                        .and_then(|window| window.install_cancellation.as_ref())
+                        .is_some_and(versions::InstallCancellation::is_cancelled);
+                    if let Some(window) = self.create_windows.get_mut(&window_id) {
+                        window.install_busy = false;
+                        window.install_progress = None;
+                        window.install_cancellation = None;
+                    }
+                    match result {
+                        Ok(name) => {
+                            self.create_windows.remove(&window_id);
+                            ctx.send_viewport_cmd_to(
+                                create_viewport_id(window_id),
+                                egui::ViewportCommand::Close,
+                            );
+                            self.refresh_packs();
+                            self.set_selected_pack(name.clone());
+                            self.status = Some((tf!("status.pack_created", name = name), false));
+                            self.push_console(tf!("console.pack_created", name = name), false);
+                        }
+                        Err(error) if was_cancelled || error == t("install.error.cancelled") => {
+                            let message = t("status.install_cancelled").to_owned();
+                            self.status = Some((message.clone(), false));
+                            self.push_console(message, false);
+                        }
+                        Err(error) => {
+                            self.status = Some((error.clone(), true));
+                            self.push_console(error, true);
                         }
                     }
                 }
@@ -1373,23 +1738,6 @@ impl LauncherApp {
                         self.push_console(progress.detail.clone(), false);
                     }
                     self.install_progress = Some(progress);
-                }
-                AppEvent::InstallFinished(result) => {
-                    self.install_busy = false;
-                    match result {
-                        Ok(name) => {
-                            self.create_open = false;
-                            self.refresh_packs();
-                            self.set_selected_pack(name.clone());
-                            self.reset_create_form();
-                            self.status = Some((tf!("status.pack_created", name = name), false));
-                            self.push_console(tf!("console.pack_created", name = name), false);
-                        }
-                        Err(error) => {
-                            self.status = Some((error.clone(), true));
-                            self.push_console(error, true);
-                        }
-                    }
                 }
                 AppEvent::ElyAuthFinished(result) => {
                     self.ely_auth_busy = false;
@@ -1733,36 +2081,48 @@ impl LauncherApp {
             if create_clicked
                 && !self.launch_in_progress
                 && !self.repair_busy
-                && !self.install_busy
                 && !self.pack_delete_busy
                 && !self.pack_settings_busy
             {
-                if self.create_open {
-                    ctx.send_viewport_cmd_to(create_viewport_id(), egui::ViewportCommand::Focus);
-                } else {
-                    self.create_open = true;
-                    self.ensure_catalog();
-                }
+                self.open_create_window(ctx);
             }
+            let launch_button_label = if self.launch_in_progress {
+                if self.game_started {
+                    t("main.finish_game")
+                } else {
+                    t("main.cancel_launch")
+                }
+            } else {
+                t("main.launch")
+            };
+            let launch_button_color = if self.launch_in_progress {
+                Color32::from_rgb(125, 25, 35)
+            } else {
+                Color32::from_rgb(30, 123, 148)
+            };
             if ui
                 .add_enabled(
-                    !self.launch_in_progress
-                        && !self.repair_busy
-                        && !self.install_busy
-                        && !self.pack_delete_busy
-                        && !self.pack_settings_busy,
+                    self.launch_in_progress
+                        || (!self.repair_busy
+                            && !self.install_busy
+                            && !self.pack_delete_busy
+                            && !self.pack_settings_busy),
                     egui::Button::new(
-                        RichText::new(t("main.launch"))
+                        RichText::new(launch_button_label)
                             .size(15.0)
                             .strong()
                             .color(TEXT),
                     )
                     .min_size(Vec2::new(150.0, 36.0))
-                    .fill(Color32::from_rgb(30, 123, 148)),
+                    .fill(launch_button_color),
                 )
                 .clicked()
             {
-                self.start_game(ctx);
+                if self.launch_in_progress {
+                    self.cancel_launch();
+                } else {
+                    self.start_game(ctx);
+                }
             }
         });
     }
@@ -1828,6 +2188,8 @@ impl LauncherApp {
         } else if cancel || !open {
             self.repair_pending = None;
             self.launch_in_progress = false;
+            self.game_started = false;
+            self.launch_cancellation = None;
             self.launch_clock = None;
             self.status = Some((t("status.repair_cancelled").to_owned(), false));
         }
@@ -2035,8 +2397,18 @@ impl eframe::App for LauncherApp {
     }
 }
 
-fn spawn_or_offer_repair(settings: LauncherSettings, sender: Sender<AppEvent>, ctx: egui::Context) {
+fn spawn_or_offer_repair(
+    settings: LauncherSettings,
+    sender: Sender<AppEvent>,
+    ctx: egui::Context,
+    cancellation: versions::InstallCancellation,
+) {
     thread::spawn(move || {
+        if cancellation.is_cancelled() {
+            let _ = sender.send(AppEvent::GameCancelled);
+            ctx.request_repaint();
+            return;
+        }
         let pack_skin = launcher::load_pack_launch_settings(
             &settings.minecraft_dir,
             &settings.selected_modpack,
@@ -2057,8 +2429,19 @@ fn spawn_or_offer_repair(settings: LauncherSettings, sender: Sender<AppEvent>, c
                 return;
             }
         }
+        if cancellation.is_cancelled() {
+            let _ = sender.send(AppEvent::GameCancelled);
+            ctx.request_repaint();
+            return;
+        }
         match launcher::spawn_game_timed(&settings) {
-            Ok((child, timing)) => wait_for_game(child, settings, timing, sender, ctx),
+            Ok((child, timing)) => {
+                wait_for_game(child, settings, timing, sender, ctx, cancellation)
+            }
+            Err(_launch_error) if cancellation.is_cancelled() => {
+                let _ = sender.send(AppEvent::GameCancelled);
+                ctx.request_repaint();
+            }
             Err(launch_error) => {
                 match versions::inspect_profile_repair(
                     &settings.minecraft_dir,
@@ -2089,9 +2472,14 @@ fn spawn_or_offer_repair(settings: LauncherSettings, sender: Sender<AppEvent>, c
     });
 }
 
-fn spawn_game_process(settings: LauncherSettings, sender: Sender<AppEvent>, ctx: egui::Context) {
+fn spawn_game_process(
+    settings: LauncherSettings,
+    sender: Sender<AppEvent>,
+    ctx: egui::Context,
+    cancellation: versions::InstallCancellation,
+) {
     thread::spawn(move || match launcher::spawn_game_timed(&settings) {
-        Ok((child, timing)) => wait_for_game(child, settings, timing, sender, ctx),
+        Ok((child, timing)) => wait_for_game(child, settings, timing, sender, ctx, cancellation),
         Err(error) => {
             let _ = sender.send(AppEvent::GameFailed(error));
             ctx.request_repaint();
@@ -2105,7 +2493,15 @@ fn wait_for_game(
     timing: launcher::LaunchTimings,
     sender: Sender<AppEvent>,
     ctx: egui::Context,
+    cancellation: versions::InstallCancellation,
 ) {
+    if cancellation.is_cancelled() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = sender.send(AppEvent::GameCancelled);
+        ctx.request_repaint();
+        return;
+    }
     if timing.used_cached_ely_skin {
         let _ = sender.send(AppEvent::Log(t("ely.offline_skin_mode").to_owned(), false));
     }
@@ -2123,15 +2519,35 @@ fn wait_for_game(
         .stderr
         .take()
         .map(|stream| spawn_reader(stream, sender.clone(), true));
-    let exit_code = match child.wait() {
-        Ok(status) => status.code().unwrap_or(1) as u8,
-        Err(error) => {
-            let _ = sender.send(AppEvent::GameFailed(tf!(
-                "launch.error.wait_game",
-                error = error
-            )));
-            ctx.request_repaint();
-            return;
+    let (exit_code, was_cancelled) = loop {
+        if cancellation.is_cancelled() {
+            let _ = child.kill();
+            let status = match child.wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    let _ = sender.send(AppEvent::GameFailed(tf!(
+                        "launch.error.wait_game",
+                        error = error
+                    )));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            break (status.code().unwrap_or(1) as u8, true);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code().unwrap_or(1) as u8, false),
+            Ok(None) => thread::sleep(Duration::from_millis(150)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = sender.send(AppEvent::GameFailed(tf!(
+                    "launch.error.wait_game",
+                    error = error
+                )));
+                ctx.request_repaint();
+                return;
+            }
         }
     };
     if let Some(reader) = stdout {
@@ -2140,7 +2556,11 @@ fn wait_for_game(
     if let Some(reader) = stderr {
         let _ = reader.join();
     }
-    let _ = sender.send(AppEvent::GameExited(exit_code));
+    if was_cancelled {
+        let _ = sender.send(AppEvent::GameCancelled);
+    } else {
+        let _ = sender.send(AppEvent::GameExited(exit_code));
+    }
     ctx.request_repaint();
 }
 

@@ -210,7 +210,7 @@ fn save_accounts_to(path: &Path, accounts: &[ElyAccount]) -> Result<(), String> 
 
 const PROTECTED_SECRET_PREFIX: &str = "dpapi:v1:";
 
-fn protect_account_secret(secret: &str) -> Result<String, String> {
+pub(crate) fn protect_account_secret(secret: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
         let encrypted = dpapi_transform(secret.as_bytes(), true)
@@ -227,7 +227,7 @@ fn protect_account_secret(secret: &str) -> Result<String, String> {
     }
 }
 
-fn unprotect_account_secret(secret: &str) -> Result<String, String> {
+pub(crate) fn unprotect_account_secret(secret: &str) -> Result<String, String> {
     let Some(encoded) = secret.strip_prefix(PROTECTED_SECRET_PREFIX) else {
         // Existing account files contain plaintext tokens; they remain readable
         // and will be protected the next time the account list is saved.

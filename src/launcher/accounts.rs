@@ -6,6 +6,9 @@ pub fn load_settings() -> LauncherSettings {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<LauncherSettings>(&bytes).ok())
         .unwrap_or_default();
+    if let Some(secret) = settings.curseforge_api_key.as_deref() {
+        settings.curseforge_api_key = ely::unprotect_account_secret(secret).ok();
+    }
     let packs = discover_modpacks(&settings.minecraft_dir);
     if !packs
         .iter()
@@ -23,7 +26,11 @@ pub fn save_settings(settings: &LauncherSettings) -> Result<(), String> {
         .ok_or_else(|| t("launcher.error.settings_dir").to_owned())?;
     std::fs::create_dir_all(parent)
         .map_err(|error| tf!("launcher.error.settings_create_dir", error = error))?;
-    let bytes = serde_json::to_vec_pretty(settings)
+    let mut stored = settings.clone();
+    if let Some(secret) = stored.curseforge_api_key.as_deref() {
+        stored.curseforge_api_key = Some(ely::protect_account_secret(secret)?);
+    }
+    let bytes = serde_json::to_vec_pretty(&stored)
         .map_err(|error| tf!("launcher.error.settings_serialize", error = error))?;
     std::fs::write(&path, bytes).map_err(|error| tf!("launcher.error.settings_save", error = error))
 }

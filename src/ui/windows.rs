@@ -539,6 +539,22 @@ impl LauncherApp {
                                         .hint_text(t("settings.arguments_hint")),
                                 );
                                 ui.separator();
+                                ui.heading(t("settings.curseforge_api_key"));
+                                ui.add_sized(
+                                    [ui.available_width(), 34.0],
+                                    egui::TextEdit::singleline(
+                                        draft.curseforge_api_key.get_or_insert_with(String::new),
+                                    )
+                                    .password(true)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(t("settings.curseforge_api_key_hint")),
+                                );
+                                ui.label(
+                                    RichText::new(t("settings.curseforge_api_key_help"))
+                                        .size(11.0)
+                                        .color(MUTED),
+                                );
+                                ui.separator();
                                 ui.heading(t("settings.section.java_memory"));
                                 ui.horizontal_wrapped(|ui| {
                                     let java = draft
@@ -923,10 +939,43 @@ impl LauncherApp {
     }
 
     pub(super) fn draw_create(&mut self, ctx: &egui::Context) {
-        if !self.create_open {
-            return;
+        let window_ids = self.create_windows.keys().copied().collect::<Vec<_>>();
+        let background_progress = self.install_progress.clone();
+        for window_id in window_ids {
+            self.load_create_window_state(window_id);
+            let close = self.draw_create_window(window_id, ctx);
+            self.save_create_window_state(window_id);
+            if close {
+                self.create_windows.remove(&window_id);
+                ctx.send_viewport_cmd_to(
+                    create_viewport_id(window_id),
+                    egui::ViewportCommand::Close,
+                );
+            }
         }
-        self.request_loader_versions();
+        self.active_create_window = None;
+        self.install_busy = self
+            .create_windows
+            .values()
+            .any(|window| window.install_busy);
+        self.loader_versions_loading = self
+            .create_windows
+            .values()
+            .any(|window| window.form.loader_versions_loading);
+        self.mrpack_preview_loading = self
+            .create_windows
+            .values()
+            .any(|window| window.form.import_preview_loading);
+        self.install_progress = background_progress;
+    }
+
+    fn draw_create_window(&mut self, window_id: u64, ctx: &egui::Context) -> bool {
+        let detected_import_profile = self.mrpack_preview.as_ref().is_some_and(|preview| {
+            preview.format != versions::ImportFormat::GenericZip || !preview.profiles.is_empty()
+        });
+        if !detected_import_profile {
+            self.request_loader_versions();
+        }
         let builder = egui::ViewportBuilder::default()
             .with_title(t("create.window_title"))
             .with_icon(self.icon.clone())
@@ -935,35 +984,47 @@ impl LauncherApp {
             .with_resizable(true)
             .with_transparent(true)
             .with_app_id("prplauncher-create");
-        let (close_requested, create, choose_mrpack, install_mrpack, close) = ctx
-            .show_viewport_immediate(create_viewport_id(), builder, |ui, _class| {
-                let close_requested = ui.input(|i| i.viewport().close_requested());
-                let mut close = false;
-                let mut create = false;
-                let mut choose_mrpack = false;
-                let mut install_mrpack = false;
-                egui::Frame::new()
-                    .fill(LIGHT)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        set_light_controls(ui);
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.heading(t("create.heading"));
-                                ui.label(
-                                    RichText::new(t("create.description"))
-                                        .size(12.0)
-                                        .color(MUTED),
-                                );
-                                ui.add_sized(
-                                    [ui.available_width(), 34.0],
-                                    egui::TextEdit::singleline(&mut self.create_name)
-                                        .text_color(Color32::WHITE)
-                                        .hint_text(t("create.name_hint")),
-                                );
-                                ui.separator();
+        let (
+            close_requested,
+            create,
+            choose_mrpack,
+            install_mrpack,
+            cancel_import,
+            cancel_install,
+            close,
+            open_settings,
+        ) = ctx.show_viewport_immediate(create_viewport_id(window_id), builder, |ui, _class| {
+            let close_requested = ui.input(|i| i.viewport().close_requested());
+            let mut close = false;
+            let mut create = false;
+            let mut choose_mrpack = false;
+            let mut install_mrpack = false;
+            let mut cancel_import = false;
+            let mut cancel_install = false;
+            let mut open_settings = false;
+            egui::Frame::new()
+                .fill(LIGHT)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    set_light_controls(ui);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.heading(t("create.heading"));
+                            ui.label(
+                                RichText::new(t("create.description"))
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                            ui.add_sized(
+                                [ui.available_width(), 34.0],
+                                egui::TextEdit::singleline(&mut self.create_name)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(t("create.name_hint")),
+                            );
+                            ui.separator();
+                            if !detected_import_profile {
                                 if let Some(catalog) = self.catalog.as_ref() {
                                     let loaders = catalog.loader_types.clone();
                                     ui.horizontal_wrapped(|ui| {
@@ -1103,186 +1164,329 @@ impl LauncherApp {
                                 if let Some(error) = &self.loader_versions_error {
                                     ui.colored_label(Color32::DARK_RED, error);
                                 }
-                                ui.add_space(4.0);
-                                if ui
-                                    .add_enabled(
-                                        !self.install_busy,
-                                        egui::Button::new(t("mrpack.choose_button")),
-                                    )
-                                    .clicked()
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled(
+                                    !self.install_busy,
+                                    egui::Button::new(t("import.choose_button")),
+                                )
+                                .clicked()
+                            {
+                                choose_mrpack = true;
+                            }
+                            if self.mrpack_preview_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t("import.reading_archive"));
+                                });
+                            }
+                            if let Some(preview) = self.mrpack_preview.as_mut() {
+                                let format_label = match preview.format {
+                                    versions::ImportFormat::Modrinth => t("import.format.modrinth"),
+                                    versions::ImportFormat::MultiMc => t("import.format.multimc"),
+                                    versions::ImportFormat::CurseForge => {
+                                        t("import.format.curseforge")
+                                    }
+                                    versions::ImportFormat::GenericZip => {
+                                        t("import.format.generic_zip")
+                                    }
+                                };
+                                ui.label(RichText::new(format_label).strong());
+                                if preview.format == versions::ImportFormat::CurseForge
+                                    && self
+                                        .settings
+                                        .curseforge_api_key
+                                        .as_deref()
+                                        .is_none_or(str::is_empty)
+                                    && !versions::curseforge_proxy_configured()
                                 {
-                                    choose_mrpack = true;
-                                }
-                                if self.mrpack_preview_loading {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(t("mrpack.reading_manifest"));
-                                    });
-                                }
-                                if let Some(preview) = &self.mrpack_preview {
-                                    ui.label(RichText::new(t("mrpack.preview_heading")).strong());
-                                    ui.label(tf!(
-                                        "mrpack.preview_version",
-                                        version = preview.version_id
-                                    ));
-                                    ui.label(tf!(
-                                        "mrpack.preview_game",
-                                        version = preview.game_version
-                                    ));
-                                    ui.label(tf!(
-                                        "mrpack.preview_loader",
-                                        loader = preview.loader,
-                                        version = preview.loader_version
-                                    ));
-                                    ui.label(tf!(
-                                        "mrpack.preview_files",
-                                        mods = preview.mod_count,
-                                        files = preview.file_count
-                                    ));
-                                    if let Some(path) = self.mrpack_path.as_ref() {
-                                        ui.label(
-                                            RichText::new(path.display().to_string())
-                                                .size(10.0)
-                                                .color(MUTED),
-                                        );
-                                    }
-                                    let name_is_valid =
-                                        versions::validate_pack_name(self.create_name.trim())
-                                            .is_ok();
-                                    let target_exists = name_is_valid
-                                        && self
-                                            .settings
-                                            .minecraft_dir
-                                            .join("versions")
-                                            .join(self.create_name.trim())
-                                            .exists();
-                                    if target_exists {
-                                        ui.colored_label(
-                                            Color32::DARK_RED,
-                                            tf!(
-                                                "install.error.version_exists",
-                                                name = self.create_name.trim()
-                                            ),
-                                        );
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !self.install_busy && name_is_valid && !target_exists,
-                                            egui::Button::new(t("mrpack.install_button"))
-                                                .fill(PINK),
-                                        )
-                                        .clicked()
-                                    {
-                                        install_mrpack = true;
-                                    }
-                                }
-                                if let Some(error) = &self.mrpack_preview_error {
-                                    ui.colored_label(Color32::DARK_RED, error);
-                                }
-                                ui.separator();
-                                ui.heading(t("create.memory_heading"));
-                                ui.checkbox(
-                                    &mut self.create_use_launcher_memory,
-                                    t("create.use_launcher_memory"),
-                                );
-                                if !self.create_use_launcher_memory {
-                                    ui.horizontal(|ui| {
-                                        ui.label(t("settings.pack_memory"));
-                                        with_visible_slider(ui, |ui| {
-                                            ui.add(
-                                                egui::Slider::new(
-                                                    &mut self.create_memory_mb,
-                                                    512..=16247,
-                                                )
-                                                .step_by(256.0)
-                                                .show_value(false),
-                                            );
-                                        });
-                                        with_white_input(ui, |ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut self.create_memory_mb)
-                                                    .range(512..=16247)
-                                                    .suffix(t("common.mb_suffix")),
-                                            );
-                                        });
-                                    });
-                                }
-                                ui.separator();
-                                ui.checkbox(
-                                    &mut self.create_tl_skin_cape,
-                                    t("pack.settings.enable_tl_skin_cape"),
-                                );
-                                if self.create_tl_skin_cape && self.active_ely_account().is_some() {
                                     ui.colored_label(
-                                        Color32::from_rgb(156, 100, 34),
-                                        t("skin.warning.ely_overlap"),
+                                        Color32::DARK_RED,
+                                        t("import.curseforge_key_required"),
+                                    );
+                                    if ui.button(t("import.open_settings")).clicked() {
+                                        open_settings = true;
+                                    }
+                                }
+                                ui.label(RichText::new(t("import.preview_heading")).strong());
+                                ui.label(tf!(
+                                    "import.preview_version",
+                                    version = preview.version_id
+                                ));
+                                if preview.profiles.len() > 1 {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(t("import.select_profile"));
+                                        let selected_label = preview
+                                            .profiles
+                                            .iter()
+                                            .find(|profile| {
+                                                Some(profile.id.as_str())
+                                                    == preview.selected_profile_id.as_deref()
+                                            })
+                                            .map(|profile| {
+                                                format!(
+                                                    "{} · {} {}",
+                                                    profile.id,
+                                                    profile.loader,
+                                                    profile.loader_version
+                                                )
+                                            })
+                                            .unwrap_or_else(|| {
+                                                t("create.select_version").to_owned()
+                                            });
+                                        with_white_input(ui, |ui| {
+                                            egui::ComboBox::from_id_salt("import-version-profile")
+                                                .selected_text(selected_label)
+                                                .width(300.0)
+                                                .show_ui(ui, |ui| {
+                                                    set_light_controls(ui);
+                                                    for profile in &preview.profiles {
+                                                        let label = format!(
+                                                            "{} · {} {}",
+                                                            profile.id,
+                                                            profile.loader,
+                                                            profile.loader_version
+                                                        );
+                                                        let profile_id = profile.id.clone();
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut preview.selected_profile_id,
+                                                                Some(profile_id.clone()),
+                                                                label,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            preview.name = profile_id.clone();
+                                                            preview.version_id = profile_id.clone();
+                                                            self.create_name = profile_id;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    });
+                                }
+                                let selected_profile = preview.profiles.iter().find(|profile| {
+                                    Some(profile.id.as_str())
+                                        == preview.selected_profile_id.as_deref()
+                                });
+                                let game_version = selected_profile
+                                    .map(|profile| profile.game_version.as_str())
+                                    .unwrap_or(preview.game_version.as_str());
+                                let loader = selected_profile
+                                    .map(|profile| profile.loader.as_str())
+                                    .unwrap_or(preview.loader.as_str());
+                                let loader_version = selected_profile
+                                    .map(|profile| profile.loader_version.as_str())
+                                    .unwrap_or(preview.loader_version.as_str());
+                                if game_version.is_empty() {
+                                    ui.label(t("import.version_select_hint"));
+                                } else {
+                                    ui.label(tf!("import.preview_game", version = game_version));
+                                }
+                                ui.label(tf!(
+                                    "import.preview_loader",
+                                    loader = loader,
+                                    version = loader_version
+                                ));
+                                ui.label(tf!(
+                                    "import.preview_files",
+                                    mods = preview.mod_count,
+                                    files = preview.file_count
+                                ));
+                                if preview.format == versions::ImportFormat::MultiMc {
+                                    ui.checkbox(
+                                        &mut self.import_include_saves,
+                                        t("import.include_saves"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.import_include_options,
+                                        t("import.include_options"),
                                     );
                                 }
-                                if let Some(progress) = &self.install_progress {
-                                    ui.separator();
-                                    ui.label(format!(
-                                        "{} · {}/{}",
-                                        progress.stage, progress.completed, progress.total
-                                    ));
-                                    ui.add(
-                                        egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
-                                            .show_percentage(),
+                                if let Some(path) = self.mrpack_path.as_ref() {
+                                    ui.label(
+                                        RichText::new(path.display().to_string())
+                                            .size(10.0)
+                                            .color(MUTED),
                                     );
+                                }
+                                let name_is_valid =
+                                    versions::validate_pack_name(self.create_name.trim()).is_ok();
+                                let target_exists = name_is_valid
+                                    && self
+                                        .settings
+                                        .minecraft_dir
+                                        .join("versions")
+                                        .join(self.create_name.trim())
+                                        .exists();
+                                if target_exists {
+                                    ui.colored_label(
+                                        Color32::DARK_RED,
+                                        tf!(
+                                            "install.error.version_exists",
+                                            name = self.create_name.trim()
+                                        ),
+                                    );
+                                }
+                                let curseforge_ready = preview.format
+                                    != versions::ImportFormat::CurseForge
+                                    || self
+                                        .settings
+                                        .curseforge_api_key
+                                        .as_deref()
+                                        .is_some_and(|key| !key.trim().is_empty())
+                                    || versions::curseforge_proxy_configured();
+                                ui.horizontal(|ui| {
+                                    if self.install_busy {
+                                        if ui.button(t("install.cancel_current")).clicked() {
+                                            cancel_install = true;
+                                        }
+                                    } else {
+                                        if ui
+                                            .add_enabled(
+                                                name_is_valid && !target_exists && curseforge_ready,
+                                                egui::Button::new(t("import.install_button"))
+                                                    .fill(PINK),
+                                            )
+                                            .clicked()
+                                        {
+                                            install_mrpack = true;
+                                        }
+                                        if ui.button(t("import.cancel_import")).clicked() {
+                                            cancel_import = true;
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(error) = &self.mrpack_preview_error {
+                                ui.colored_label(Color32::DARK_RED, error);
+                            }
+                            ui.separator();
+                            ui.heading(t("create.memory_heading"));
+                            ui.checkbox(
+                                &mut self.create_use_launcher_memory,
+                                t("create.use_launcher_memory"),
+                            );
+                            if !self.create_use_launcher_memory {
+                                ui.horizontal(|ui| {
+                                    ui.label(t("settings.pack_memory"));
+                                    with_visible_slider(ui, |ui| {
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.create_memory_mb,
+                                                512..=16247,
+                                            )
+                                            .step_by(256.0)
+                                            .show_value(false),
+                                        );
+                                    });
+                                    with_white_input(ui, |ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.create_memory_mb)
+                                                .range(512..=16247)
+                                                .suffix(t("common.mb_suffix")),
+                                        );
+                                    });
+                                });
+                            }
+                            ui.separator();
+                            ui.checkbox(
+                                &mut self.create_tl_skin_cape,
+                                t("pack.settings.enable_tl_skin_cape"),
+                            );
+                            if self.create_tl_skin_cape && self.active_ely_account().is_some() {
+                                ui.colored_label(
+                                    Color32::from_rgb(156, 100, 34),
+                                    t("skin.warning.ely_overlap"),
+                                );
+                            }
+                            if let Some(progress) = &self.install_progress {
+                                ui.separator();
+                                ui.label(format!(
+                                    "{} · {}/{}",
+                                    progress.stage, progress.completed, progress.total
+                                ));
+                                ui.add(
+                                    egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
+                                        .show_percentage(),
+                                );
+                                if progress.stage == t("progress.stage.cf_manual_download") {
+                                    if let Some((url, filename)) = progress.detail.split_once('|') {
+                                        ui.hyperlink_to(
+                                            RichText::new(tf!(
+                                                "import.open_file_page",
+                                                file = filename
+                                            ))
+                                            .size(11.0),
+                                            url,
+                                        );
+                                    }
+                                } else {
                                     ui.label(
                                         RichText::new(&progress.detail).size(11.0).color(MUTED),
                                     );
                                 }
-                                ui.separator();
+                            }
+                            ui.separator();
+                            if self.mrpack_preview.is_none() {
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.install_busy,
-                                            egui::Button::new(
-                                                RichText::new(t("create.create_button"))
-                                                    .strong()
-                                                    .color(Color32::WHITE),
+                                    if self.install_busy {
+                                        if ui.button(t("install.cancel_current")).clicked() {
+                                            cancel_install = true;
+                                        }
+                                    } else {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(t("create.create_button"))
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(PINK),
                                             )
-                                            .fill(PINK),
-                                        )
-                                        .clicked()
-                                    {
-                                        create = true;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !self.install_busy,
-                                            egui::Button::new(
-                                                RichText::new(t("common.cancel"))
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(34, 103, 126)),
-                                        )
-                                        .clicked()
-                                    {
-                                        close = true;
+                                            .clicked()
+                                        {
+                                            create = true;
+                                        }
+                                        if ui.button(t("common.cancel")).clicked() {
+                                            close = true;
+                                        }
                                     }
                                 });
-                            });
-                    });
-                (
-                    close_requested,
-                    create,
-                    choose_mrpack,
-                    install_mrpack,
-                    close,
-                )
-            });
+                            }
+                        });
+                });
+            (
+                close_requested,
+                create,
+                choose_mrpack,
+                install_mrpack,
+                cancel_import,
+                cancel_install,
+                close,
+                open_settings,
+            )
+        });
         let close = close || close_requested;
-        if close && !self.install_busy {
-            self.create_open = false;
+        if open_settings {
+            self.settings_draft = Some(self.settings.clone());
+            self.settings_open = true;
+        }
+        if cancel_import && !self.install_busy {
+            self.cancel_import_selection();
+        }
+        if cancel_install {
+            self.cancel_current_install();
         }
         if choose_mrpack {
-            self.choose_mrpack(ctx);
+            self.choose_mrpack(window_id, ctx);
         }
         if install_mrpack {
-            self.start_mrpack_install(ctx);
+            self.start_mrpack_install(window_id, ctx);
         } else if create {
-            self.start_install(ctx);
+            self.start_install(window_id, ctx);
         }
+        close && !self.install_busy
     }
 }

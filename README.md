@@ -5,6 +5,13 @@
 
 PRP Launcher is a lightweight desktop launcher for Minecraft on Windows, written in Rust with `eframe`/`egui`. It works with a local TLauncher-style `.minecraft` folder (default: `%APPDATA%\.minecraft`): it discovers and manages local modpacks, creates Vanilla, TLauncher-loader, and standalone Vanilla + OptiFine profiles, launches with an offline nickname, ely.by account, or external session, and restores missing game files.
 
+⚠️ Microsoft Authentication Notice:
+Official Microsoft account login is currently not implemented. Integrating with official Minecraft services requires registering an application and obtaining manual approval (allowlisting) from Mojang, which is difficult to secure at the current stage of a small independent project.
+I intentionally avoid using third-party Client IDs or unofficial workarounds, as doing so violates Microsoft/Mojang terms of service and compromises user account security. Currently, the launcher supports Ely.by and offline profiles.
+
+> **Note on Windows SmartScreen:** `prplauncher.exe` is currently not signed with a commercial code signing certificate. When launching it for the first time, Windows Defender SmartScreen may show a *"Windows protected your PC"* (*"Unknown publisher"*) warning. You can verify the binary's authenticity by checking its SHA-256 hash on the [Releases](https://github.com) page — all official binaries are built transparently from this source code via GitHub Actions. To bypass the warning, click **More info** → **Run anyway**.
+
+
 ## Features
 
 - **Modpack management** — scans `<game folder>\versions` for installed profiles (`<id>.json` + `<id>.jar`), lets you pick the active modpack, refreshes the list, and opens the modpack folder in Explorer. Each modpack's gear menu can rename it, set per-pack memory, enable TLauncher skins/capes, or move the pack to the Windows Recycle Bin (with confirmation and path validation). TL skins use the matching in-game nickname; PRP does not currently sign in to a TLauncher account.

@@ -44,5 +44,5 @@ jobs:
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/x86_64-pc-windows-gnu/release/prplauncher.exe
+          files: target/**/release/*.exe
           generate_release_notes: true

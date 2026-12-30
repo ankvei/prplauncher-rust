@@ -113,6 +113,14 @@ fn ely_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("prplauncher-ely")
 }
 
+fn loader_versions_result_matches(
+    current_key: Option<(u64, u64)>,
+    result_loader_id: u64,
+    result_game_id: u64,
+) -> bool {
+    current_key == Some((result_loader_id, result_game_id))
+}
+
 #[derive(Default)]
 struct ElyWindowActions {
     select_id: Option<String>,
@@ -211,6 +219,7 @@ struct LauncherApp {
     loader_versions: Vec<LoaderVersion>,
     loader_versions_loading: bool,
     loader_versions_key: Option<(u64, u64)>,
+    loader_versions_error: Option<String>,
     create_use_launcher_memory: bool,
     create_memory_mb: u32,
     create_tl_skin_cape: bool,
@@ -338,6 +347,7 @@ impl LauncherApp {
             loader_versions: Vec::new(),
             loader_versions_loading: false,
             loader_versions_key: None,
+            loader_versions_error: None,
             create_use_launcher_memory: true,
             create_memory_mb: 4096,
             create_tl_skin_cape: false,
@@ -902,6 +912,14 @@ impl LauncherApp {
         Some((loader, game))
     }
 
+    fn reset_create_loader_versions(&mut self) {
+        self.loader_versions.clear();
+        self.selected_loader_version = 0;
+        self.loader_versions_loading = false;
+        self.loader_versions_key = None;
+        self.loader_versions_error = None;
+    }
+
     fn request_loader_versions(&mut self) {
         let Some((loader, game)) = self.current_selection() else {
             return;
@@ -912,6 +930,7 @@ impl LauncherApp {
         }
         self.loader_versions_loading = true;
         self.loader_versions.clear();
+        self.loader_versions_error = None;
         self.loader_versions_key = Some(key);
         if loader.id == versions::OPTIFINE_INSTALLER_LOADER_ID {
             let sender = self.sender.clone();
@@ -1034,9 +1053,7 @@ impl LauncherApp {
         self.selected_loader = 0;
         self.selected_game_version = 0;
         self.selected_loader_version = 0;
-        self.loader_versions.clear();
-        self.loader_versions_loading = false;
-        self.loader_versions_key = None;
+        self.reset_create_loader_versions();
         self.create_use_launcher_memory = true;
         self.create_memory_mb = 4096;
         self.create_tl_skin_cape = false;
@@ -1201,7 +1218,7 @@ impl LauncherApp {
                             self.catalog = Some(catalog);
                             self.selected_loader = 0;
                             self.selected_game_version = 0;
-                            self.loader_versions_key = None;
+                            self.reset_create_loader_versions();
                             self.request_loader_versions();
                         }
                         Err(error) => self.catalog_error = Some(error),
@@ -1212,17 +1229,20 @@ impl LauncherApp {
                     game_id,
                     result,
                 } => {
-                    self.loader_versions_loading = false;
-                    let is_current = self
+                    let current_key = self
                         .current_selection()
-                        .is_some_and(|(loader, game)| loader.id == loader_id && game.id == game_id);
+                        .map(|(loader, game)| (loader.id, game.id));
+                    let is_current =
+                        loader_versions_result_matches(current_key, loader_id, game_id);
                     if is_current {
+                        self.loader_versions_loading = false;
                         match result {
                             Ok(versions) => {
                                 self.loader_versions = versions;
                                 self.selected_loader_version = 0;
+                                self.loader_versions_error = None;
                             }
-                            Err(error) => self.catalog_error = Some(error),
+                            Err(error) => self.loader_versions_error = Some(error),
                         }
                     }
                 }
@@ -2000,4 +2020,19 @@ fn wait_for_game(
     }
     let _ = sender.send(AppEvent::GameExited(exit_code));
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loader_versions_result_matches;
+
+    #[test]
+    fn loader_version_results_from_old_selections_are_ignored() {
+        let selected = Some((1, 1192));
+
+        assert!(loader_versions_result_matches(selected, 1, 1192));
+        assert!(!loader_versions_result_matches(selected, 1, 1201));
+        assert!(!loader_versions_result_matches(selected, 2, 1192));
+        assert!(!loader_versions_result_matches(None, 1, 1192));
+    }
 }

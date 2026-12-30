@@ -991,6 +991,8 @@ impl LauncherApp {
                                                             self.selected_loader_version = 0;
                                                             self.loader_versions_key = None;
                                                             self.loader_versions.clear();
+                                                            self.loader_versions_loading = false;
+                                                            self.loader_versions_error = None;
                                                         }
                                                     }
                                                 });
@@ -1019,9 +1021,11 @@ impl LauncherApp {
                                                             )
                                                             .changed()
                                                         {
+                                                            self.selected_loader_version = 0;
                                                             self.loader_versions_key = None;
                                                             self.loader_versions.clear();
-                                                            self.selected_loader_version = 0;
+                                                            self.loader_versions_loading = false;
+                                                            self.loader_versions_error = None;
                                                         }
                                                     }
                                                 });
@@ -1092,6 +1096,9 @@ impl LauncherApp {
                                     });
                                 }
                                 if let Some(error) = &self.catalog_error {
+                                    ui.colored_label(Color32::DARK_RED, error);
+                                }
+                                if let Some(error) = &self.loader_versions_error {
                                     ui.colored_label(Color32::DARK_RED, error);
                                 }
                                 ui.separator();

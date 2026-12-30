@@ -1,38 +1,58 @@
 use std::env;
 use std::path::PathBuf;
-use std::process::Command;
 
 fn main() {
     generate_language_table();
 
-    println!("cargo:rerun-if-changed=prplauncher.rc");
     println!("cargo:rerun-if-changed=src/icons/icon.ico");
-    println!("cargo:rerun-if-env-changed=WINDRES");
 
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os != "windows" || target_env != "gnu" {
-        return;
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        #[cfg(windows)]
+        compile_windows_resources();
     }
+}
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
-    let object = out_dir.join("prplauncher-icon.o");
-    let windres = env::var_os("WINDRES").unwrap_or_else(|| "windres".into());
-    let status = Command::new(&windres)
-        .args([
-            "-i",
-            "prplauncher.rc",
-            "-o",
-            object.to_string_lossy().as_ref(),
-            "-O",
-            "coff",
-        ])
-        .status()
-        .unwrap_or_else(|error| panic!("Could not run windres for the launcher icon: {error}"));
-    if !status.success() {
-        panic!("windres failed while embedding src/icons/icon.ico");
-    }
-    println!("cargo:rustc-link-arg={}", object.display());
+/// Adds Windows version information, the application icon, and a modern
+/// compatibility manifest to the executable.
+#[cfg(windows)]
+fn compile_windows_resources() {
+    const MANIFEST: &str = r#"
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{e2011457-1546-43c5-a5fe-008deee3d3f0}" />
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}" />
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}" />
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}" />
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+"#;
+
+    let description =
+        env::var("CARGO_PKG_DESCRIPTION").expect("Cargo package description is missing");
+    let version = env::var("CARGO_PKG_VERSION").expect("Cargo package version is missing");
+
+    // WindowsResource::new() imports ProductName and LegalCopyright from
+    // package.metadata.winresource in Cargo.toml.
+    let mut resource = winresource::WindowsResource::new();
+    resource
+        .set("FileDescription", &description)
+        .set("ProductVersion", &version)
+        .set_icon("src/icons/icon.ico")
+        .set_manifest(MANIFEST);
+
+    resource
+        .compile()
+        .expect("Failed to compile Windows executable resources");
 }
 
 /// Scans `src/lang/*.json` and embeds every language file into the binary so

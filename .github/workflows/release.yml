@@ -11,35 +11,23 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install MSYS2 MinGW-w64
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: false
-          install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-binutils
-
-      - name: Install stable GNU Rust toolchain
+      - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        shell: pwsh
-        run: |
-          $env:PATH = "C:\msys64\mingw64\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
-          cargo +stable-x86_64-pc-windows-gnu test
+        run: cargo test
 
       - name: Build release executable
-        shell: pwsh
-        run: |
-          $env:PATH = "C:\msys64\mingw64\bin;$env:USERPROFILE\.cargo\bin;$env:PATH"
-          cargo +stable-x86_64-pc-windows-gnu build --release
+        run: cargo build --release
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2

@@ -935,11 +935,13 @@ impl LauncherApp {
             .with_resizable(true)
             .with_transparent(true)
             .with_app_id("prplauncher-create");
-        let (close_requested, create, close) =
-            ctx.show_viewport_immediate(create_viewport_id(), builder, |ui, _class| {
+        let (close_requested, create, choose_mrpack, install_mrpack, close) = ctx
+            .show_viewport_immediate(create_viewport_id(), builder, |ui, _class| {
                 let close_requested = ui.input(|i| i.viewport().close_requested());
                 let mut close = false;
                 let mut create = false;
+                let mut choose_mrpack = false;
+                let mut install_mrpack = false;
                 egui::Frame::new()
                     .fill(LIGHT)
                     .inner_margin(egui::Margin::same(14))
@@ -1101,6 +1103,82 @@ impl LauncherApp {
                                 if let Some(error) = &self.loader_versions_error {
                                     ui.colored_label(Color32::DARK_RED, error);
                                 }
+                                ui.add_space(4.0);
+                                if ui
+                                    .add_enabled(
+                                        !self.install_busy,
+                                        egui::Button::new(t("mrpack.choose_button")),
+                                    )
+                                    .clicked()
+                                {
+                                    choose_mrpack = true;
+                                }
+                                if self.mrpack_preview_loading {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(t("mrpack.reading_manifest"));
+                                    });
+                                }
+                                if let Some(preview) = &self.mrpack_preview {
+                                    ui.label(RichText::new(t("mrpack.preview_heading")).strong());
+                                    ui.label(tf!(
+                                        "mrpack.preview_version",
+                                        version = preview.version_id
+                                    ));
+                                    ui.label(tf!(
+                                        "mrpack.preview_game",
+                                        version = preview.game_version
+                                    ));
+                                    ui.label(tf!(
+                                        "mrpack.preview_loader",
+                                        loader = preview.loader,
+                                        version = preview.loader_version
+                                    ));
+                                    ui.label(tf!(
+                                        "mrpack.preview_files",
+                                        mods = preview.mod_count,
+                                        files = preview.file_count
+                                    ));
+                                    if let Some(path) = self.mrpack_path.as_ref() {
+                                        ui.label(
+                                            RichText::new(path.display().to_string())
+                                                .size(10.0)
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    let name_is_valid =
+                                        versions::validate_pack_name(self.create_name.trim())
+                                            .is_ok();
+                                    let target_exists = name_is_valid
+                                        && self
+                                            .settings
+                                            .minecraft_dir
+                                            .join("versions")
+                                            .join(self.create_name.trim())
+                                            .exists();
+                                    if target_exists {
+                                        ui.colored_label(
+                                            Color32::DARK_RED,
+                                            tf!(
+                                                "install.error.version_exists",
+                                                name = self.create_name.trim()
+                                            ),
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.install_busy && name_is_valid && !target_exists,
+                                            egui::Button::new(t("mrpack.install_button"))
+                                                .fill(PINK),
+                                        )
+                                        .clicked()
+                                    {
+                                        install_mrpack = true;
+                                    }
+                                }
+                                if let Some(error) = &self.mrpack_preview_error {
+                                    ui.colored_label(Color32::DARK_RED, error);
+                                }
                                 ui.separator();
                                 ui.heading(t("create.memory_heading"));
                                 ui.checkbox(
@@ -1186,13 +1264,24 @@ impl LauncherApp {
                                 });
                             });
                     });
-                (close_requested, create, close)
+                (
+                    close_requested,
+                    create,
+                    choose_mrpack,
+                    install_mrpack,
+                    close,
+                )
             });
         let close = close || close_requested;
         if close && !self.install_busy {
             self.create_open = false;
         }
-        if create {
+        if choose_mrpack {
+            self.choose_mrpack(ctx);
+        }
+        if install_mrpack {
+            self.start_mrpack_install(ctx);
+        } else if create {
             self.start_install(ctx);
         }
     }

@@ -57,6 +57,10 @@ enum AppEvent {
     },
     InstallProgress(InstallProgress),
     InstallFinished(Result<String, String>),
+    MrpackPreviewLoaded {
+        path: PathBuf,
+        result: Result<versions::MrpackPreview, String>,
+    },
     RepairAvailable {
         plan: versions::ProfileRepairPlan,
         launch_error: String,
@@ -223,6 +227,10 @@ struct LauncherApp {
     create_use_launcher_memory: bool,
     create_memory_mb: u32,
     create_tl_skin_cape: bool,
+    mrpack_path: Option<PathBuf>,
+    mrpack_preview: Option<versions::MrpackPreview>,
+    mrpack_preview_loading: bool,
+    mrpack_preview_error: Option<String>,
     install_busy: bool,
     install_progress: Option<InstallProgress>,
     repair_pending: Option<(versions::ProfileRepairPlan, String, LauncherSettings)>,
@@ -351,6 +359,10 @@ impl LauncherApp {
             create_use_launcher_memory: true,
             create_memory_mb: 4096,
             create_tl_skin_cape: false,
+            mrpack_path: None,
+            mrpack_preview: None,
+            mrpack_preview_loading: false,
+            mrpack_preview_error: None,
             install_busy: false,
             install_progress: None,
             repair_pending: None,
@@ -964,6 +976,86 @@ impl LauncherApp {
         });
     }
 
+    fn choose_mrpack(&mut self, ctx: &egui::Context) {
+        if self.install_busy {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Modrinth modpack", &["mrpack"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.mrpack_path = Some(path.clone());
+        self.mrpack_preview = None;
+        self.mrpack_preview_error = None;
+        self.mrpack_preview_loading = true;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::inspect_mrpack(&path);
+            let _ = sender.send(AppEvent::MrpackPreviewLoaded { path, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_mrpack_install(&mut self, ctx: &egui::Context) {
+        if self.install_busy
+            || self.launch_in_progress
+            || self.repair_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
+        {
+            return;
+        }
+        let Some(path) = self.mrpack_path.clone() else {
+            return;
+        };
+        let name = self.create_name.trim().to_owned();
+        if let Err(error) = versions::validate_pack_name(&name) {
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+            return;
+        }
+        if self
+            .settings
+            .minecraft_dir
+            .join("versions")
+            .join(&name)
+            .exists()
+        {
+            let error = tf!("install.error.version_exists", name = name);
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+            return;
+        }
+        self.install_busy = true;
+        self.install_progress = None;
+        self.push_console(tf!("console.importing_mrpack", name = name), false);
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let use_launcher_memory = self.create_use_launcher_memory;
+        let memory_mb = self.create_memory_mb;
+        let tl_skin_cape = self.create_tl_skin_cape;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::install_mrpack(
+                &minecraft_dir,
+                &path,
+                Some(&name),
+                use_launcher_memory,
+                memory_mb,
+                tl_skin_cape,
+                |progress| {
+                    let _ = sender.send(AppEvent::InstallProgress(progress));
+                    ctx.request_repaint();
+                },
+            );
+            let _ = sender.send(AppEvent::InstallFinished(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn start_install(&mut self, ctx: &egui::Context) {
         if self.install_busy
             || self.launch_in_progress
@@ -1057,6 +1149,10 @@ impl LauncherApp {
         self.create_use_launcher_memory = true;
         self.create_memory_mb = 4096;
         self.create_tl_skin_cape = false;
+        self.mrpack_path = None;
+        self.mrpack_preview = None;
+        self.mrpack_preview_loading = false;
+        self.mrpack_preview_error = None;
         self.install_progress = None;
         self.catalog_error = None;
     }
@@ -1114,6 +1210,23 @@ impl LauncherApp {
                         self.set_child_viewports_visible(ctx, true);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                AppEvent::MrpackPreviewLoaded { path, result } => {
+                    if self.mrpack_path.as_ref() == Some(&path) {
+                        self.mrpack_preview_loading = false;
+                        match result {
+                            Ok(preview) => {
+                                self.create_name = preview.name.clone();
+                                self.mrpack_preview = Some(preview);
+                                self.mrpack_preview_error = None;
+                            }
+                            Err(error) => {
+                                self.mrpack_preview = None;
+                                self.mrpack_preview_error = Some(error.clone());
+                                self.push_console(error, true);
+                            }
+                        }
                     }
                 }
                 AppEvent::RepairAvailable {
@@ -1247,7 +1360,16 @@ impl LauncherApp {
                     }
                 }
                 AppEvent::InstallProgress(progress) => {
-                    if progress.stage == t("progress.stage.skin_mod_unavailable") {
+                    let is_mrpack_file_progress =
+                        progress.stage == t("progress.stage.mrpack_files");
+                    let completed_mrpack_file = is_mrpack_file_progress
+                        && self.install_progress.as_ref().is_none_or(|previous| {
+                            previous.stage != progress.stage
+                                || previous.completed < progress.completed
+                        });
+                    if progress.stage == t("progress.stage.skin_mod_unavailable")
+                        || completed_mrpack_file
+                    {
                         self.push_console(progress.detail.clone(), false);
                     }
                     self.install_progress = Some(progress);

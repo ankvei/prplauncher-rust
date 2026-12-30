@@ -16,7 +16,10 @@ use zip::ZipArchive;
 
 mod catalog;
 mod install;
+pub(crate) use install::validate_pack_name;
 use install::*;
+mod modrinth;
+pub use modrinth::{inspect_mrpack, install_mrpack, MrpackPreview};
 mod repair;
 #[cfg(test)]
 use catalog::parse_optifine_versions;

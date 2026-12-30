@@ -16,6 +16,56 @@ fn main() -> ExitCode {
     let settings = launcher::load_settings();
     lang::set_language(&settings.launcher_language);
     match args.as_slice() {
+        [flag, path] if flag == "--import-mrpack" => {
+            match versions::install_mrpack(
+                &settings.minecraft_dir,
+                std::path::Path::new(path),
+                None,
+                true,
+                4096,
+                false,
+                |progress| {
+                    println!(
+                        "{} ({}/{}): {}",
+                        progress.stage, progress.completed, progress.total, progress.detail
+                    );
+                },
+            ) {
+                Ok(name) => {
+                    println!("Modrinth modpack installed: {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Modrinth import failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [flag, path, name_flag, name] if flag == "--import-mrpack" && name_flag == "--name" => {
+            match versions::install_mrpack(
+                &settings.minecraft_dir,
+                std::path::Path::new(path),
+                Some(name),
+                true,
+                4096,
+                false,
+                |progress| {
+                    println!(
+                        "{} ({}/{}): {}",
+                        progress.stage, progress.completed, progress.total, progress.detail
+                    );
+                },
+            ) {
+                Ok(name) => {
+                    println!("Modrinth modpack installed: {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Modrinth import failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [] => match ui::run(settings) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -167,7 +217,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: prplauncher [--check | --check-version <id> | --repair-check <id> | --launch | --launch-version <id> | --installer-check | --catalog-check]");
+            eprintln!("usage: prplauncher [--check | --check-version <id> | --repair-check <id> | --launch | --launch-version <id> | --installer-check | --catalog-check | --import-mrpack <path> [--name <custom_name>]]");
             ExitCode::FAILURE
         }
     }

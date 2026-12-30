@@ -849,7 +849,7 @@ pub(super) fn write_basic_modpack_files(stage_dir: &Path) -> Result<(), String> 
     Ok(())
 }
 
-pub(super) fn validate_pack_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_pack_name(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 48 {
         return Err(t("install.error.name_length").to_owned());

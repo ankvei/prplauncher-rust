@@ -286,6 +286,15 @@ pub(super) fn draw_create_button(ui: &mut egui::Ui) -> bool {
     response.clicked()
 }
 
+fn selected_first_packs<'a>(packs: &'a [ModpackInfo], selected: &str) -> Vec<&'a ModpackInfo> {
+    let mut ordered = Vec::with_capacity(packs.len());
+    if let Some(active) = packs.iter().find(|pack| pack.id == selected) {
+        ordered.push(active);
+    }
+    ordered.extend(packs.iter().filter(|pack| pack.id != selected));
+    ordered
+}
+
 pub(super) fn draw_pack_combo(
     ui: &mut egui::Ui,
     minecraft_dir: &std::path::Path,
@@ -294,6 +303,9 @@ pub(super) fn draw_pack_combo(
     settings_icon: &egui::TextureHandle,
     tlskincape_icon: &egui::TextureHandle,
 ) -> Option<String> {
+    const PACK_TEXT_LEFT_PADDING: f32 = 8.0;
+    const PACK_TEXT_SIZE: f32 = 12.0;
+
     let button_size = Vec2::new(190.0, 36.0);
     let (button_rect, _) = ui.allocate_exact_size(button_size, egui::Sense::hover());
     let popup_id = ui.make_persistent_id("pack-list-popup");
@@ -355,17 +367,23 @@ pub(super) fn draw_pack_combo(
         let painter = ui.painter();
         painter.rect_filled(button_rect, egui::CornerRadius::same(7), button_fill);
         let button_text_rect = egui::Rect::from_min_max(
-            egui::pos2(button_rect.left() + 10.0, button_rect.top()),
+            egui::pos2(
+                button_rect.left() + PACK_TEXT_LEFT_PADDING,
+                button_rect.top(),
+            ),
             egui::pos2(
                 button_rect.right() - controls_width - 18.0,
                 button_rect.bottom(),
             ),
         );
         painter.with_clip_rect(button_text_rect).text(
-            egui::pos2(button_rect.left() + 10.0, button_rect.center().y),
+            egui::pos2(
+                button_rect.left() + PACK_TEXT_LEFT_PADDING,
+                button_rect.center().y,
+            ),
             Align2::LEFT_CENTER,
             button_label,
-            egui::FontId::proportional(12.5),
+            egui::FontId::proportional(PACK_TEXT_SIZE),
             if selected_exists {
                 Color32::WHITE
             } else {
@@ -437,7 +455,8 @@ pub(super) fn draw_pack_combo(
                 .auto_shrink([false, true])
                 .show(popup_ui, |popup_ui| {
                     popup_ui.spacing_mut().item_spacing.y = 1.0;
-                    for (index, pack) in packs.iter().enumerate() {
+                    let ordered_packs = selected_first_packs(packs, selected);
+                    for (index, pack) in ordered_packs.into_iter().enumerate() {
                         let has_skin = versions::has_tl_skin_cape_support(minecraft_dir, &pack.id);
                         let width = popup_ui.available_width().max(button_rect.width());
                         let (row_rect, _) = popup_ui.allocate_exact_size(
@@ -493,14 +512,17 @@ pub(super) fn draw_pack_combo(
                         let row_painter = popup_ui.painter();
                         row_painter.rect_filled(row_rect, row_corner_radius, row_fill);
                         let text_rect = egui::Rect::from_min_max(
-                            egui::pos2(row_rect.left() + 8.0, row_rect.top()),
+                            egui::pos2(row_rect.left() + PACK_TEXT_LEFT_PADDING, row_rect.top()),
                             egui::pos2(row_rect.right() - row_controls_width, row_rect.bottom()),
                         );
                         row_painter.with_clip_rect(text_rect).text(
-                            egui::pos2(row_rect.left() + 8.0, row_rect.center().y),
+                            egui::pos2(
+                                row_rect.left() + PACK_TEXT_LEFT_PADDING,
+                                row_rect.center().y,
+                            ),
                             Align2::LEFT_CENTER,
                             &pack.id,
-                            egui::FontId::proportional(12.0),
+                            egui::FontId::proportional(PACK_TEXT_SIZE),
                             if row_selected || row_hovered {
                                 Color32::WHITE
                             } else {
@@ -837,6 +859,47 @@ pub(super) fn set_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_modpack_is_first_and_other_packs_keep_their_order() {
+        let packs = vec![
+            ModpackInfo {
+                id: "1.20.1".to_owned(),
+            },
+            ModpackInfo {
+                id: "1.20.1-forge".to_owned(),
+            },
+            ModpackInfo {
+                id: "1.21.1".to_owned(),
+            },
+        ];
+
+        let ids = selected_first_packs(&packs, "1.20.1-forge")
+            .into_iter()
+            .map(|pack| pack.id.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, ["1.20.1-forge", "1.20.1", "1.21.1"]);
+    }
+
+    #[test]
+    fn missing_selected_modpack_keeps_natural_order() {
+        let packs = vec![
+            ModpackInfo {
+                id: "1.20.1".to_owned(),
+            },
+            ModpackInfo {
+                id: "1.21.1".to_owned(),
+            },
+        ];
+
+        let ids = selected_first_packs(&packs, "missing")
+            .into_iter()
+            .map(|pack| pack.id.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, ["1.20.1", "1.21.1"]);
+    }
 
     #[test]
     fn embedded_about_icon_is_a_valid_png() {

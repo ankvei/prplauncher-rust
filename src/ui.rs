@@ -2907,24 +2907,6 @@ impl LauncherApp {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.add_sized(
-                    [NICKNAME_CONTROLS_WIDTH, 14.0],
-                    egui::Label::new(
-                        RichText::new(t("main.nickname"))
-                            .size(10.0)
-                            .strong()
-                            .color(MUTED),
-                    ),
-                );
-                ui.label(
-                    RichText::new(t("main.pack"))
-                        .size(10.0)
-                        .strong()
-                        .color(MUTED),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.allocate_ui_with_layout(
                     Vec2::new(NICKNAME_CONTROLS_WIDTH, 36.0),
                     Layout::left_to_right(Align::Center),

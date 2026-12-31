@@ -63,6 +63,18 @@ jobs:
           }
           Write-Host "Building prplauncher version $version from tag $env:RELEASE_TAG"
 
+      - name: Find release notes for tag
+        id: release_notes
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $notesPath = "release-notes/$env:RELEASE_TAG.md"
+          if (-not (Test-Path $notesPath -PathType Leaf)) {
+            throw "Release notes file not found: $notesPath"
+          }
+          "path=$notesPath" >> $env:GITHUB_OUTPUT
+
       - name: Run unit tests
         run: cargo test
 
@@ -72,5 +84,7 @@ jobs:
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          name: PRP Launcher ${{ github.ref_name }}
           files: target/**/release/*.exe
-          generate_release_notes: true
+          body_path: ${{ steps.release_notes.outputs.path }}
+          generate_release_notes: false

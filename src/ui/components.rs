@@ -104,12 +104,12 @@ pub(super) fn draw_ely_button(
     tooltip: &str,
     icon: &egui::TextureHandle,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip);
     let painter = ui.painter();
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(23.0));
     painter.image(
         icon.id(),
         icon_rect,
@@ -497,11 +497,56 @@ pub(super) fn with_white_input(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut
 pub(super) fn with_visible_slider(ui: &mut egui::Ui, add_slider: impl FnOnce(&mut egui::Ui)) {
     ui.scope(|ui| {
         let visuals = ui.visuals_mut();
-        visuals.widgets.inactive.bg_fill = SLIDER_RAIL;
-        visuals.widgets.hovered.bg_fill = SLIDER_RAIL;
-        visuals.widgets.active.bg_fill = SLIDER_RAIL;
-        visuals.selection.bg_fill = Color32::from_rgb(35, 128, 154);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(77, 89, 105);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(90, 105, 124);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(90, 105, 124);
+        visuals.widgets.inactive.fg_stroke.width = 2.0;
+        visuals.widgets.hovered.fg_stroke.width = 2.5;
+        visuals.widgets.active.fg_stroke.width = 2.5;
+        visuals.selection.bg_fill = Color32::from_rgb(60, 164, 190);
         add_slider(ui);
+    });
+}
+
+pub(super) fn memory_slider(ui: &mut egui::Ui, memory_mb: &mut u32) {
+    let max_memory = launcher::max_memory_mb();
+    let presets = launcher::memory_presets(max_memory);
+    let mut selected = presets
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, preset)| preset.abs_diff(*memory_mb))
+        .map(|(index, _)| index as u32)
+        .unwrap_or_default();
+    let width_fraction = if max_memory >= 131_072 {
+        0.68
+    } else if max_memory >= 65_536 {
+        0.58
+    } else if max_memory >= 32_768 {
+        0.46
+    } else if max_memory > 16_384 {
+        0.36
+    } else {
+        0.28
+    };
+    let slider_width = (ui.available_width() * width_fraction)
+        .max(150.0)
+        .min(ui.available_width());
+    ui.horizontal(|ui| {
+        with_visible_slider(ui, |ui| {
+            ui.add_sized(
+                [slider_width, 36.0],
+                egui::Slider::new(&mut selected, 0..=(presets.len() - 1) as u32)
+                    .integer()
+                    .show_value(false),
+            );
+        });
+        *memory_mb = presets[selected as usize];
+        ui.label(
+            RichText::new(format!("{}{}", memory_mb, t("common.mb_suffix")))
+                .size(16.0)
+                .strong()
+                .color(TEXT),
+        );
     });
 }
 

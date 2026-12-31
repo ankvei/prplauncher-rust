@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::Value;
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportFormat {
@@ -38,6 +39,21 @@ struct ParsedPack {
     preview: ImportPreview,
     root: String,
     kind: ImportFormat,
+}
+
+pub struct ImportInstallOptions<'a> {
+    pub name_override: Option<&'a str>,
+    pub use_launcher_memory: bool,
+    pub memory_mb: u32,
+    pub tl_skin_cape: bool,
+    pub include_saves: bool,
+    pub include_options: bool,
+    pub game_override: Option<&'a str>,
+    pub loader_override: Option<(&'a str, &'a str)>,
+    pub selected_profile_id: Option<&'a str>,
+    pub curseforge_api_key: Option<&'a str>,
+    pub manual_download_directory: Option<PathBuf>,
+    pub manual_download_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -221,7 +237,7 @@ fn parse_instance_cfg(text: &str) -> (String, Option<u32>) {
                 .and_then(|v| v.parse::<u32>().ok())
         })
         .flatten()
-        .filter(|v| (512..=16247).contains(v));
+        .filter(|value| (512..=crate::launcher::max_memory_mb()).contains(value));
     (name, memory)
 }
 
@@ -493,22 +509,27 @@ pub fn inspect_import(path: &Path) -> Result<ImportPreview, String> {
 pub fn install_import<F>(
     minecraft_dir: &Path,
     archive_path: &Path,
-    name_override: Option<&str>,
-    use_launcher_memory: bool,
-    memory_mb: u32,
-    tl_skin_cape: bool,
-    include_saves: bool,
-    include_options: bool,
-    game_override: Option<&str>,
-    loader_override: Option<(&str, &str)>,
-    selected_profile_id: Option<&str>,
-    curseforge_api_key: Option<&str>,
+    options: ImportInstallOptions<'_>,
     cancellation: InstallCancellation,
     mut progress: F,
 ) -> Result<String, String>
 where
     F: FnMut(InstallProgress),
 {
+    let ImportInstallOptions {
+        name_override,
+        use_launcher_memory,
+        memory_mb,
+        tl_skin_cape,
+        include_saves,
+        include_options,
+        game_override,
+        loader_override,
+        selected_profile_id,
+        curseforge_api_key,
+        manual_download_directory,
+        manual_download_path,
+    } = options;
     with_install_cancellation(cancellation, || {
         let file = File::open(archive_path).map_err(|e| format!("Could not open archive: {e}"))?;
         let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
@@ -579,6 +600,8 @@ where
                     &parsed.root,
                     &stage,
                     curseforge_api_key,
+                    manual_download_directory.as_deref(),
+                    &manual_download_path,
                     &mut progress,
                 )?,
                 ImportFormat::GenericZip => extract_generic(&mut archive, &parsed.root, &stage)?,
@@ -784,11 +807,79 @@ fn is_curseforge_page_url(url: &str) -> bool {
     )
 }
 
+fn curseforge_file_page_url(project: Option<&Value>, project_id: u64, file_id: u64) -> String {
+    if let Some(url) = project
+        .and_then(|project| project.get("links"))
+        .and_then(|links| links.get("websiteUrl"))
+        .and_then(Value::as_str)
+        .filter(|url| is_curseforge_page_url(url))
+    {
+        return format!("{}/files/{file_id}", url.trim_end_matches('/'));
+    }
+    if let Some(slug) = project
+        .and_then(|project| nonempty_string(project, "slug"))
+        .filter(|slug| {
+            slug.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return format!("https://www.curseforge.com/minecraft/mc-mods/{slug}/files/{file_id}");
+    }
+    format!("https://www.curseforge.com/minecraft/search?search={project_id}")
+}
+
+fn curseforge_manifest_ids(files: &[Value]) -> Result<(Vec<u64>, Vec<u64>), String> {
+    let mut file_ids = Vec::with_capacity(files.len());
+    let mut project_ids = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        let file_id = file.get("fileID").and_then(Value::as_u64).ok_or_else(|| {
+            tf!(
+                "install.error.curseforge_manifest_file_id",
+                entry = index + 1
+            )
+        })?;
+        let project_id = file
+            .get("projectID")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                tf!(
+                    "install.error.curseforge_manifest_project_id",
+                    entry = index + 1
+                )
+            })?;
+        file_ids.push(file_id);
+        project_ids.push(project_id);
+    }
+    Ok((file_ids, project_ids))
+}
+
+fn order_curseforge_files_manual_first(files: &mut [Value]) {
+    files.sort_by_key(|file| nonempty_string(file, "downloadUrl").is_some());
+}
+
+fn missing_curseforge_file_ids(requested: &[u64], metadata: &[Value]) -> Vec<u64> {
+    let resolved = metadata
+        .iter()
+        .filter_map(|file| file.get("id").and_then(Value::as_u64))
+        .collect::<HashSet<_>>();
+    let mut missing = requested
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>()
+        .difference(&resolved)
+        .copied()
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    missing
+}
+
 fn install_curseforge<F>(
     archive: &mut ZipArchive<File>,
     root: &str,
     stage: &Path,
     api_key: Option<&str>,
+    manual_download_directory: Option<&Path>,
+    manual_download_path: &Arc<Mutex<Option<PathBuf>>>,
     progress: &mut F,
 ) -> Result<(), String>
 where
@@ -803,10 +894,7 @@ where
         .get("files")
         .and_then(Value::as_array)
         .ok_or("CurseForge manifest has no files list")?;
-    let ids = files
-        .iter()
-        .filter_map(|v| v.get("fileID").and_then(Value::as_u64))
-        .collect::<Vec<_>>();
+    let (ids, mut mod_ids) = curseforge_manifest_ids(files)?;
     let file_meta = cf_post("mods/files", "fileIds", &ids, key)?;
     let requested_file_ids = ids.iter().copied().collect::<HashSet<_>>();
     let resolved_file_ids = file_meta
@@ -814,14 +902,19 @@ where
         .filter_map(|file| file.get("id").and_then(Value::as_u64))
         .collect::<HashSet<_>>();
     if requested_file_ids != resolved_file_ids {
-        return Err(
-            "CurseForge API did not return metadata for every requested file ID".to_owned(),
-        );
+        let unavailable = missing_curseforge_file_ids(&ids, &file_meta);
+        let ids = if unavailable.is_empty() {
+            t("common.unknown").to_owned()
+        } else {
+            unavailable
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(tf!("install.error.curseforge_files_unavailable", ids = ids));
     }
-    let mut mod_ids = files
-        .iter()
-        .filter_map(|v| v.get("projectID").and_then(Value::as_u64))
-        .collect::<Vec<_>>();
+
     mod_ids.sort_unstable();
     mod_ids.dedup();
     let mods_meta = if mod_ids.is_empty() {
@@ -829,6 +922,8 @@ where
     } else {
         cf_post("mods", "modIds", &mod_ids, key)?
     };
+    let mut file_meta = file_meta;
+    order_curseforge_files_manual_first(&mut file_meta);
     let by_id: HashMap<u64, &Value> = mods_meta
         .iter()
         .filter_map(|v| Some((v.get("id")?.as_u64()?, v)))
@@ -890,23 +985,29 @@ where
         if let Some(url) = url {
             download_cf_file(&url, &dest, expected_len, sha1.as_deref(), md5.as_deref())?;
         } else {
-            let website = by_id
-                .get(&mod_id)
-                .and_then(|project| project.get("links"))
-                .and_then(|links| links.get("websiteUrl"))
-                .and_then(Value::as_str)
-                .filter(|url| is_curseforge_page_url(url))
-                .map(|url| format!("{}/files/{id}", url.trim_end_matches('/')))
-                .unwrap_or_else(|| {
-                    format!("https://www.curseforge.com/minecraft/mc-mods/{mod_id}/files/{id}")
-                });
+            let project = by_id.get(&mod_id).copied();
+            let website = curseforge_file_page_url(project, mod_id, id);
+            let reason = if project
+                .and_then(|project| project.get("allowModDistribution"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                t("import.cf_manual_distribution_disabled")
+            } else {
+                t("import.cf_manual_download_url_missing")
+            };
             wait_for_manual_cf_file(
-                &filename,
-                &website,
-                &dest,
-                expected_len,
-                sha1.as_deref(),
-                md5.as_deref(),
+                ManualCfDownload {
+                    filename: &filename,
+                    page_url: &website,
+                    reason,
+                    destination: &dest,
+                    expected_size: expected_len,
+                    sha1_expected: sha1.as_deref(),
+                    md5_expected: md5.as_deref(),
+                },
+                manual_download_directory,
+                manual_download_path,
                 progress,
             )?;
         }
@@ -934,37 +1035,125 @@ where
     Ok(())
 }
 
-fn wait_for_manual_cf_file<F>(
+struct ManualCfDownload<'a> {
+    filename: &'a str,
+    page_url: &'a str,
+    reason: &'a str,
+    destination: &'a Path,
+    expected_size: u64,
+    sha1_expected: Option<&'a str>,
+    md5_expected: Option<&'a str>,
+}
+
+fn find_verified_manual_cf_file(
     filename: &str,
-    page_url: &str,
-    destination: &Path,
+    directories: &[PathBuf],
+    preferred_path: Option<&Path>,
     expected_size: u64,
     sha1_expected: Option<&str>,
     md5_expected: Option<&str>,
+    rejected_candidates: &mut HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>,
+) -> Result<(Option<PathBuf>, bool), String> {
+    let mut candidates = Vec::new();
+    if let Some(path) = preferred_path {
+        candidates.push(path.to_owned());
+    }
+    let expected_names = directories
+        .iter()
+        .map(|directory| directory.join(filename))
+        .collect::<Vec<_>>();
+    candidates.extend(expected_names.iter().cloned());
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.file_name().and_then(|name| name.to_str()) != Some(filename) {
+                candidates.push(path);
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut file_present = false;
+    for path in candidates {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let is_expected_name = path.file_name().and_then(|name| name.to_str()) == Some(filename);
+        if is_expected_name || preferred_path == Some(path.as_path()) {
+            file_present = true;
+        }
+        if metadata.len() != expected_size {
+            continue;
+        }
+        let signature = (metadata.len(), metadata.modified().ok());
+        if rejected_candidates.get(&path) == Some(&signature) {
+            continue;
+        }
+        if verify_cf_file(&path, expected_size, sha1_expected, md5_expected)? {
+            return Ok((Some(path), file_present));
+        }
+        rejected_candidates.insert(path, signature);
+    }
+    Ok((None, file_present))
+}
+
+fn wait_for_manual_cf_file<F>(
+    request: ManualCfDownload<'_>,
+    manual_download_directory: Option<&Path>,
+    selected_path: &Arc<Mutex<Option<PathBuf>>>,
     progress: &mut F,
 ) -> Result<(), String>
 where
     F: FnMut(InstallProgress),
 {
-    let downloads = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .map(|home| home.join("Downloads"))
-        .filter(|path| path.is_dir())
-        .ok_or("Could not locate the user's Downloads folder for manual CurseForge files")?;
+    let ManualCfDownload {
+        filename,
+        page_url,
+        reason,
+        destination,
+        expected_size,
+        sha1_expected,
+        md5_expected,
+    } = request;
     let started = Instant::now();
     let timeout = Duration::from_secs(10 * 60);
+    let mut rejected_candidates = HashMap::new();
     loop {
         check_install_cancelled()?;
-        progress(InstallProgress {
-            stage: t("progress.stage.cf_manual_download").to_owned(),
-            completed: 0,
-            total: 1,
-            detail: format!("{page_url}|{filename}"),
-            fraction: 0.0,
-        });
-        let source = downloads.join(filename);
-        if source.is_file() && verify_cf_file(&source, expected_size, sha1_expected, md5_expected)?
-        {
+        let current_downloads =
+            crate::launcher::browser_download_directory(manual_download_directory)
+                .filter(|path| path.is_dir());
+        let manually_selected = selected_path.lock().ok().and_then(|path| path.clone());
+        let mut search_directories = manually_selected
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned)
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some(directory) = &current_downloads {
+            if !search_directories.contains(directory) {
+                search_directories.push(directory.clone());
+            }
+        }
+        let (source, file_present) = find_verified_manual_cf_file(
+            filename,
+            &search_directories,
+            manually_selected.as_deref(),
+            expected_size,
+            sha1_expected,
+            md5_expected,
+            &mut rejected_candidates,
+        )?;
+        if let Some(source) = source {
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -976,9 +1165,31 @@ where
             }
             return Ok(());
         }
+        let current_reason = if file_present {
+            t("import.cf_manual_file_mismatch")
+        } else if current_downloads.is_none() {
+            t("import.cf_manual_download_directory_unknown")
+        } else {
+            reason
+        };
+        let download_location = manually_selected
+            .as_deref()
+            .and_then(Path::parent)
+            .or(current_downloads.as_deref())
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| t("import.cf_manual_location_unknown").to_owned());
+        progress(InstallProgress {
+            stage: t("progress.stage.cf_manual_download").to_owned(),
+            completed: 0,
+            total: 1,
+            detail: format!("{page_url}|{filename}|{download_location}|{current_reason}"),
+            fraction: 0.0,
+        });
         if started.elapsed() >= timeout {
-            return Err(format!(
-                "Timed out waiting for {filename} in Downloads; verified file was not imported"
+            return Err(tf!(
+                "install.error.curseforge_manual_timeout",
+                file = filename,
+                folder = download_location
             ));
         }
         thread::sleep(Duration::from_secs(2));
@@ -1199,6 +1410,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn curseforge_manual_files_are_ordered_before_automatic_downloads() {
+        let mut files = vec![
+            serde_json::json!({"id": 1, "downloadUrl": "https://cdn.example/auto.jar"}),
+            serde_json::json!({"id": 2, "downloadUrl": null}),
+            serde_json::json!({"id": 3, "downloadUrl": "https://cdn.example/auto-2.jar"}),
+        ];
+        order_curseforge_files_manual_first(&mut files);
+        assert_eq!(files[0]["id"], 2);
+        assert_eq!(files[1]["id"], 1);
+        assert_eq!(files[2]["id"], 3);
+    }
+
+    #[test]
+    fn curseforge_file_pages_use_project_links_or_slug() {
+        let project = serde_json::json!({
+            "links": {"websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/spooky-paintings"},
+            "slug": "other-slug"
+        });
+        assert_eq!(
+            curseforge_file_page_url(Some(&project), 123, 5810388),
+            "https://www.curseforge.com/minecraft/mc-mods/spooky-paintings/files/5810388"
+        );
+
+        let project = serde_json::json!({"slug": "spooky-paintings"});
+        assert_eq!(
+            curseforge_file_page_url(Some(&project), 123, 5810388),
+            "https://www.curseforge.com/minecraft/mc-mods/spooky-paintings/files/5810388"
+        );
+        assert_eq!(
+            curseforge_file_page_url(None, 123, 5810388),
+            "https://www.curseforge.com/minecraft/search?search=123"
+        );
+    }
+
+    #[test]
+    fn finds_hash_verified_manual_download_even_when_browser_renames_it() {
+        let directory = env::temp_dir().join(format!("prp-cf-scan-{}", unique_suffix()));
+        fs::create_dir_all(&directory).unwrap();
+        let expected = b"valid downloaded curseforge file";
+        let renamed = directory.join("example (1).jar");
+        let incorrect = directory.join("other.jar");
+        fs::write(&renamed, expected).unwrap();
+        fs::write(&incorrect, b"other downloaded curseforge file").unwrap();
+        let mut sha1 = Sha1::new();
+        sha1.update(expected);
+        let expected_sha1 = format_sha1(sha1.finalize().as_slice());
+
+        let (found, file_present) = find_verified_manual_cf_file(
+            "example.jar",
+            std::slice::from_ref(&directory),
+            None,
+            expected.len() as u64,
+            Some(&expected_sha1),
+            None,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(found, Some(renamed));
+        assert!(!file_present);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn curseforge_manifest_ids_detect_invalid_and_unavailable_files() {
+        let files = vec![
+            serde_json::json!({"fileID": 11, "projectID": 101}),
+            serde_json::json!({"fileID": 12, "projectID": 102}),
+        ];
+        assert_eq!(
+            curseforge_manifest_ids(&files).unwrap(),
+            (vec![11, 12], vec![101, 102])
+        );
+        assert!(curseforge_manifest_ids(&[serde_json::json!({"projectID": 1})]).is_err());
+        assert!(curseforge_manifest_ids(&[serde_json::json!({"fileID": 1})]).is_err());
+        assert_eq!(
+            missing_curseforge_file_ids(&[11, 12], &[serde_json::json!({"id": 11})]),
+            vec![12]
+        );
+    }
+
     fn temp_zip(name: &str, entries: &[(&str, &str)]) -> PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1306,50 +1598,60 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    struct ArchiveCase {
+        name: &'static str,
+        entries: &'static [(&'static str, &'static str)],
+        expected: Option<ImportFormat>,
+    }
+
     #[test]
     fn detects_modrinth_multimc_curseforge_generic_and_rejects_other_zip() {
-        let cases: &[(&str, &[(&str, &str)], Option<ImportFormat>)] = &[
-            (
-                "mrpack",
-                &[(
+        let cases = [
+            ArchiveCase {
+                name: "mrpack",
+                entries: &[(
                     "modrinth.index.json",
                     r#"{"formatVersion":1,"game":"minecraft","name":"Pack","versionId":"1","dependencies":{"minecraft":"1.20.1"}}"#,
                 )],
-                Some(ImportFormat::Modrinth),
-            ),
-            (
-                "mmc",
-                &[
+                expected: Some(ImportFormat::Modrinth),
+            },
+            ArchiveCase {
+                name: "mmc",
+                entries: &[
                     (
                         "Root/mmc-pack.json",
                         r#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}]}"#,
                     ),
                     ("Root/.minecraft/mods/a.jar", "x"),
                 ],
-                Some(ImportFormat::MultiMc),
-            ),
-            (
-                "cf",
-                &[(
+                expected: Some(ImportFormat::MultiMc),
+            },
+            ArchiveCase {
+                name: "cf",
+                entries: &[(
                     "manifest.json",
                     r#"{"manifestType":"minecraftModpack","minecraft":{"version":"1.20.1","modLoaders":[]},"files":[]}"#,
                 )],
-                Some(ImportFormat::CurseForge),
-            ),
-            (
-                "generic",
-                &[("mods/a.jar", "x"), ("config/a.toml", "x")],
-                Some(ImportFormat::GenericZip),
-            ),
-            ("other", &[("readme.txt", "not a pack")], None),
+                expected: Some(ImportFormat::CurseForge),
+            },
+            ArchiveCase {
+                name: "generic",
+                entries: &[("mods/a.jar", "x"), ("config/a.toml", "x")],
+                expected: Some(ImportFormat::GenericZip),
+            },
+            ArchiveCase {
+                name: "other",
+                entries: &[("readme.txt", "not a pack")],
+                expected: None,
+            },
         ];
-        for (name, entries, expected) in cases {
-            let path = temp_zip(name, entries);
+        for case in cases {
+            let path = temp_zip(case.name, case.entries);
             let file = File::open(&path).unwrap();
             let mut archive = ZipArchive::new(file).unwrap();
             let detected = detect_archive(&mut archive).map(|p| p.kind);
-            match expected {
-                Some(format) => assert_eq!(detected.unwrap(), *format),
+            match case.expected {
+                Some(format) => assert_eq!(detected.unwrap(), format),
                 None => assert!(detected.is_err()),
             }
             let _ = fs::remove_file(path);

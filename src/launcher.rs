@@ -10,7 +10,7 @@ use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,6 +38,295 @@ pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
 const DEFAULT_WIDTH: u32 = 800;
 const DEFAULT_HEIGHT: u32 = 450;
 const DEFAULT_MEMORY_MB: u32 = 4096;
+const MIN_MEMORY_MB: u32 = 512;
+#[cfg(windows)]
+const MEMORY_RESERVE_MB: u64 = 2048;
+
+#[cfg(windows)]
+fn read_default_https_browser() -> Option<String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        #[link_name = "RegOpenKeyExW"]
+        fn reg_open_key_ex_w(
+            key: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        #[link_name = "RegQueryValueExW"]
+        fn reg_query_value_ex_w(
+            key: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_size: *mut u32,
+        ) -> i32;
+        #[link_name = "RegCloseKey"]
+        fn reg_close_key(key: *mut c_void) -> i32;
+    }
+
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    let key_path = OsStr::new(
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+    )
+    .encode_wide()
+    .chain(Some(0))
+    .collect::<Vec<_>>();
+    let value_name = OsStr::new("ProgId")
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let current_user = (-2_147_483_647isize) as *mut c_void;
+    let mut key = ptr::null_mut();
+    // SAFETY: the key path and output pointer remain valid for the call.
+    if unsafe {
+        reg_open_key_ex_w(
+            current_user,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    } != 0
+    {
+        return None;
+    }
+
+    let mut value_type = 0;
+    let mut data_size = 0;
+    // SAFETY: null data requests the size and type of the registry value.
+    let query_status = unsafe {
+        reg_query_value_ex_w(
+            key,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut value_type,
+            ptr::null_mut(),
+            &mut data_size,
+        )
+    };
+    if query_status != 0 || !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || data_size < 2 {
+        // SAFETY: `key` was opened successfully above.
+        unsafe { reg_close_key(key) };
+        return None;
+    }
+
+    let mut wide = vec![0u16; data_size as usize / 2];
+    // SAFETY: the UTF-16 buffer is aligned and large enough for the queried value.
+    let query_status = unsafe {
+        reg_query_value_ex_w(
+            key,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut value_type,
+            wide.as_mut_ptr().cast::<u8>(),
+            &mut data_size,
+        )
+    };
+    // SAFETY: `key` was opened successfully above and is closed exactly once.
+    unsafe { reg_close_key(key) };
+    if query_status != 0 {
+        return None;
+    }
+    Some(
+        String::from_utf16_lossy(&wide)
+            .trim_end_matches('\0')
+            .to_owned(),
+    )
+}
+
+#[cfg(windows)]
+fn chromium_download_directory(user_data: &Path) -> Option<PathBuf> {
+    let profile_name = std::fs::read(user_data.join("Local State"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| {
+            value
+                .get("profile")?
+                .get("last_used")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Default".to_owned());
+    let profile = Path::new(&profile_name);
+    if profile.is_absolute()
+        || profile
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let preferences = std::fs::read(user_data.join(profile).join("Preferences")).ok()?;
+    let value: Value = serde_json::from_slice(&preferences).ok()?;
+    let directory = value
+        .get("download")?
+        .get("default_directory")?
+        .as_str()?
+        .trim();
+    let directory = PathBuf::from(directory);
+    (directory.is_absolute() && directory.is_dir()).then_some(directory)
+}
+
+#[cfg(windows)]
+fn firefox_download_directory(roaming: &Path) -> Option<PathBuf> {
+    let profiles_ini =
+        std::fs::read_to_string(roaming.join(r"Mozilla\Firefox\profiles.ini")).ok()?;
+    let mut sections = Vec::<HashMap<String, String>>::new();
+    for line in profiles_ini.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            sections.push(HashMap::new());
+        } else if let Some((key, value)) = line.split_once('=') {
+            if let Some(section) = sections.last_mut() {
+                section.insert(key.trim().to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    let profile = sections
+        .iter()
+        .find(|section| section.get("Default").is_some_and(|value| value == "1"))
+        .or_else(|| {
+            sections.iter().find(|section| {
+                section
+                    .get("Name")
+                    .is_some_and(|value| value == "default-release")
+            })
+        })?;
+    let profile_path = PathBuf::from(profile.get("Path")?);
+    let profile_path = if profile.get("IsRelative").is_some_and(|value| value == "0") {
+        profile_path
+    } else {
+        roaming.join(r"Mozilla\Firefox").join(profile_path)
+    };
+    let prefs = std::fs::read_to_string(profile_path.join("prefs.js")).ok()?;
+    let value = prefs.lines().find_map(|line| {
+        let (_, value) = line.split_once("\"browser.download.dir\"")?;
+        let value = value.trim().strip_prefix(',')?.trim();
+        let value = value.strip_suffix(");")?.trim();
+        serde_json::from_str::<String>(value).ok()
+    })?;
+    let path = PathBuf::from(value);
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+pub fn browser_download_directory(preferred: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = preferred.filter(|path| path.is_dir()) {
+        return Some(path.to_owned());
+    }
+    #[cfg(windows)]
+    if let Some(browser) = read_default_https_browser() {
+        let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming = env::var_os("APPDATA").map(PathBuf::from);
+        let directory = match browser.to_ascii_lowercase().as_str() {
+            "chromehtml" => local
+                .as_deref()
+                .map(|base| base.join(r"Google\Chrome\User Data"))
+                .and_then(|path| chromium_download_directory(&path)),
+            "msedgehtm" | "microsoftedgehtm" => local
+                .as_deref()
+                .map(|base| base.join(r"Microsoft\Edge\User Data"))
+                .and_then(|path| chromium_download_directory(&path)),
+            "bravehtml" => local
+                .as_deref()
+                .map(|base| base.join(r"BraveSoftware\Brave-Browser\User Data"))
+                .and_then(|path| chromium_download_directory(&path)),
+            "vivaldihtml" => local
+                .as_deref()
+                .map(|base| base.join(r"Vivaldi\User Data"))
+                .and_then(|path| chromium_download_directory(&path)),
+            "firefoxurl" => roaming.as_deref().and_then(firefox_download_directory),
+            _ => None,
+        };
+        if directory.is_some() {
+            return directory;
+        }
+    }
+    env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|home| home.join("Downloads"))
+        .filter(|path| path.is_dir())
+}
+
+#[cfg(windows)]
+fn total_physical_memory_mb() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        _length: u32,
+        _memory_load: u32,
+        total_physical: u64,
+        _available_physical: u64,
+        _total_page_file: u64,
+        _available_page_file: u64,
+        _total_virtual: u64,
+        _available_virtual: u64,
+        _available_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GlobalMemoryStatusEx"]
+        fn global_memory_status_ex(buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        _length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` has the layout required by MEMORYSTATUSEX and remains
+    // valid for the duration of the synchronous Windows API call.
+    (unsafe { global_memory_status_ex(&mut status) } != 0)
+        .then_some(status.total_physical / (1024 * 1024))
+}
+
+pub fn max_memory_mb() -> u32 {
+    #[cfg(windows)]
+    let max = total_physical_memory_mb()
+        .map(|total| total.saturating_sub(MEMORY_RESERVE_MB))
+        .unwrap_or(16_384);
+    #[cfg(not(windows))]
+    let max = 16_384;
+
+    let even_max = max.min(u32::MAX as u64) as u32 / 2 * 2;
+    even_max.max(MIN_MEMORY_MB)
+}
+
+pub fn memory_presets(max_memory_mb: u32) -> Vec<u32> {
+    const INITIAL: &[u32] = &[512, 1024, 2048, 4096, 6144, 8192, 12_288, 16_384];
+    let maximum = max_memory_mb.max(MIN_MEMORY_MB) / 2 * 2;
+    let mut values = INITIAL
+        .iter()
+        .copied()
+        .take_while(|value| *value <= maximum)
+        .collect::<Vec<_>>();
+    let mut last = values.last().copied().unwrap_or(MIN_MEMORY_MB);
+    let mut increment = 8192u32;
+    let mut additions_at_increment = 0;
+    while last < maximum {
+        let next = last.saturating_add(increment);
+        if next > maximum || next <= last {
+            break;
+        }
+        values.push(next);
+        last = next;
+        additions_at_increment += 1;
+        if additions_at_increment == 2 {
+            increment = increment.saturating_mul(2);
+            additions_at_increment = 0;
+        }
+    }
+    if values.last().copied() != Some(maximum) {
+        values.push(maximum);
+    }
+    values
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +346,8 @@ pub struct LauncherSettings {
     pub active_ely_account: Option<String>,
     #[serde(default)]
     pub curseforge_api_key: Option<String>,
+    #[serde(default)]
+    pub curseforge_download_directory: Option<PathBuf>,
 }
 
 impl Default for LauncherSettings {
@@ -79,6 +370,7 @@ impl Default for LauncherSettings {
             hide_launcher_during_game: true,
             active_ely_account: None,
             curseforge_api_key: None,
+            curseforge_download_directory: None,
         }
     }
 }
@@ -87,7 +379,11 @@ impl Default for LauncherSettings {
 #[serde(default)]
 pub struct PackLaunchSettings {
     pub use_launcher_memory: bool,
+    pub use_launcher_java: bool,
+    pub use_launcher_arguments: bool,
     pub memory_mb: u32,
+    pub java_path: Option<PathBuf>,
+    pub minecraft_arguments: String,
     pub tl_skin_cape: bool,
 }
 
@@ -95,7 +391,11 @@ impl Default for PackLaunchSettings {
     fn default() -> Self {
         Self {
             use_launcher_memory: true,
+            use_launcher_java: true,
+            use_launcher_arguments: true,
             memory_mb: DEFAULT_MEMORY_MB,
+            java_path: None,
+            minecraft_arguments: String::new(),
             tl_skin_cape: false,
         }
     }
@@ -1506,6 +1806,23 @@ mod tests {
     use super::*;
     use std::fs::File;
 
+    #[test]
+    fn memory_presets_follow_the_requested_progression_and_end_at_the_cap() {
+        assert_eq!(
+            memory_presets(16_384),
+            vec![512, 1024, 2048, 4096, 6144, 8192, 12_288, 16_384]
+        );
+        assert_eq!(
+            memory_presets(32_768),
+            vec![512, 1024, 2048, 4096, 6144, 8192, 12_288, 16_384, 24_576, 32_768]
+        );
+        let presets = memory_presets(14_336);
+        assert_eq!(presets.last(), Some(&14_336));
+        assert!(presets
+            .iter()
+            .all(|value| value % 2 == 0 && *value <= 14_336));
+    }
+
     fn temp_directory() -> PathBuf {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1643,6 +1960,23 @@ mod tests {
     }
 
     #[test]
+    fn manual_curseforge_download_directory_is_persistent_and_optional() {
+        let settings = LauncherSettings {
+            curseforge_download_directory: Some(PathBuf::from(r"C:\Users\Alex\Downloads")),
+            ..LauncherSettings::default()
+        };
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        let loaded: LauncherSettings = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            loaded.curseforge_download_directory,
+            settings.curseforge_download_directory
+        );
+
+        let legacy: LauncherSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.curseforge_download_directory, None);
+    }
+
+    #[test]
     fn renaming_modpack_updates_folder_json_jar_and_tlauncher_name() {
         let directory = temp_directory();
         let old_dir = directory.join("versions").join("old-pack");
@@ -1728,6 +2062,7 @@ mod tests {
             use_launcher_memory: false,
             memory_mb: 6144,
             tl_skin_cape: false,
+            ..PackLaunchSettings::default()
         };
         save_pack_launch_settings(&directory, "OptiFine 26.2", &requested).unwrap();
 
@@ -2609,16 +2944,34 @@ mod tests {
 
         let requested = PackLaunchSettings {
             use_launcher_memory: false,
+            use_launcher_java: false,
+            use_launcher_arguments: false,
             memory_mb: 6144,
+            java_path: Some(PathBuf::from(r"C:\Java\bin\java.exe")),
+            minecraft_arguments: "--server example.test".to_owned(),
             tl_skin_cape: true,
         };
         save_pack_launch_settings(&directory, "modpack-test", &requested).unwrap();
         let loaded = load_pack_launch_settings(&directory, "modpack-test");
         assert!(!loaded.use_launcher_memory);
+        assert!(!loaded.use_launcher_java);
+        assert!(!loaded.use_launcher_arguments);
         assert_eq!(loaded.memory_mb, 6144);
+        assert_eq!(
+            loaded.java_path,
+            Some(PathBuf::from(r"C:\Java\bin\java.exe"))
+        );
+        assert_eq!(loaded.minecraft_arguments, "--server example.test");
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["custom"], "preserve");
         assert_eq!(saved["modpack"]["modpackMemory"], true);
+        assert_eq!(saved["modpack"]["useLauncherJava"], false);
+        assert_eq!(saved["modpack"]["useLauncherArguments"], false);
+        assert_eq!(saved["modpack"]["javaPath"], r"C:\Java\bin\java.exe");
+        assert_eq!(
+            saved["modpack"]["minecraftArguments"],
+            "--server example.test"
+        );
         assert_eq!(saved["skinVersion"], true);
         assert!(loaded.tl_skin_cape);
 
@@ -2641,6 +2994,7 @@ mod tests {
             use_launcher_memory: true,
             memory_mb: 4096,
             tl_skin_cape: true,
+            ..PackLaunchSettings::default()
         };
         save_pack_launch_settings(&directory, "vanilla-test", &requested).unwrap();
         let loaded = load_pack_launch_settings(&directory, "vanilla-test");
@@ -2660,6 +3014,7 @@ mod tests {
             use_launcher_memory: false,
             memory_mb: 6144,
             tl_skin_cape: false,
+            ..PackLaunchSettings::default()
         };
         save_pack_launch_settings(&directory, "", &settings).unwrap();
         save_pack_launch_settings(&directory, "none", &settings).unwrap();

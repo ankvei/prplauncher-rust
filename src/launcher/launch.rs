@@ -166,7 +166,13 @@ fn build_plan_with_offline_skin(
         return Err(t("launch.error.version_id_mismatch").to_owned());
     }
     let main_class = resolved_main_class(&version.main_class, &version.libraries);
-    let java = settings.java_path.clone().unwrap_or_else(|| {
+    let pack_settings = load_pack_launch_settings(minecraft_dir, &settings.selected_modpack);
+    let java_override = if pack_settings.use_launcher_java {
+        settings.java_path.clone()
+    } else {
+        pack_settings.java_path.clone()
+    };
+    let java = java_override.unwrap_or_else(|| {
         let component = version
             .java_version
             .as_ref()
@@ -273,13 +279,12 @@ fn build_plan_with_offline_skin(
     let library_dir = path_without_windows_extended_prefix(&minecraft_dir.join("libraries"));
     let resolution_width = settings.width.to_string();
     let resolution_height = settings.height.to_string();
-    let pack_settings = load_pack_launch_settings(minecraft_dir, &settings.selected_modpack);
     let memory = if pack_settings.use_launcher_memory {
         settings.memory_mb
     } else {
         pack_settings.memory_mb
     }
-    .clamp(512, 16384);
+    .clamp(512, max_memory_mb());
     let memory = format!("-Xmx{}M", memory);
 
     let mut substitutions = HashMap::new();
@@ -370,7 +375,12 @@ fn build_plan_with_offline_skin(
     if settings.fullscreen && !game_args.iter().any(|arg| arg == "--fullscreen") {
         game_args.push("--fullscreen".to_owned());
     }
-    game_args.extend(split_arguments(&settings.minecraft_arguments));
+    let extra_arguments = if pack_settings.use_launcher_arguments {
+        &settings.minecraft_arguments
+    } else {
+        &pack_settings.minecraft_arguments
+    };
+    game_args.extend(split_arguments(extra_arguments));
 
     Ok(LaunchPlan {
         info: InstallationInfo {

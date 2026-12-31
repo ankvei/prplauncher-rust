@@ -185,15 +185,37 @@ pub fn load_pack_launch_settings(minecraft_dir: &Path, version_id: &str) -> Pack
     };
     let modpack = &value["modpack"];
     let use_launcher_memory = modpack.get("modpackMemory").and_then(Value::as_bool) != Some(true);
+    let use_launcher_java = modpack
+        .get("useLauncherJava")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let use_launcher_arguments = modpack
+        .get("useLauncherArguments")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let memory_mb = modpack
         .get("memory")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value >= 512)
         .unwrap_or(DEFAULT_MEMORY_MB);
+    let java_path = modpack
+        .get("javaPath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from);
+    let minecraft_arguments = modpack
+        .get("minecraftArguments")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     PackLaunchSettings {
         use_launcher_memory,
+        use_launcher_java,
+        use_launcher_arguments,
         memory_mb,
+        java_path,
+        minecraft_arguments,
         tl_skin_cape: value.get("skinVersion").and_then(Value::as_bool) == Some(true)
             || value
                 .get("activateSkinCapeForUserVersion")
@@ -240,7 +262,15 @@ pub fn save_pack_launch_settings(
         value["modpack"] = Value::Object(serde_json::Map::new());
     }
     value["modpack"]["modpackMemory"] = Value::Bool(!settings.use_launcher_memory);
+    value["modpack"]["useLauncherJava"] = Value::Bool(settings.use_launcher_java);
+    value["modpack"]["useLauncherArguments"] = Value::Bool(settings.use_launcher_arguments);
     value["modpack"]["memory"] = Value::Number(settings.memory_mb.into());
+    value["modpack"]["javaPath"] = settings
+        .java_path
+        .as_ref()
+        .map(|path| Value::String(path.display().to_string()))
+        .unwrap_or(Value::Null);
+    value["modpack"]["minecraftArguments"] = Value::String(settings.minecraft_arguments.clone());
     let vanilla = value["modpack"]["version"]["minecraftVersionTypes"][0]["id"].as_u64() == Some(0);
     value["activateSkinCapeForUserVersion"] = Value::Bool(settings.tl_skin_cape && vanilla);
     value["skinVersion"] = Value::Bool(settings.tl_skin_cape && !vanilla);

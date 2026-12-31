@@ -274,8 +274,10 @@ impl LauncherApp {
                                     ui.horizontal(|ui| {
                                         ui.label(t("ely.login"));
                                         ui.add_sized(
-                                            [ui.available_width().min(320.0), 28.0],
+                                            [ui.available_width().min(320.0), 36.0],
                                             egui::TextEdit::singleline(&mut self.ely_login)
+                                                .font(egui::FontId::proportional(16.0))
+                                                .align(Align2::LEFT_CENTER)
                                                 .text_color(Color32::WHITE)
                                                 .hint_text(t("ely.login_hint")),
                                         );
@@ -283,8 +285,10 @@ impl LauncherApp {
                                     ui.horizontal(|ui| {
                                         ui.label(t("ely.password"));
                                         let response = ui.add_sized(
-                                            [ui.available_width().min(320.0), 28.0],
+                                            [ui.available_width().min(320.0), 36.0],
                                             egui::TextEdit::singleline(&mut self.ely_password)
+                                                .font(egui::FontId::proportional(16.0))
+                                                .align(Align2::LEFT_CENTER)
                                                 .password(true)
                                                 .text_color(Color32::WHITE)
                                                 .hint_text(t("ely.password_hint")),
@@ -306,8 +310,10 @@ impl LauncherApp {
                                         ui.horizontal(|ui| {
                                             ui.label(t("ely.totp"));
                                             let response = ui.add_sized(
-                                                [ui.available_width().min(220.0), 28.0],
+                                                [ui.available_width().min(220.0), 36.0],
                                                 egui::TextEdit::singleline(&mut self.ely_totp)
+                                                    .font(egui::FontId::proportional(16.0))
+                                                    .align(Align2::LEFT_CENTER)
                                                     .text_color(Color32::WHITE)
                                                     .hint_text(t("ely.totp_hint")),
                                             );
@@ -443,174 +449,208 @@ impl LauncherApp {
             .with_resizable(true)
             .with_transparent(true)
             .with_app_id("prplauncher-settings");
-        let (close, save, browse_directory, browse_java) =
-            ctx.show_viewport_immediate(settings_viewport_id(), builder, |ui, _class| {
-                let mut close = ui.input(|i| i.viewport().close_requested());
-                let mut save = false;
-                let mut browse_directory = false;
-                let mut browse_java = false;
-                egui::Frame::new()
-                    .fill(LIGHT)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        set_light_controls(ui);
-                        let Some(draft) = self.settings_draft.as_mut() else {
-                            return;
-                        };
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.heading(t("settings.section.game_folder"));
-                                ui.horizontal_wrapped(|ui| {
-                                    let response = ui.add_sized(
-                                        [ui.available_width().min(430.0), 32.0],
-                                        egui::TextEdit::singleline(&mut self.directory_edit)
-                                            .text_color(Color32::WHITE),
-                                    );
-                                    if response.changed() {
-                                        draft.minecraft_dir = PathBuf::from(&self.directory_edit);
-                                    }
-                                    if dialog_button(
-                                        ui,
-                                        t("common.browse"),
-                                        Color32::from_rgb(34, 103, 126),
-                                    ) {
-                                        browse_directory = true;
-                                    }
-                                });
-                                ui.separator();
-                                ui.heading(t("settings.section.window_language"));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(t("settings.resolution"));
-                                    with_white_input(ui, |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut draft.width)
-                                                .range(320..=7680),
-                                        );
-                                    });
-                                    ui.label("×");
-                                    with_white_input(ui, |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut draft.height)
-                                                .range(240..=4320),
-                                        );
-                                    });
-                                    ui.checkbox(&mut draft.fullscreen, t("settings.fullscreen"));
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(t("settings.launcher_language"));
-                                    let languages = lang::available();
-                                    let selected_name = languages
-                                        .iter()
-                                        .find(|language| language.id == draft.launcher_language)
-                                        .map(|language| language.name.clone())
-                                        .unwrap_or_else(|| draft.launcher_language.clone());
-                                    with_white_input(ui, |ui| {
-                                        egui::ComboBox::from_id_salt("settings-launcher-language")
-                                            .selected_text(selected_name)
-                                            .width(150.0)
-                                            .show_ui(ui, |ui| {
-                                                set_light_controls(ui);
-                                                for language in &languages {
-                                                    ui.selectable_value(
-                                                        &mut draft.launcher_language,
-                                                        language.id.to_owned(),
-                                                        &language.name,
-                                                    );
-                                                }
-                                            });
-                                    });
-                                });
-                                ui.checkbox(
-                                    &mut draft.use_launcher_language,
-                                    t("settings.use_launcher_language"),
+        let (
+            close,
+            save,
+            browse_directory,
+            browse_java,
+            browse_curseforge_directory,
+            reset_curseforge_directory,
+        ) = ctx.show_viewport_immediate(settings_viewport_id(), builder, |ui, _class| {
+            let mut close = ui.input(|i| i.viewport().close_requested());
+            let mut save = false;
+            let mut browse_directory = false;
+            let mut browse_java = false;
+            let mut browse_curseforge_directory = false;
+            let mut reset_curseforge_directory = false;
+            egui::Frame::new()
+                .fill(LIGHT)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    set_light_controls(ui);
+                    let Some(draft) = self.settings_draft.as_mut() else {
+                        return;
+                    };
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.heading(t("settings.section.game_folder"));
+                            ui.horizontal_wrapped(|ui| {
+                                let response = ui.add_sized(
+                                    [ui.available_width().min(430.0), 36.0],
+                                    egui::TextEdit::singleline(&mut self.directory_edit)
+                                        .font(egui::FontId::proportional(16.0))
+                                        .align(Align2::LEFT_CENTER)
+                                        .text_color(Color32::WHITE),
                                 );
-                                ui.checkbox(
-                                    &mut draft.hide_launcher_during_game,
-                                    t("settings.hide_launcher"),
-                                );
-                                ui.separator();
-                                ui.heading(t("settings.section.arguments"));
-                                ui.add_sized(
-                                    [ui.available_width(), 34.0],
-                                    egui::TextEdit::singleline(&mut draft.minecraft_arguments)
-                                        .text_color(Color32::WHITE)
-                                        .hint_text(t("settings.arguments_hint")),
-                                );
-                                ui.separator();
-                                ui.heading(t("settings.curseforge_api_key"));
-                                ui.add_sized(
-                                    [ui.available_width(), 34.0],
-                                    egui::TextEdit::singleline(
-                                        draft.curseforge_api_key.get_or_insert_with(String::new),
-                                    )
-                                    .password(true)
-                                    .text_color(Color32::WHITE)
-                                    .hint_text(t("settings.curseforge_api_key_hint")),
-                                );
-                                ui.label(
-                                    RichText::new(t("settings.curseforge_api_key_help"))
-                                        .size(11.0)
-                                        .color(MUTED),
-                                );
-                                ui.separator();
-                                ui.heading(t("settings.section.java_memory"));
-                                ui.horizontal_wrapped(|ui| {
-                                    let java = draft
-                                        .java_path
-                                        .as_ref()
-                                        .map(|path| path.display().to_string())
-                                        .unwrap_or_else(|| t("settings.java_auto").to_owned());
-                                    ui.label(RichText::new(java).color(TEXT));
-                                    if dialog_button(
-                                        ui,
-                                        t("settings.browse_java"),
-                                        Color32::from_rgb(34, 103, 126),
-                                    ) {
-                                        browse_java = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(t("settings.launcher_memory"));
-                                    with_visible_slider(ui, |ui| {
-                                        ui.add(
-                                            egui::Slider::new(&mut draft.memory_mb, 512..=16247)
-                                                .step_by(256.0)
-                                                .show_value(false),
-                                        );
-                                    });
-                                    with_white_input(ui, |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut draft.memory_mb)
-                                                .range(512..=16247)
-                                                .suffix(t("common.mb_suffix")),
-                                        );
-                                    });
-                                });
-                                if let Some((message, error)) = &self.status {
-                                    ui.colored_label(
-                                        if *error { Color32::DARK_RED } else { GREEN },
-                                        message,
-                                    );
+                                if response.changed() {
+                                    draft.minecraft_dir = PathBuf::from(&self.directory_edit);
                                 }
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if dialog_button(ui, t("common.save"), PINK) {
-                                        save = true;
-                                    }
-                                    if dialog_button(
-                                        ui,
-                                        t("common.cancel"),
-                                        Color32::from_rgb(34, 103, 126),
-                                    ) {
-                                        close = true;
-                                    }
+                                if dialog_button(
+                                    ui,
+                                    t("common.browse"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    browse_directory = true;
+                                }
+                            });
+                            ui.separator();
+                            ui.heading(t("settings.section.window_language"));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(t("settings.resolution"));
+                                with_white_input(ui, |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.width).range(320..=7680),
+                                    );
+                                });
+                                ui.label("×");
+                                with_white_input(ui, |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.height).range(240..=4320),
+                                    );
+                                });
+                                ui.checkbox(&mut draft.fullscreen, t("settings.fullscreen"));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(t("settings.launcher_language"));
+                                let languages = lang::available();
+                                let selected_name = languages
+                                    .iter()
+                                    .find(|language| language.id == draft.launcher_language)
+                                    .map(|language| language.name.clone())
+                                    .unwrap_or_else(|| draft.launcher_language.clone());
+                                with_white_input(ui, |ui| {
+                                    egui::ComboBox::from_id_salt("settings-launcher-language")
+                                        .selected_text(selected_name)
+                                        .width(150.0)
+                                        .show_ui(ui, |ui| {
+                                            set_light_controls(ui);
+                                            for language in &languages {
+                                                ui.selectable_value(
+                                                    &mut draft.launcher_language,
+                                                    language.id.to_owned(),
+                                                    &language.name,
+                                                );
+                                            }
+                                        });
                                 });
                             });
-                    });
-                (close, save, browse_directory, browse_java)
-            });
+                            ui.checkbox(
+                                &mut draft.use_launcher_language,
+                                t("settings.use_launcher_language"),
+                            );
+                            ui.checkbox(
+                                &mut draft.hide_launcher_during_game,
+                                t("settings.hide_launcher"),
+                            );
+                            ui.separator();
+                            ui.heading(t("settings.section.arguments"));
+                            ui.add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::TextEdit::singleline(&mut draft.minecraft_arguments)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(t("settings.arguments_hint")),
+                            );
+                            ui.separator();
+                            ui.heading(t("settings.curseforge_api_key"));
+                            ui.add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::TextEdit::singleline(
+                                    draft.curseforge_api_key.get_or_insert_with(String::new),
+                                )
+                                .font(egui::FontId::proportional(16.0))
+                                .align(Align2::LEFT_CENTER)
+                                .password(true)
+                                .text_color(Color32::WHITE)
+                                .hint_text(t("settings.curseforge_api_key_hint")),
+                            );
+                            ui.label(
+                                RichText::new(t("settings.curseforge_api_key_help"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                            ui.label(t("settings.curseforge_download_directory"));
+                            let detected_directory = draft
+                                .curseforge_download_directory
+                                .clone()
+                                .or_else(|| launcher::browser_download_directory(None));
+                            ui.label(
+                                RichText::new(t("settings.curseforge_download_directory_help"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let directory = detected_directory
+                                    .as_ref()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| t("settings.downloads_folder").to_owned());
+                                ui.label(RichText::new(directory).color(TEXT));
+                                if dialog_button(
+                                    ui,
+                                    t("common.browse"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    browse_curseforge_directory = true;
+                                }
+                                if draft.curseforge_download_directory.is_some()
+                                    && dialog_button(
+                                        ui,
+                                        t("settings.use_browser_download_directory"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    )
+                                {
+                                    reset_curseforge_directory = true;
+                                }
+                            });
+                            ui.separator();
+                            ui.heading(t("settings.section.java_memory"));
+                            ui.horizontal_wrapped(|ui| {
+                                let java = draft
+                                    .java_path
+                                    .as_ref()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| t("settings.java_auto").to_owned());
+                                ui.label(RichText::new(java).color(TEXT));
+                                if dialog_button(
+                                    ui,
+                                    t("settings.browse_java"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    browse_java = true;
+                                }
+                            });
+                            ui.label(t("settings.launcher_memory"));
+                            memory_slider(ui, &mut draft.memory_mb);
+                            if let Some(error) = &self.settings_error {
+                                ui.colored_label(Color32::DARK_RED, error);
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if dialog_button(ui, t("common.save"), PINK) {
+                                    save = true;
+                                }
+                                if dialog_button(
+                                    ui,
+                                    t("common.cancel"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+            (
+                close,
+                save,
+                browse_directory,
+                browse_java,
+                browse_curseforge_directory,
+                reset_curseforge_directory,
+            )
+        });
         if browse_directory {
             let current = self
                 .settings_draft
@@ -638,6 +678,28 @@ impl LauncherApp {
                 }
             }
         }
+        if browse_curseforge_directory {
+            let current = self
+                .settings_draft
+                .as_ref()
+                .and_then(|draft| draft.curseforge_download_directory.clone())
+                .or_else(|| launcher::browser_download_directory(None));
+            let mut dialog =
+                rfd::FileDialog::new().set_title(t("settings.curseforge_download_directory"));
+            if let Some(current) = current.filter(|path| path.is_dir()) {
+                dialog = dialog.set_directory(current);
+            }
+            if let Some(path) = dialog.pick_folder() {
+                if let Some(draft) = self.settings_draft.as_mut() {
+                    draft.curseforge_download_directory = Some(path);
+                }
+            }
+        }
+        if reset_curseforge_directory {
+            if let Some(draft) = self.settings_draft.as_mut() {
+                draft.curseforge_download_directory = None;
+            }
+        }
         if close {
             self.settings_open = false;
             self.settings_draft = None;
@@ -649,18 +711,26 @@ impl LauncherApp {
             let mut updated = draft.clone();
             updated.active_ely_account = self.settings.active_ely_account.clone();
             if !updated.minecraft_dir.is_dir() {
-                self.status = Some((t("status.game_folder_not_found").to_owned(), true));
+                self.settings_error = Some(t("status.game_folder_not_found").to_owned());
             } else if updated.width < 320 || updated.height < 240 {
-                self.status = Some((t("status.invalid_resolution").to_owned(), true));
+                self.settings_error = Some(t("status.invalid_resolution").to_owned());
             } else if updated
                 .java_path
                 .as_ref()
                 .is_some_and(|path| !path.is_file())
             {
-                self.status = Some((t("status.java_not_found").to_owned(), true));
+                self.settings_error = Some(t("status.java_not_found").to_owned());
+            } else if updated
+                .curseforge_download_directory
+                .as_ref()
+                .is_some_and(|path| !path.is_dir())
+            {
+                self.settings_error =
+                    Some(t("settings.curseforge_download_directory_invalid").to_owned());
             } else if let Err(error) = launcher::save_settings(&updated) {
-                self.status = Some((error, true));
+                self.settings_error = Some(error);
             } else {
+                self.settings_error = None;
                 self.settings = updated;
                 lang::set_language(&self.settings.launcher_language);
                 self.refresh_packs();
@@ -683,6 +753,8 @@ impl LauncherApp {
             .unwrap_or_default()
             .to_owned();
         let ely_active = self.active_ely_account().is_some();
+        let mut browse_pack_java = false;
+        let mut reset_pack_java = false;
         let modal = egui::Modal::new(egui::Id::unique("prplauncher-pack-settings-modal"))
             .frame(
                 egui::Frame::new()
@@ -694,7 +766,7 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 ui.set_min_width(420.0);
                 ui.set_max_width(500.0);
-                ui.set_max_height(390.0);
+                ui.set_max_height(760.0);
                 set_light_controls(ui);
                 let mut save = false;
                 let mut cancel = false;
@@ -704,7 +776,7 @@ impl LauncherApp {
                     return (save, cancel, delete, check_loader_versions);
                 };
                 egui::ScrollArea::vertical()
-                    .max_height(350.0)
+                    .max_height(720.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.heading(tf!("pack.settings.title", pack = pack_name));
@@ -823,37 +895,70 @@ impl LauncherApp {
                         ui.heading(t("pack.settings.name"));
                         if draft.is_modpack {
                             ui.add_sized(
-                                [ui.available_width(), 32.0],
+                                [ui.available_width(), 36.0],
                                 egui::TextEdit::singleline(&mut draft.name)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
                                     .text_color(Color32::WHITE),
                             );
                         } else {
                             ui.label(&draft.version_id);
                         }
                         ui.separator();
-                        ui.heading(t("settings.launcher_memory"));
-                        ui.checkbox(
-                            &mut draft.launch.use_launcher_memory,
-                            t("settings.use_launcher_memory"),
-                        );
-                        if !draft.launch.use_launcher_memory {
-                            ui.horizontal(|ui| {
-                                ui.label(t("settings.pack_memory"));
-                                with_visible_slider(ui, |ui| {
-                                    ui.add(
-                                        egui::Slider::new(&mut draft.launch.memory_mb, 512..=16247)
-                                            .step_by(256.0)
-                                            .show_value(false),
-                                    );
-                                });
-                                with_white_input(ui, |ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut draft.launch.memory_mb)
-                                            .range(512..=16247)
-                                            .suffix(t("common.mb_suffix")),
-                                    );
-                                });
+                        ui.heading(t("pack.settings.launch_configuration"));
+                        let mut use_launcher_settings = draft.launch.use_launcher_memory
+                            && draft.launch.use_launcher_java
+                            && draft.launch.use_launcher_arguments;
+                        if ui
+                            .checkbox(
+                                &mut use_launcher_settings,
+                                t("pack.settings.use_common_launcher_settings"),
+                            )
+                            .changed()
+                        {
+                            draft.launch.use_launcher_memory = use_launcher_settings;
+                            draft.launch.use_launcher_java = use_launcher_settings;
+                            draft.launch.use_launcher_arguments = use_launcher_settings;
+                        }
+                        if !use_launcher_settings {
+                            draft.launch.use_launcher_memory = false;
+                            draft.launch.use_launcher_java = false;
+                            draft.launch.use_launcher_arguments = false;
+                            ui.label(t("settings.pack_memory"));
+                            memory_slider(ui, &mut draft.launch.memory_mb);
+                            ui.label(t("pack.settings.java_for_this_build"));
+                            let java = draft
+                                .launch
+                                .java_path
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| t("settings.java_auto").to_owned());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(java).color(TEXT));
+                                if dialog_button(
+                                    ui,
+                                    t("settings.browse_java"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    browse_pack_java = true;
+                                }
+                                if dialog_button(
+                                    ui,
+                                    t("settings.java_auto"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    reset_pack_java = true;
+                                }
                             });
+                            ui.label(t("pack.settings.launch_arguments_for_this_build"));
+                            ui.add_sized(
+                                [ui.available_width(), 36.0],
+                                egui::TextEdit::singleline(&mut draft.launch.minecraft_arguments)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(t("settings.arguments_hint")),
+                            );
                         }
                         ui.separator();
                         ui.checkbox(
@@ -874,6 +979,9 @@ impl LauncherApp {
                                 Color32::from_rgb(156, 100, 34),
                                 t("skin.warning.ely_overlap"),
                             );
+                        }
+                        if let Some(error) = &draft.error {
+                            ui.colored_label(Color32::DARK_RED, error);
                         }
                         if self.pack_settings_busy {
                             ui.add_space(6.0);
@@ -920,6 +1028,21 @@ impl LauncherApp {
             });
         let close = modal.should_close();
         let (save, cancel, delete, check_loader_versions) = modal.inner;
+        if browse_pack_java {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Java", &["exe"])
+                .pick_file()
+            {
+                if let Some(draft) = self.pack_settings_draft.as_mut() {
+                    draft.launch.java_path = Some(path);
+                }
+            }
+        }
+        if reset_pack_java {
+            if let Some(draft) = self.pack_settings_draft.as_mut() {
+                draft.launch.java_path = None;
+            }
+        }
         if delete && !self.pack_settings_busy {
             if let Some(draft) = self.pack_settings_draft.as_ref() {
                 self.delete_pack_pending = Some(draft.version_id.clone());
@@ -994,6 +1117,10 @@ impl LauncherApp {
             cancel_install,
             close,
             open_settings,
+            open_cf_page,
+            browse_java,
+            reset_java,
+            choose_manual_file,
         ) = ctx.show_viewport_immediate(create_viewport_id(window_id), builder, |ui, _class| {
             let close_requested = ui.input(|i| i.viewport().close_requested());
             let minimized = ui.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -1004,6 +1131,10 @@ impl LauncherApp {
             let mut cancel_import = false;
             let mut cancel_install = false;
             let mut open_settings = false;
+            let mut open_cf_page = None;
+            let mut browse_java = false;
+            let mut reset_java = false;
+            let mut choose_manual_file = false;
             egui::Frame::new()
                 .fill(LIGHT)
                 .inner_margin(egui::Margin::same(14))
@@ -1020,8 +1151,10 @@ impl LauncherApp {
                                     .color(MUTED),
                             );
                             ui.add_sized(
-                                [ui.available_width(), 34.0],
+                                [ui.available_width(), 36.0],
                                 egui::TextEdit::singleline(&mut self.create_name)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
                                     .text_color(Color32::WHITE)
                                     .hint_text(t("create.name_hint")),
                             );
@@ -1365,39 +1498,75 @@ impl LauncherApp {
                                 ui.colored_label(Color32::DARK_RED, error);
                             }
                             ui.separator();
-                            ui.heading(t("create.memory_heading"));
-                            ui.checkbox(
-                                &mut self.create_use_launcher_memory,
-                                t("create.use_launcher_memory"),
-                            );
-                            if !self.create_use_launcher_memory {
-                                ui.horizontal(|ui| {
-                                    ui.label(t("settings.pack_memory"));
-                                    with_visible_slider(ui, |ui| {
-                                        ui.add(
-                                            egui::Slider::new(
-                                                &mut self.create_memory_mb,
-                                                512..=16247,
-                                            )
-                                            .step_by(256.0)
-                                            .show_value(false),
-                                        );
-                                    });
-                                    with_white_input(ui, |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.create_memory_mb)
-                                                .range(512..=16247)
-                                                .suffix(t("common.mb_suffix")),
-                                        );
-                                    });
+                            ui.heading(t("pack.settings.launch_configuration"));
+                            let mut use_launcher_settings =
+                                self.create_launch_settings.use_launcher_memory
+                                    && self.create_launch_settings.use_launcher_java
+                                    && self.create_launch_settings.use_launcher_arguments;
+                            if ui
+                                .checkbox(
+                                    &mut use_launcher_settings,
+                                    t("pack.settings.use_common_launcher_settings"),
+                                )
+                                .changed()
+                            {
+                                self.create_launch_settings.use_launcher_memory =
+                                    use_launcher_settings;
+                                self.create_launch_settings.use_launcher_java =
+                                    use_launcher_settings;
+                                self.create_launch_settings.use_launcher_arguments =
+                                    use_launcher_settings;
+                            }
+                            if !use_launcher_settings {
+                                self.create_launch_settings.use_launcher_memory = false;
+                                self.create_launch_settings.use_launcher_java = false;
+                                self.create_launch_settings.use_launcher_arguments = false;
+                                ui.label(t("settings.pack_memory"));
+                                memory_slider(ui, &mut self.create_launch_settings.memory_mb);
+                                ui.label(t("pack.settings.java_for_this_build"));
+                                let java = self
+                                    .create_launch_settings
+                                    .java_path
+                                    .as_ref()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| t("settings.java_auto").to_owned());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(java).color(TEXT));
+                                    if dialog_button(
+                                        ui,
+                                        t("settings.browse_java"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    ) {
+                                        browse_java = true;
+                                    }
+                                    if dialog_button(
+                                        ui,
+                                        t("settings.java_auto"),
+                                        Color32::from_rgb(34, 103, 126),
+                                    ) {
+                                        reset_java = true;
+                                    }
                                 });
+                                ui.label(t("pack.settings.launch_arguments_for_this_build"));
+                                ui.add_sized(
+                                    [ui.available_width(), 36.0],
+                                    egui::TextEdit::singleline(
+                                        &mut self.create_launch_settings.minecraft_arguments,
+                                    )
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(t("settings.arguments_hint")),
+                                );
                             }
                             ui.separator();
                             ui.checkbox(
-                                &mut self.create_tl_skin_cape,
+                                &mut self.create_launch_settings.tl_skin_cape,
                                 t("pack.settings.enable_tl_skin_cape"),
                             );
-                            if self.create_tl_skin_cape && self.active_ely_account().is_some() {
+                            if self.create_launch_settings.tl_skin_cape
+                                && self.active_ely_account().is_some()
+                            {
                                 ui.colored_label(
                                     Color32::from_rgb(156, 100, 34),
                                     t("skin.warning.ely_overlap"),
@@ -1414,21 +1583,43 @@ impl LauncherApp {
                                         .show_percentage(),
                                 );
                                 if progress.stage == t("progress.stage.cf_manual_download") {
-                                    if let Some((url, filename)) = progress.detail.split_once('|') {
-                                        ui.hyperlink_to(
-                                            RichText::new(tf!(
-                                                "import.open_file_page",
-                                                file = filename
-                                            ))
-                                            .size(11.0),
-                                            url,
-                                        );
+                                    let mut details = progress.detail.splitn(4, '|');
+                                    let url = details.next().unwrap_or_default();
+                                    let filename = details.next().unwrap_or_default();
+                                    let downloads = details.next().unwrap_or_default();
+                                    let reason = details.next().unwrap_or_default();
+                                    ui.colored_label(
+                                        Color32::from_rgb(177, 120, 46),
+                                        t("import.cf_manual_instructions"),
+                                    );
+                                    if !filename.is_empty() && !downloads.is_empty() {
+                                        ui.label(tf!(
+                                            "import.cf_manual_save_path",
+                                            file = filename,
+                                            folder = downloads
+                                        ));
+                                    }
+                                    if !reason.is_empty() {
+                                        ui.label(RichText::new(reason).size(11.0).color(MUTED));
+                                    }
+                                    if !url.is_empty()
+                                        && ui
+                                            .button(tf!("import.open_file_page", file = filename))
+                                            .clicked()
+                                    {
+                                        open_cf_page = Some(url.to_owned());
+                                    }
+                                    if ui.button(t("import.choose_downloaded_file")).clicked() {
+                                        choose_manual_file = true;
                                     }
                                 } else {
                                     ui.label(
                                         RichText::new(&progress.detail).size(11.0).color(MUTED),
                                     );
                                 }
+                            }
+                            if let Some(error) = &self.create_install_error {
+                                ui.colored_label(Color32::DARK_RED, error);
                             }
                             ui.separator();
                             if self.mrpack_preview.is_none() {
@@ -1469,6 +1660,10 @@ impl LauncherApp {
                 cancel_install,
                 close,
                 open_settings,
+                open_cf_page,
+                browse_java,
+                reset_java,
+                choose_manual_file,
             )
         });
         if let Some(window) = self.create_windows.get_mut(&window_id) {
@@ -1478,8 +1673,56 @@ impl LauncherApp {
         if open_settings {
             self.open_settings_window(ctx);
         }
+        if let Some(url) = open_cf_page {
+            match ely::open_url(&url) {
+                Ok(()) => {
+                    self.create_install_error = None;
+                    if let Some(window) = self.create_windows.get_mut(&window_id) {
+                        window.install_error = None;
+                    }
+                }
+                Err(error) => {
+                    let message = tf!("import.error.open_cf_page", error = error);
+                    self.set_create_window_error(window_id, message.clone());
+                    self.status = Some((message.clone(), true));
+                    self.push_console(message, true);
+                    self.focus_create_window(ctx, window_id);
+                }
+            }
+        }
+        if browse_java {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Java", &["exe"])
+                .pick_file()
+            {
+                self.create_launch_settings.java_path = Some(path);
+            }
+        }
+        if reset_java {
+            self.create_launch_settings.java_path = None;
+        }
+        if choose_manual_file {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("CurseForge mod files", &["jar", "zip"])
+                .pick_file()
+            {
+                if let Some(window) = self.create_windows.get(&window_id) {
+                    if let Ok(mut selected) = window.manual_download_path.lock() {
+                        *selected = Some(path.clone());
+                        self.status = Some((
+                            tf!("import.manual_file_selected", file = path.display()),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
         if cancel_import && !self.install_busy {
             self.cancel_import_selection();
+            ctx.send_viewport_cmd_to(
+                create_viewport_id(window_id),
+                egui::ViewportCommand::InnerSize(Vec2::new(650.0, 590.0)),
+            );
         }
         if cancel_install {
             self.cancel_current_install();

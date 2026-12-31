@@ -36,19 +36,23 @@ fn import_cli(args: &[String], settings: &launcher::LauncherSettings) -> ExitCod
         }
         index += 2;
     }
-    match versions::install_import(
+    let result = versions::install_import(
         &settings.minecraft_dir,
         std::path::Path::new(path),
-        name,
-        true,
-        4096,
-        false,
-        true,
-        true,
-        game,
-        loader,
-        None,
-        settings.curseforge_api_key.as_deref(),
+        versions::ImportInstallOptions {
+            name_override: name,
+            use_launcher_memory: true,
+            memory_mb: settings.memory_mb,
+            tl_skin_cape: false,
+            include_saves: true,
+            include_options: true,
+            game_override: game,
+            loader_override: loader,
+            selected_profile_id: None,
+            curseforge_api_key: settings.curseforge_api_key.as_deref(),
+            manual_download_directory: settings.curseforge_download_directory.clone(),
+            manual_download_path: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        },
         versions::InstallCancellation::new(),
         |progress| {
             println!(
@@ -56,7 +60,24 @@ fn import_cli(args: &[String], settings: &launcher::LauncherSettings) -> ExitCod
                 progress.stage, progress.completed, progress.total, progress.detail
             )
         },
-    ) {
+    );
+    let result = result.and_then(|name| {
+        launcher::save_pack_launch_settings(
+            &settings.minecraft_dir,
+            &name,
+            &launcher::PackLaunchSettings {
+                use_launcher_memory: true,
+                use_launcher_java: true,
+                use_launcher_arguments: true,
+                memory_mb: settings.memory_mb,
+                java_path: None,
+                minecraft_arguments: String::new(),
+                tl_skin_cape: false,
+            },
+        )?;
+        Ok(name)
+    });
+    match result {
         Ok(name) => {
             println!("Modpack installed: {name}");
             ExitCode::SUCCESS

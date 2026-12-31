@@ -22,7 +22,8 @@ use install::*;
 mod import;
 mod modrinth;
 pub use import::{
-    curseforge_proxy_configured, inspect_import, install_import, ImportFormat, ImportPreview,
+    curseforge_proxy_configured, inspect_import, install_import, ImportFormat,
+    ImportInstallOptions, ImportPreview,
 };
 mod repair;
 #[cfg(test)]

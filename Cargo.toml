@@ -4,10 +4,11 @@ version = "0.1.4"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "PRP Launcher"
+repository = "https://github.com/ankvei/prplauncher-rust"
 
 [package.metadata.winresource]
 ProductName = "PRP Launcher"
-LegalCopyright = "Copyright © PRP Launcher contributors"
+LegalCopyright = "Copyright (C) 2026 ankvei"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard"] }

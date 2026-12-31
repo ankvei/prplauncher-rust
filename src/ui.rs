@@ -1,3 +1,17 @@
+// Copyright (C) 2026 ankvei
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
 use crate::ely::{self, ElyAccount, ElyLoginResult};
 use crate::lang::{self, t, tf};
 use crate::launcher::{self, LauncherSettings, ModpackInfo, PackLaunchSettings};
@@ -164,6 +178,7 @@ struct IconTextures {
     modpack: egui::TextureHandle,
     tlskincape: egui::TextureHandle,
     ely: egui::TextureHandle,
+    info: egui::TextureHandle,
 }
 
 pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
@@ -296,6 +311,7 @@ struct LauncherApp {
     status: Option<(String, bool)>,
     clipboard_notice: Option<(String, Instant)>,
     settings_open: bool,
+    about_open: bool,
     settings_draft: Option<LauncherSettings>,
     settings_error: Option<String>,
     pack_settings_open: bool,
@@ -421,6 +437,7 @@ impl LauncherApp {
                     include_bytes!("icons/tlskincape.png"),
                 ),
                 ely: load_icon(&cc.egui_ctx, "ely", include_bytes!("icons/ely.png")),
+                info: load_icon(&cc.egui_ctx, "info", include_bytes!("icons/info.png")),
             },
             sender,
             receiver,
@@ -436,6 +453,7 @@ impl LauncherApp {
             status: startup_error.map(|error| (error, true)),
             clipboard_notice: None,
             settings_open: false,
+            about_open: false,
             settings_draft: None,
             settings_error: None,
             pack_settings_open: false,
@@ -2173,6 +2191,46 @@ impl LauncherApp {
         }
     }
 
+    fn draw_about(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+
+        let mut open = self.about_open;
+        let mut close_clicked = false;
+        egui::Window::new(t("about.title"))
+            .id(egui::Id::unique("prplauncher-about-v2"))
+            .open(&mut open)
+            .collapsible(false)
+            .auto_sized()
+            .default_size(Vec2::new(370.0, 260.0))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.heading("PRP Launcher");
+                    ui.label(tf!(
+                        "about.version",
+                        version = format!("v{}", env!("CARGO_PKG_VERSION"))
+                    ));
+                });
+                ui.add_space(8.0);
+                ui.label(t("about.copyright"));
+                ui.add(egui::Label::new(t("about.license_notice")).wrap());
+                ui.hyperlink_to(
+                    t("about.license_link"),
+                    "https://github.com/ankvei/prplauncher-rust/blob/main/LICENSE",
+                );
+                ui.hyperlink_to(
+                    t("about.repository_link"),
+                    "https://github.com/ankvei/prplauncher-rust",
+                );
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close_clicked = ui.button(t("about.close")).clicked();
+                });
+            });
+        self.about_open = open && !close_clicked;
+    }
+
     fn draw_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::Frame::new()
             .fill(PANEL)
@@ -2185,12 +2243,17 @@ impl LauncherApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("PRP Launcher")
-                                .size(23.0)
-                                .strong()
-                                .color(TEXT),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("PRP Launcher")
+                                    .size(23.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            if draw_info_button(ui, &self.icons.info, t("header.about_tooltip")) {
+                                self.about_open = true;
+                            }
+                        });
                         ui.label(RichText::new("by ankvei").size(12.0).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2596,6 +2659,7 @@ impl eframe::App for LauncherApp {
                 });
             });
         self.draw_settings(&ctx);
+        self.draw_about(&ctx);
         self.draw_pack_settings(&ctx);
         self.draw_create(&ctx);
         self.draw_repair_confirmation(&ctx);

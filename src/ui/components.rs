@@ -1,3 +1,17 @@
+// Copyright (C) 2026 ankvei
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
 
 pub(super) fn format_bytes(bytes: u64) -> String {
@@ -95,6 +109,31 @@ pub(super) fn draw_icon_action(
         label,
         egui::FontId::proportional(10.5),
         TEXT,
+    );
+    response.clicked()
+}
+
+pub(super) fn draw_info_button(
+    ui: &mut egui::Ui,
+    texture: &egui::TextureHandle,
+    tooltip: &str,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+        );
+    }
+    ui.painter().image(
+        texture.id(),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
     response.clicked()
 }
@@ -625,6 +664,14 @@ pub(super) fn set_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_about_icon_is_a_valid_png() {
+        let icon = image::load_from_memory(include_bytes!("../icons/info.png"))
+            .expect("embedded about icon should decode as PNG");
+        assert!(icon.width() > 0);
+        assert!(icon.height() > 0);
+    }
 
     #[test]
     fn vanilla_catalog_versions_sort_by_numeric_version_segments_descending() {

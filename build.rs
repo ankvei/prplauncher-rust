@@ -5,6 +5,7 @@ fn main() {
     generate_language_table();
 
     println!("cargo:rerun-if-changed=src/icons/icon.ico");
+    println!("cargo:rerun-if-changed=prplauncher.rc");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         #[cfg(windows)]
@@ -37,22 +38,73 @@ fn compile_windows_resources() {
 </assembly>
 "#;
 
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("Cargo did not set CARGO_MANIFEST_DIR"),
+    );
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
     let description =
         env::var("CARGO_PKG_DESCRIPTION").expect("Cargo package description is missing");
     let version = env::var("CARGO_PKG_VERSION").expect("Cargo package version is missing");
+    let version_parts = windows_version_parts(&version);
+    let manifest_path = out_dir.join("prplauncher.manifest");
+    std::fs::write(&manifest_path, MANIFEST).expect("Could not write Windows manifest");
 
-    // WindowsResource::new() imports ProductName and LegalCopyright from
-    // package.metadata.winresource in Cargo.toml.
-    let mut resource = winresource::WindowsResource::new();
-    resource
-        .set("FileDescription", &description)
-        .set("ProductVersion", &version)
-        .set_icon("src/icons/icon.ico")
-        .set_manifest(MANIFEST);
+    let rc_template = std::fs::read_to_string(manifest_dir.join("prplauncher.rc"))
+        .expect("Could not read prplauncher.rc");
+    let rc = rc_template
+        .replace("@FILE_VERSION@", &version_parts)
+        .replace("@VERSION@", &version)
+        .replace("@DESCRIPTION@", &description)
+        .replace(
+            "@ICON_PATH@",
+            &manifest_dir
+                .join("src/icons/icon.ico")
+                .display()
+                .to_string()
+                .replace('\\', "/"),
+        )
+        .replace(
+            "@MANIFEST_PATH@",
+            &manifest_path.display().to_string().replace('\\', "/"),
+        );
+    assert!(
+        !rc.contains('@'),
+        "Windows resource template contains an unresolved placeholder"
+    );
+    let resource_path = out_dir.join("prplauncher.rc");
+    std::fs::write(&resource_path, rc).expect("Could not generate Windows resource script");
 
-    resource
+    winresource::WindowsResource::new()
+        .set_resource_file(
+            resource_path
+                .to_str()
+                .expect("Windows resource path is not valid UTF-8"),
+        )
         .compile()
         .expect("Failed to compile Windows executable resources");
+}
+
+#[cfg(windows)]
+fn windows_version_parts(version: &str) -> String {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts = core.split('.').map(|part| {
+        part.parse::<u16>()
+            .expect("Cargo package version has an invalid Windows version component")
+    });
+    let major = parts
+        .next()
+        .expect("Cargo version is missing major version");
+    let minor = parts
+        .next()
+        .expect("Cargo version is missing minor version");
+    let patch = parts
+        .next()
+        .expect("Cargo version is missing patch version");
+    assert!(
+        parts.next().is_none(),
+        "Cargo version has too many components"
+    );
+    format!("{major},{minor},{patch},0")
 }
 
 /// Scans `src/lang/*.json` and embeds every language file into the binary so

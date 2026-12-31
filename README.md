@@ -9,7 +9,7 @@ PRP Launcher is a lightweight desktop launcher for Minecraft on Windows, written
 Official Microsoft account login is currently not implemented. Integrating with official Minecraft services requires registering an application and obtaining manual approval (allowlisting) from Mojang, which is difficult to secure at the current stage of a small independent project.
 I intentionally avoid using third-party Client IDs or unofficial workarounds, as doing so violates Microsoft/Mojang terms of service and compromises user account security. Currently, the launcher supports Ely.by and offline profiles.
 
-> **Note on Windows SmartScreen:** `prplauncher.exe` is currently not signed with a commercial code signing certificate. When launching it for the first time, Windows Defender SmartScreen may show a *"Windows protected your PC"* (*"Unknown publisher"*) warning. You can verify the binary's authenticity by checking its SHA-256 hash on the [Releases](https://github.com) page — all official binaries are built transparently from this source code via GitHub Actions. To bypass the warning, click **More info** → **Run anyway**.
+> **Note on Windows SmartScreen:** `prplauncher.exe` is currently not signed with a commercial code signing certificate. When launching it for the first time, Windows Defender SmartScreen may show a *"Windows protected your PC"* (*"Unknown publisher"*) warning. You can verify the binary's authenticity by checking its SHA-256 hash on the [Releases](https://github.com/ankvei/prplauncher-rust/releases) page — all official binaries are built transparently from this source code via GitHub Actions. To bypass the warning, click **More info** → **Run anyway**.
 
 
 ## Features
@@ -107,3 +107,9 @@ PRP Launcher is not affiliated with Mojang, Microsoft, TLauncher, or ely.by.
 ## Code Signing
 
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+## License & Copyright
+
+The source code is distributed under the GNU GPL-3.0 license. Copyright (C) 2026 ankvei.
+
+The name “PRP Launcher” and its logo belong to the author and may not be used to promote derivative or third-party products without explicit permission.

@@ -14,6 +14,9 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
 
+const ICON_TEXTURE_OPTIONS: egui::TextureOptions =
+    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+
 pub(super) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
@@ -59,7 +62,7 @@ pub(super) fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::
         .to_rgba8();
     let [width, height] = [rgba.width() as usize, rgba.height() as usize];
     let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
-    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+    ctx.load_texture(name, color_image, ICON_TEXTURE_OPTIONS)
 }
 
 pub(super) fn load_tinted_icon(
@@ -76,7 +79,7 @@ pub(super) fn load_tinted_icon(
         .flat_map(|pixel| [255, 255, 255, pixel[3]])
         .collect();
     let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], &white_with_alpha);
-    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+    ctx.load_texture(name, color_image, ICON_TEXTURE_OPTIONS)
 }
 
 pub(super) fn load_modrinth_icon_variants(
@@ -99,8 +102,8 @@ pub(super) fn load_modrinth_icon_variants(
         .collect();
     let lightened = egui::ColorImage::from_rgba_unmultiplied([width, height], &lightened_pixels);
     (
-        ctx.load_texture("modrinth", normal, egui::TextureOptions::LINEAR),
-        ctx.load_texture("modrinth-hover", lightened, egui::TextureOptions::LINEAR),
+        ctx.load_texture("modrinth", normal, ICON_TEXTURE_OPTIONS),
+        ctx.load_texture("modrinth-hover", lightened, ICON_TEXTURE_OPTIONS),
     )
 }
 

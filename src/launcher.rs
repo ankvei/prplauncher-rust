@@ -36,14 +36,17 @@ pub(crate) use accounts::write_json_atomically;
 pub use accounts::{
     discover_modpacks, initialize_workspace, is_external_tlauncher_profile, load_free_profile,
     load_pack_launch_settings, load_settings, profile_game_directory, profile_kind,
-    save_free_nickname, save_pack_launch_settings, save_settings, ProfileKind,
+    profile_version_files, save_free_nickname, save_pack_launch_settings, save_settings,
+    ProfileKind,
 };
 #[cfg(test)]
 use accounts::{local_pack_settings_path, local_profile_path, offline_uuid};
 pub use launch::{check_installation, launch_and_wait, spawn_game_timed};
 #[cfg(test)]
 use launch::{ensure_classpath_argument, ensure_natives_argument};
-pub use modpacks::{move_modpack_to_recycle_bin, open_profile_game_folder, rename_modpack};
+pub use modpacks::{
+    copy_modpack, move_modpack_to_recycle_bin, open_profile_game_folder, rename_modpack,
+};
 use modpacks::{path_without_windows_extended_prefix, validate_modpack_id};
 
 pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
@@ -488,6 +491,7 @@ struct PackSummary {
     id: String,
     #[serde(rename = "type")]
     version_type: String,
+    #[serde(default)]
     main_class: String,
 }
 
@@ -1507,7 +1511,8 @@ fn build_profile_classpath(
     patch_neoforge_extra: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let include_vanilla_client = !tlauncher_has_transformed_client(version_dir);
-    let mut classpath = build_classpath(minecraft_dir, version, include_vanilla_client)?;
+    let mut classpath =
+        build_classpath(minecraft_dir, version_dir, version, include_vanilla_client)?;
     classpath.extend(tlauncher_additional_classpath(
         minecraft_dir,
         version_dir,
@@ -1530,6 +1535,7 @@ pub(crate) fn is_unsupported_windows_native_classifier(name: &str) -> bool {
 
 fn build_classpath(
     minecraft_dir: &Path,
+    version_dir: &Path,
     version: &Version,
     include_vanilla_client: bool,
 ) -> Result<Vec<PathBuf>, String> {
@@ -1567,10 +1573,7 @@ fn build_classpath(
     }
     skin_cape_compatibility_libraries.append(&mut classpath);
     let mut classpath = skin_cape_compatibility_libraries;
-    let game_jar = minecraft_dir
-        .join("versions")
-        .join(&version.id)
-        .join(format!("{}.jar", version.id));
+    let game_jar = version_dir.join(format!("{}.jar", version.id));
     if !game_jar.is_file() {
         return Err(tf!(
             "launch.error.game_jar_missing",
@@ -1940,6 +1943,88 @@ mod tests {
             std::fs::read_to_string(modpack_dir.join("options.txt")).unwrap(),
             "lang:en_us\n"
         );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn discovers_a_copied_profile_folder_with_original_metadata_and_client_names() {
+        let directory = temp_directory();
+        let profile_dir = directory.join("versions").join("test - copy");
+        std::fs::create_dir_all(profile_dir.join("mods")).unwrap();
+        std::fs::write(
+            profile_dir.join("test.json"),
+            r#"{"id":"test","type":"modified","mainClass":"net.minecraft.client.main.Main"}"#,
+        )
+        .unwrap();
+        std::fs::write(profile_dir.join("test.jar"), b"client jar").unwrap();
+        std::fs::write(profile_dir.join("mods/example.jar"), b"mod").unwrap();
+
+        let packs = discover_modpacks(&directory);
+        assert_eq!(
+            packs
+                .iter()
+                .map(|pack| pack.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["test - copy"]
+        );
+        assert_eq!(
+            profile_kind(&directory, "test - copy"),
+            ProfileKind::Modpack
+        );
+        assert_eq!(
+            profile_version_files(&directory, "test - copy").unwrap().id,
+            "test"
+        );
+        assert_eq!(
+            profile_game_directory(&directory, "test - copy"),
+            profile_dir
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn copy_modpack_creates_an_independent_renamed_profile() {
+        let directory = temp_directory();
+        let source = directory.join("versions").join("test - copy");
+        std::fs::create_dir_all(source.join("mods")).unwrap();
+        std::fs::write(
+            source.join("test.json"),
+            r#"{"id":"test","type":"modified","mainClass":"net.minecraft.client.main.Main","jar":"test","libraries":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(source.join("test.jar"), b"client jar").unwrap();
+        std::fs::write(source.join("mods/example.jar"), b"mod").unwrap();
+        std::fs::write(
+            source.join("TLauncherAdditional.json"),
+            r#"{"modpack":{"name":"test"}}"#,
+        )
+        .unwrap();
+
+        copy_modpack(&directory, "test - copy", "test - copy 2").unwrap();
+
+        let destination = directory.join("versions").join("test - copy 2");
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(destination.join("test - copy 2.json")).unwrap())
+                .unwrap();
+        let additional: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(destination.join("TLauncherAdditional.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata["id"], "test - copy 2");
+        assert_eq!(metadata["jar"], "test - copy 2");
+        assert_eq!(additional["modpack"]["name"], "test - copy 2");
+        assert_eq!(
+            std::fs::read(destination.join("test - copy 2.jar")).unwrap(),
+            b"client jar"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("mods/example.jar")).unwrap(),
+            b"mod"
+        );
+        assert!(source.join("test.json").is_file());
+        assert!(source.join("test.jar").is_file());
 
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2586,7 +2671,7 @@ mod tests {
             ],
         };
 
-        let classpath = build_classpath(&directory, &version, true).unwrap();
+        let classpath = build_classpath(&directory, &version_dir, &version, true).unwrap();
         assert!(classpath.contains(&native_jar));
         assert!(!classpath.contains(&x86_native_jar));
         assert_eq!(classpath.len(), 2);
@@ -2854,7 +2939,7 @@ mod tests {
             libraries: Vec::new(),
         };
 
-        let classpath = build_classpath(&directory, &version, false).unwrap();
+        let classpath = build_classpath(&directory, &version_dir, &version, false).unwrap();
 
         assert!(classpath.is_empty());
         std::fs::remove_dir_all(directory).unwrap();
@@ -2938,7 +3023,7 @@ mod tests {
             }],
         };
 
-        let classpath = build_classpath(&directory, &version, true).unwrap();
+        let classpath = build_classpath(&directory, &version_dir, &version, true).unwrap();
 
         assert_eq!(classpath, vec![version_dir.join("test.jar")]);
         std::fs::remove_dir_all(directory).unwrap();

@@ -396,6 +396,7 @@ impl LauncherApp {
             || self.repair_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
         {
             return;
         }
@@ -435,6 +436,24 @@ impl LauncherApp {
         self.push_console(tf!("console.modrinth_installing", name = name), false);
         let minecraft_dir = self.settings.minecraft_dir.clone();
         let launch_settings = self.create_launch_settings.clone();
+        let project_id = self
+            .modrinth
+            .selected_project_id
+            .clone()
+            .unwrap_or_default();
+        let project_slug = self
+            .modrinth
+            .selected_hit
+            .as_ref()
+            .map(|hit| hit.slug.clone())
+            .unwrap_or_default();
+        let project_title = source.project_title.clone();
+        let version_label = source.version_label.clone();
+        let source_version_id = self
+            .modrinth
+            .selected_version_id
+            .clone()
+            .unwrap_or_default();
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -458,6 +477,27 @@ impl LauncherApp {
             );
             let result = installed.and_then(|name| {
                 launcher::save_pack_launch_settings(&minecraft_dir, &name, &launch_settings)?;
+                let marker_dir = minecraft_dir
+                    .join("versions")
+                    .join(&name)
+                    .join(".prplauncher");
+                std::fs::create_dir_all(&marker_dir).map_err(|error| {
+                    tf!(
+                        "launcher.error.create_folder",
+                        path = marker_dir.display(),
+                        error = error
+                    )
+                })?;
+                launcher::write_json_atomically(
+                    &marker_dir.join("modrinth.json"),
+                    &serde_json::json!({
+                        "project_id": project_id,
+                        "slug": project_slug,
+                        "title": project_title,
+                        "version_label": version_label,
+                        "source_version_id": source_version_id,
+                    }),
+                )?;
                 Ok(name)
             });
             let _ = sender.send(AppEvent::CreateInstallFinished { window_id, result });
@@ -635,7 +675,7 @@ impl LauncherApp {
             ctx.show_viewport_immediate(modrinth_viewport_id(), builder, |ui, _class| {
                 let mut actions = ModrinthWindowActions::default();
                 egui::Frame::new()
-                    .fill(WINDOW_BG)
+                    .fill(LIGHT)
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());

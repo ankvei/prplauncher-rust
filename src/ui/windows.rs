@@ -39,7 +39,7 @@ impl LauncherApp {
                 let close_requested = ui.input(|i| i.viewport().close_requested());
                 let mut actions = ElyWindowActions::default();
                 egui::Frame::new()
-                    .fill(WINDOW_BG)
+                    .fill(LIGHT)
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
@@ -478,7 +478,7 @@ impl LauncherApp {
             let mut browse_curseforge_directory = false;
             let mut reset_curseforge_directory = false;
             egui::Frame::new()
-                .fill(WINDOW_BG)
+                .fill(LIGHT)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -769,10 +769,12 @@ impl LauncherApp {
         let ely_active = self.active_ely_account().is_some();
         let mut browse_pack_java = false;
         let mut reset_pack_java = false;
+        let mut check_modrinth_updates = false;
         let modal = egui::Modal::new(egui::Id::unique("prplauncher-pack-settings-modal"))
+            .backdrop_color(Color32::TRANSPARENT)
             .frame(
                 egui::Frame::new()
-                    .fill(WINDOW_BG)
+                    .fill(LIGHT)
                     .stroke(Stroke::new(1.0, Color32::from_rgb(47, 76, 91)))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14)),
@@ -785,9 +787,10 @@ impl LauncherApp {
                 let mut save = false;
                 let mut cancel = false;
                 let mut delete = false;
+                let mut copy = false;
                 let mut check_loader_versions = false;
                 let Some(draft) = self.pack_settings_draft.as_mut() else {
-                    return (save, cancel, delete, check_loader_versions);
+                    return (save, cancel, delete, copy, check_loader_versions);
                 };
                 egui::ScrollArea::vertical()
                     .max_height(720.0)
@@ -820,12 +823,54 @@ impl LauncherApp {
                                 &draft.version_info.loader_version
                             }
                         ));
+                        if let Some(modrinth) = &draft.modrinth {
+                            ui.hyperlink_to(
+                                tf!("pack.settings.modrinth_project", project = modrinth.title),
+                                format!("https://modrinth.com/modpack/{}", modrinth.slug),
+                            );
+                            ui.label(tf!(
+                                "pack.settings.modrinth_version",
+                                version = modrinth.version_label
+                            ));
+                        }
                         if !draft.is_modpack {
                             ui.label(
                                 RichText::new(t("pack.settings.version_profile_info"))
                                     .size(11.0)
                                     .color(MUTED),
                             );
+                        } else if draft.modrinth.is_some() {
+                            if draft.modrinth_update_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t("pack.settings.checking_modrinth_updates"));
+                                });
+                            } else if let Some(update) = &draft.modrinth_update {
+                                if let Some(version) = update {
+                                    ui.colored_label(
+                                        Color32::from_rgb(156, 100, 34),
+                                        tf!(
+                                            "pack.settings.modrinth_update_available",
+                                            version = version
+                                        ),
+                                    );
+                                } else {
+                                    ui.label(t("pack.settings.modrinth_up_to_date"));
+                                }
+                                if dialog_button(
+                                    ui,
+                                    t("pack.settings.check_modrinth_updates"),
+                                    Color32::from_rgb(34, 103, 126),
+                                ) {
+                                    check_modrinth_updates = true;
+                                }
+                            } else if dialog_button(
+                                ui,
+                                t("pack.settings.check_modrinth_updates"),
+                                Color32::from_rgb(34, 103, 126),
+                            ) {
+                                check_modrinth_updates = true;
+                            }
                         } else if draft.tlauncher_native_profile {
                             ui.label(
                                 RichText::new(t("pack.settings.tlauncher_native_profile_info"))
@@ -1028,6 +1073,11 @@ impl LauncherApp {
                                 cancel = true;
                             }
                             if draft.is_modpack
+                                && dialog_button(ui, t("pack.settings.copy"), PANEL_LIGHT)
+                            {
+                                copy = true;
+                            }
+                            if draft.is_modpack
                                 && dialog_button(
                                     ui,
                                     t("pack.settings.delete"),
@@ -1038,10 +1088,10 @@ impl LauncherApp {
                             }
                         });
                     });
-                (save, cancel, delete, check_loader_versions)
+                (save, cancel, delete, copy, check_loader_versions)
             });
         let close = modal.should_close();
-        let (save, cancel, delete, check_loader_versions) = modal.inner;
+        let (save, cancel, delete, copy, check_loader_versions) = modal.inner;
         if browse_pack_java {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Java", &["exe"])
@@ -1063,6 +1113,14 @@ impl LauncherApp {
             }
             self.pack_settings_open = false;
             self.pack_settings_draft = None;
+        } else if copy && !self.pack_settings_busy {
+            let source_id = self
+                .pack_settings_draft
+                .as_ref()
+                .map(|draft| draft.version_id.clone());
+            if let Some(source_id) = source_id {
+                self.open_pack_copy_dialog(source_id);
+            }
         } else if (close || cancel) && !self.pack_settings_busy {
             self.pack_settings_open = false;
             self.pack_settings_draft = None;
@@ -1070,8 +1128,162 @@ impl LauncherApp {
         if check_loader_versions {
             self.check_pack_loader_versions(ctx);
         }
+        if check_modrinth_updates {
+            self.check_pack_modrinth_updates(ctx);
+        }
         if save {
             self.save_pack_settings(ctx);
+        }
+    }
+
+    fn check_pack_modrinth_updates(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.pack_settings_draft.as_mut() else {
+            return;
+        };
+        if draft.modrinth_update_loading {
+            return;
+        }
+        let Some(modrinth) = draft.modrinth.as_ref() else {
+            return;
+        };
+        draft.modrinth_update_loading = true;
+        draft.error = None;
+        let version_id = draft.version_id.clone();
+        let project_id = modrinth.project_id.clone();
+        let project_slug = modrinth.slug.clone();
+        let project_title = modrinth.title.clone();
+        let source_version_id = modrinth.source_version_id.clone();
+        let installed_version = modrinth.version_label.clone();
+        let game_version = (!draft.version_info.game_version.is_empty())
+            .then(|| draft.version_info.game_version.clone());
+        let loader = versions::MODRINTH_SUPPORTED_LOADERS
+            .iter()
+            .find(|loader| loader.eq_ignore_ascii_case(&draft.version_info.loader))
+            .map(|loader| (*loader).to_owned());
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let resolved_project_id = if !project_id.trim().is_empty() {
+                Ok(project_id)
+            } else {
+                let from_version = (!source_version_id.trim().is_empty())
+                    .then(|| versions::get_modrinth_version(&source_version_id).ok())
+                    .flatten()
+                    .map(|version| version.project_id)
+                    .filter(|id| !id.trim().is_empty());
+                let from_exact_search = if from_version.is_none() {
+                    versions::search_modpacks(
+                        &project_title,
+                        game_version.as_deref(),
+                        loader.as_deref(),
+                        None,
+                        versions::ModrinthSort::Relevance,
+                        0,
+                        100,
+                    )
+                    .ok()
+                    .and_then(|page| {
+                        page.hits
+                            .into_iter()
+                            .find(|hit| {
+                                hit.title.eq_ignore_ascii_case(&project_title)
+                                    || (!project_slug.is_empty()
+                                        && hit.slug.eq_ignore_ascii_case(&project_slug))
+                            })
+                            .map(|hit| hit.project_id)
+                    })
+                } else {
+                    None
+                };
+                from_version
+                    .or(from_exact_search)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| t("modrinth.error.not_found").to_owned())
+            };
+            let result = resolved_project_id.and_then(|project_id| {
+                versions::get_modrinth_versions(
+                    &project_id,
+                    game_version.as_deref(),
+                    loader.as_deref(),
+                )
+                .map(|available| {
+                    available
+                        .first()
+                        .map(versions::modrinth_version_label)
+                        .filter(|latest| latest != &installed_version)
+                })
+            });
+            let _ = sender.send(AppEvent::PackModrinthUpdateLoaded { version_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn draw_pack_copy_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pack_copy_open {
+            return;
+        }
+        let source_name = self.pack_copy_source.clone().unwrap_or_default();
+        let mut open = true;
+        let mut create = false;
+        let mut cancel = false;
+        egui::Window::new(t("pack.copy.title"))
+            .id(egui::Id::unique("prplauncher-pack-copy"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .fade_in(true)
+            .fade_out(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(440.0, 210.0))
+            .show(ctx, |ui| {
+                set_light_controls(ui);
+                ui.label(tf!("pack.copy.source", name = source_name));
+                ui.add_space(6.0);
+                ui.label(t("pack.copy.name"));
+                ui.add_sized(
+                    [ui.available_width(), 36.0],
+                    egui::TextEdit::singleline(&mut self.pack_copy_name)
+                        .font(egui::FontId::proportional(16.0))
+                        .align(Align2::LEFT_CENTER)
+                        .text_color(Color32::WHITE)
+                        .hint_text(t("pack.copy.name_hint")),
+                );
+                if let Some(error) = &self.pack_copy_error {
+                    ui.colored_label(Color32::DARK_RED, error);
+                }
+                if self.pack_copy_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(t("pack.copy.busy"));
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.pack_copy_busy,
+                            egui::Button::new(t("pack.copy.confirm")).fill(PINK),
+                        )
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                    if ui
+                        .add_enabled(!self.pack_copy_busy, egui::Button::new(t("common.cancel")))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if create {
+            self.start_pack_copy(ctx);
+        }
+        if (cancel || !open) && !self.pack_copy_busy {
+            self.pack_copy_open = false;
+            self.pack_copy_source = None;
+            self.pack_copy_error = None;
         }
     }
 
@@ -1154,7 +1366,7 @@ impl LauncherApp {
             let mut reset_java = false;
             let mut choose_manual_file = false;
             egui::Frame::new()
-                .fill(WINDOW_BG)
+                .fill(LIGHT)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());

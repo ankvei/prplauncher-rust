@@ -20,8 +20,7 @@ pub fn missing_profile_native_files(
 ) -> Result<usize, String> {
     validate_pack_name(version_id)?;
     let version_dir = minecraft_dir.join("versions").join(version_id);
-    let metadata_path = version_dir.join(format!("{version_id}.json"));
-    let metadata: Value = read_json_file(&metadata_path)?;
+    let metadata = read_profile_version_metadata(minecraft_dir, version_id)?;
     let libraries = metadata
         .get("libraries")
         .and_then(Value::as_array)
@@ -81,11 +80,16 @@ pub fn inspect_profile_repair(
     }
 
     let version_dir = minecraft_dir.join("versions").join(version_id);
-    let metadata_path = version_dir.join(format!("{version_id}.json"));
-    let local_metadata: Value = read_json_file(&metadata_path)?;
-    if local_metadata.get("id").and_then(Value::as_str) != Some(version_id) {
-        return Err(t("repair.error.metadata_id_mismatch").to_owned());
-    }
+    let local_metadata = read_profile_version_metadata(minecraft_dir, version_id)?;
+    let client_file_id = crate::launcher::profile_version_files(minecraft_dir, version_id)
+        .map(|files| files.id)
+        .or_else(|| {
+            local_metadata
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| version_id.to_owned());
     let additional_path = version_dir.join("TLauncherAdditional.json");
     let additional: Value = match std::fs::read(&additional_path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -128,7 +132,13 @@ pub fn inspect_profile_repair(
     plan_repair_libraries(minecraft_dir, &libraries, &mut plan)?;
     plan_repair_additional_files(minecraft_dir, &additional, &mut plan)?;
     if !external_tlauncher_profile && !integrated_optifine {
-        plan_repair_client(minecraft_dir, version_id, &combined, &mut plan)?;
+        plan_repair_client(
+            minecraft_dir,
+            version_id,
+            &client_file_id,
+            &combined,
+            &mut plan,
+        )?;
     }
     plan_repair_assets(minecraft_dir, &combined, &mut plan)?;
     if custom_java.is_none() {
@@ -464,6 +474,7 @@ pub(super) fn count_missing_native_files(
 pub(super) fn plan_repair_client(
     minecraft_dir: &Path,
     version_id: &str,
+    client_file_id: &str,
     metadata: &Value,
     plan: &mut ProfileRepairPlan,
 ) -> Result<(), String> {
@@ -478,7 +489,7 @@ pub(super) fn plan_repair_client(
     let destination = minecraft_dir
         .join("versions")
         .join(version_id)
-        .join(format!("{version_id}.jar"));
+        .join(format!("{client_file_id}.jar"));
     if !existing_file_matches_metadata(&destination, client.sha1.as_deref(), client.size) {
         resolve_download_integrity(&mut client)?;
         queue_repair_file(

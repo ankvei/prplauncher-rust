@@ -125,22 +125,115 @@ pub enum ProfileKind {
 /// versions (including standalone OptiFine) do not. Keep isolation even if a
 /// user has renamed the profile folder without updating the metadata name.
 pub fn profile_kind(minecraft_dir: &Path, version_id: &str) -> ProfileKind {
-    let path = minecraft_dir
-        .join("versions")
-        .join(version_id)
-        .join("TLauncherAdditional.json");
-    let value = std::fs::read(path)
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let additional_path = version_dir.join("TLauncherAdditional.json");
+    let additional = std::fs::read(additional_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let is_modpack = value
+    if additional
         .as_ref()
         .and_then(|value| value.get("modpack"))
-        .is_some_and(Value::is_object);
-    if is_modpack {
+        .is_some_and(Value::is_object)
+    {
+        return ProfileKind::Modpack;
+    }
+    let Some(files) = profile_version_files(minecraft_dir, version_id) else {
+        return ProfileKind::Version;
+    };
+    let has_modrinth_marker = version_dir
+        .join(".prplauncher")
+        .join("modrinth.json")
+        .is_file();
+    let has_isolated_game_data = ["mods", "config", "resourcepacks", "shaderpacks", "saves"]
+        .iter()
+        .any(|name| {
+            std::fs::symlink_metadata(version_dir.join(name))
+                .is_ok_and(|metadata| metadata.file_type().is_dir())
+        });
+    if files.id != version_id || has_isolated_game_data || has_modrinth_marker {
         ProfileKind::Modpack
     } else {
         ProfileKind::Version
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProfileVersionFiles {
+    pub id: String,
+    pub metadata_path: PathBuf,
+    pub client_jar_path: PathBuf,
+}
+
+fn resolve_profile_version_files(
+    version_dir: &Path,
+    preferred_id: &str,
+) -> Option<ProfileVersionFiles> {
+    let preferred_json = version_dir.join(format!("{preferred_id}.json"));
+    if let Some(files) = inspect_profile_version_file(version_dir, &preferred_json) {
+        return Some(files);
+    }
+    let entries = std::fs::read_dir(version_dir).ok()?;
+    let mut candidates = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file()
+                || !entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+                || entry.path() == preferred_json
+            {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates
+        .iter()
+        .find_map(|path| inspect_profile_version_file(version_dir, path))
+}
+
+fn inspect_profile_version_file(
+    version_dir: &Path,
+    metadata_path: &Path,
+) -> Option<ProfileVersionFiles> {
+    let metadata = std::fs::symlink_metadata(metadata_path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let summary: PackSummary = serde_json::from_slice(&std::fs::read(metadata_path).ok()?).ok()?;
+    if !summary.version_type.eq_ignore_ascii_case("modified")
+        || validate_modpack_id(&summary.id).is_err()
+    {
+        return None;
+    }
+    let client_jar_path = version_dir.join(format!("{}.jar", summary.id));
+    let jar_metadata = std::fs::symlink_metadata(&client_jar_path).ok()?;
+    if !jar_metadata.file_type().is_file() {
+        return None;
+    }
+    Some(ProfileVersionFiles {
+        id: summary.id,
+        metadata_path: metadata_path.to_owned(),
+        client_jar_path,
+    })
+}
+
+pub fn profile_version_files(
+    minecraft_dir: &Path,
+    version_id: &str,
+) -> Option<ProfileVersionFiles> {
+    if validate_modpack_id(version_id).is_err() {
+        return None;
+    }
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let metadata = std::fs::symlink_metadata(&version_dir).ok()?;
+    if !metadata.file_type().is_dir() {
+        return None;
+    }
+    resolve_profile_version_files(&version_dir, version_id)
 }
 
 pub fn profile_game_directory(minecraft_dir: &Path, version_id: &str) -> PathBuf {
@@ -356,25 +449,18 @@ pub fn discover_modpacks(minecraft_dir: &Path) -> Vec<ModpackInfo> {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();
+        if validate_modpack_id(&id).is_err() {
+            continue;
+        }
         let folder = entry.path();
-        let metadata_path = folder.join(format!("{id}.json"));
-        let jar_path = folder.join(format!("{id}.jar"));
-        if !jar_path.is_file() {
-            continue;
+        if resolve_profile_version_files(&folder, &id).is_some_and(|files| {
+            std::fs::read(&files.metadata_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PackSummary>(&bytes).ok())
+                .is_some_and(|summary| !summary.main_class.trim().is_empty())
+        }) {
+            packs.push(ModpackInfo { id });
         }
-        let Ok(bytes) = std::fs::read(metadata_path) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_slice::<PackSummary>(&bytes) else {
-            continue;
-        };
-        if meta.id != id
-            || !meta.version_type.eq_ignore_ascii_case("modified")
-            || meta.main_class.trim().is_empty()
-        {
-            continue;
-        }
-        packs.push(ModpackInfo { id });
     }
     packs.sort_by(|left, right| natural_pack_order(&left.id, &right.id));
     packs

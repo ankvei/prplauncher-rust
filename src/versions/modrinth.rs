@@ -36,6 +36,10 @@ struct MrpackIndex {
     game: String,
     name: String,
     version_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
     dependencies: HashMap<String, String>,
     #[serde(default)]
     files: Vec<MrpackFile>,
@@ -417,6 +421,19 @@ where
         extract_overrides(&mut archive, &stage_dir, "overrides/")?;
         extract_overrides(&mut archive, &stage_dir, "client-overrides/")?;
         write_basic_modpack_files(&stage_dir)?;
+        let modrinth_marker_dir = stage_dir.join(".prplauncher");
+        fs::create_dir_all(&modrinth_marker_dir)
+            .map_err(|error| tf!("download.error.create_folder", error = error))?;
+        crate::launcher::write_json_atomically(
+            &modrinth_marker_dir.join("modrinth.json"),
+            &json!({
+                "project_id": index.project_id.as_deref().unwrap_or_default(),
+                "slug": index.slug.as_deref().unwrap_or_default(),
+                "title": index.name,
+                "version_label": index.version_id,
+                "source_version_id": index.version_id,
+            }),
+        )?;
         let metadata_path = stage_dir.join(format!("{}.json", spec.name));
         let jar_path = stage_dir.join(format!("{}.jar", spec.name));
         if !metadata_path.is_file() || !jar_path.is_file() || !stage_dir.join("natives").is_dir() {

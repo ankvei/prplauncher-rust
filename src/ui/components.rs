@@ -296,6 +296,8 @@ pub(super) fn draw_pack_combo(
 ) -> Option<String> {
     let button_size = Vec2::new(190.0, 36.0);
     let (button_rect, _) = ui.allocate_exact_size(button_size, egui::Sense::hover());
+    let popup_id = ui.make_persistent_id("pack-list-popup");
+    let popup_was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let gear_width = 28.0;
     let tl_icon_width = 22.0;
     let selected_exists = packs.iter().any(|pack| pack.id == *selected);
@@ -327,86 +329,82 @@ pub(super) fn draw_pack_combo(
         ui.make_persistent_id("pack-list-toggle"),
         egui::Sense::click(),
     );
-    let button_fill = if selected_exists {
-        if toggle_response.hovered() || gear_response.hovered() {
-            PINK_LIGHT
-        } else {
-            PINK
-        }
-    } else if toggle_response.hovered() || gear_response.hovered() {
-        PANEL_LIGHT
-    } else {
-        PANEL
-    };
-    let painter = ui.painter();
-    painter.rect_filled(button_rect, egui::CornerRadius::same(7), button_fill);
+    let local_popup_anchor = button_rect.left_top();
+    let popup_anchor = ui
+        .ctx()
+        .layer_transform_to_global(toggle_response.layer_id)
+        .map(|transform| transform * local_popup_anchor)
+        .unwrap_or(local_popup_anchor);
     let button_label = if selected_exists {
         selected.as_str()
     } else {
         t("main.no_packs")
     };
-    let button_text_rect = egui::Rect::from_min_max(
-        egui::pos2(button_rect.left() + 10.0, button_rect.top()),
-        egui::pos2(
-            button_rect.right() - controls_width - 18.0,
-            button_rect.bottom(),
-        ),
-    );
-    painter.with_clip_rect(button_text_rect).text(
-        egui::pos2(button_rect.left() + 10.0, button_rect.center().y),
-        Align2::LEFT_CENTER,
-        button_label,
-        egui::FontId::proportional(12.5),
-        if selected_exists {
-            Color32::WHITE
+    if !popup_was_open {
+        let button_fill = if selected_exists {
+            if toggle_response.hovered() || gear_response.hovered() {
+                PINK_LIGHT
+            } else {
+                PINK
+            }
+        } else if toggle_response.hovered() || gear_response.hovered() {
+            PANEL_LIGHT
         } else {
-            PACK_LIST_TEXT
-        },
-    );
-    let arrow_x = button_rect.right() - controls_width - 10.0;
-    let arrow_y = button_rect.center().y + 1.0;
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            egui::pos2(arrow_x - 4.0, arrow_y - 2.0),
-            egui::pos2(arrow_x + 4.0, arrow_y - 2.0),
-            egui::pos2(arrow_x, arrow_y + 3.0),
-        ],
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
-    painter.image(
-        settings_icon.id(),
-        egui::Rect::from_center_size(gear_rect.center(), Vec2::splat(16.0)),
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
-    if selected_has_skin {
-        let badge_rect = egui::Rect::from_center_size(
+            PANEL
+        };
+        let painter = ui.painter();
+        painter.rect_filled(button_rect, egui::CornerRadius::same(7), button_fill);
+        let button_text_rect = egui::Rect::from_min_max(
+            egui::pos2(button_rect.left() + 10.0, button_rect.top()),
             egui::pos2(
-                gear_rect.left() - tl_icon_width * 0.5,
-                button_rect.center().y,
+                button_rect.right() - controls_width - 18.0,
+                button_rect.bottom(),
             ),
-            Vec2::splat(16.0),
         );
+        painter.with_clip_rect(button_text_rect).text(
+            egui::pos2(button_rect.left() + 10.0, button_rect.center().y),
+            Align2::LEFT_CENTER,
+            button_label,
+            egui::FontId::proportional(12.5),
+            if selected_exists {
+                Color32::WHITE
+            } else {
+                PACK_LIST_TEXT
+            },
+        );
+        let arrow_x = button_rect.right() - controls_width - 10.0;
+        let arrow_y = button_rect.center().y + 1.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(arrow_x - 4.0, arrow_y - 2.0),
+                egui::pos2(arrow_x + 4.0, arrow_y - 2.0),
+                egui::pos2(arrow_x, arrow_y + 3.0),
+            ],
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
         painter.image(
-            tlskincape_icon.id(),
-            badge_rect,
+            settings_icon.id(),
+            egui::Rect::from_center_size(gear_rect.center(), Vec2::splat(16.0)),
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+        if selected_has_skin {
+            let badge_rect = egui::Rect::from_center_size(
+                egui::pos2(
+                    gear_rect.left() - tl_icon_width * 0.5,
+                    button_rect.center().y,
+                ),
+                Vec2::splat(16.0),
+            );
+            painter.image(
+                tlskincape_icon.id(),
+                badge_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
-
-    let popup_id = ui.make_persistent_id("pack-list-popup");
-    let popup_was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let popup_will_open = if toggle_response.clicked() {
-        !popup_was_open
-    } else {
-        popup_was_open
-    };
-    let reveal = ui
-        .ctx()
-        .animate_bool_with_time(popup_id.with("reveal"), popup_will_open, 0.12);
-    let popup_gap = -18.0 + reveal * 10.0;
     let mut settings_requested = if gear_response.clicked() && selected_exists {
         Some(selected.clone())
     } else {
@@ -414,13 +412,15 @@ pub(super) fn draw_pack_combo(
     };
     egui::Popup::menu(&toggle_response)
         .id(popup_id)
+        .at_position(popup_anchor)
+        .align(egui::RectAlign::BOTTOM_START)
         .width(button_rect.width())
-        .gap(popup_gap)
+        .gap(0.0)
         .frame(
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(11, 13, 19, 238))
                 .stroke(Stroke::NONE)
-                .corner_radius(egui::CornerRadius::ZERO)
+                .corner_radius(egui::CornerRadius::same(8))
                 .shadow(egui::Shadow::NONE)
                 .inner_margin(egui::Margin::same(0)),
         )
@@ -430,17 +430,20 @@ pub(super) fn draw_pack_combo(
             popup_ui.visuals_mut().panel_fill = Color32::from_rgba_unmultiplied(11, 13, 19, 238);
             egui::ScrollArea::vertical()
                 .max_height(240.0)
+                .content_margin(egui::Margin::same(0))
                 .scroll_bar_visibility(
                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
                 )
                 .auto_shrink([false, true])
                 .show(popup_ui, |popup_ui| {
                     popup_ui.spacing_mut().item_spacing.y = 1.0;
-                    for pack in packs {
+                    for (index, pack) in packs.iter().enumerate() {
                         let has_skin = versions::has_tl_skin_cape_support(minecraft_dir, &pack.id);
                         let width = popup_ui.available_width().max(button_rect.width());
-                        let (row_rect, _) = popup_ui
-                            .allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
+                        let (row_rect, _) = popup_ui.allocate_exact_size(
+                            Vec2::new(width, button_size.y),
+                            egui::Sense::hover(),
+                        );
                         let row_gear_width = 28.0;
                         let badge_width = if has_skin { 22.0 } else { 0.0 };
                         let row_controls_width = row_gear_width + badge_width;
@@ -471,8 +474,24 @@ pub(super) fn draw_pack_combo(
                         } else {
                             Color32::from_rgba_unmultiplied(11, 13, 19, 170)
                         };
+                        let row_corner_radius = match (index == 0, index + 1 == packs.len()) {
+                            (true, true) => egui::CornerRadius::same(8),
+                            (true, false) => egui::CornerRadius {
+                                nw: 8,
+                                ne: 8,
+                                sw: 0,
+                                se: 0,
+                            },
+                            (false, true) => egui::CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: 8,
+                                se: 8,
+                            },
+                            (false, false) => egui::CornerRadius::ZERO,
+                        };
                         let row_painter = popup_ui.painter();
-                        row_painter.rect_filled(row_rect, egui::CornerRadius::ZERO, row_fill);
+                        row_painter.rect_filled(row_rect, row_corner_radius, row_fill);
                         let text_rect = egui::Rect::from_min_max(
                             egui::pos2(row_rect.left() + 8.0, row_rect.top()),
                             egui::pos2(row_rect.right() - row_controls_width, row_rect.bottom()),
@@ -709,7 +728,7 @@ pub(super) fn set_light_controls(ui: &mut egui::Ui) {
     visuals.override_text_color = Some(TEXT);
     visuals.weak_text_color = Some(MUTED);
     visuals.panel_fill = LIGHT;
-    visuals.window_fill = WINDOW_BG;
+    visuals.window_fill = LIGHT;
     visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
     visuals.text_edit_bg_color = Some(Color32::from_rgba_unmultiplied(10, 12, 18, 232));
     visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 242, 255, 44));
@@ -779,7 +798,7 @@ pub(super) fn load_modrinth_font_fallbacks(ctx: &egui::Context) {
 pub(super) fn set_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
-    visuals.window_fill = WINDOW_BG;
+    visuals.window_fill = LIGHT;
     visuals.override_text_color = Some(TEXT);
     visuals.weak_text_color = Some(MUTED);
     visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
@@ -811,7 +830,7 @@ pub(super) fn set_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.visuals.window_fill = WINDOW_BG;
+        style.visuals.window_fill = LIGHT;
     });
 }
 

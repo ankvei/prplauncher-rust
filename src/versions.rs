@@ -41,12 +41,12 @@ pub use import::{
     ImportInstallOptions, ImportPreview,
 };
 pub use modrinth_api::{
-    clean_markdown_text, fetch_modrinth_icon, get_modrinth_project, get_modrinth_versions,
-    install_modrinth_source, load_modrinth_tags, modrinth_version_install_source,
-    modrinth_version_label, modrinth_version_supported, sanitize_modrinth_pack_name,
-    search_modpacks, ModrinthInstallOptions, ModrinthInstallSource, ModrinthProject,
-    ModrinthSearchHit, ModrinthSearchPage, ModrinthSort, ModrinthTags, ModrinthVersion,
-    MODRINTH_SUPPORTED_LOADERS,
+    clean_markdown_text, fetch_modrinth_icon, get_modrinth_project, get_modrinth_version,
+    get_modrinth_versions, install_modrinth_source, load_modrinth_tags,
+    modrinth_version_install_source, modrinth_version_label, modrinth_version_supported,
+    sanitize_modrinth_pack_name, search_modpacks, ModrinthInstallOptions, ModrinthInstallSource,
+    ModrinthProject, ModrinthSearchHit, ModrinthSearchPage, ModrinthSort, ModrinthTags,
+    ModrinthVersion, MODRINTH_SUPPORTED_LOADERS,
 };
 mod repair;
 #[cfg(test)]
@@ -2107,6 +2107,21 @@ fn vanilla_skin_is_configured(version_dir: &Path, additional: &Value) -> bool {
     })
 }
 
+pub(super) fn read_profile_version_metadata(
+    minecraft_dir: &Path,
+    version_id: &str,
+) -> Result<Value, String> {
+    let version_dir = minecraft_dir.join("versions").join(version_id);
+    let preferred = version_dir.join(format!("{version_id}.json"));
+    if preferred.is_file() {
+        return read_json_file(&preferred);
+    }
+    if let Some(files) = crate::launcher::profile_version_files(minecraft_dir, version_id) {
+        return read_json_file(&files.metadata_path);
+    }
+    read_json_file(&preferred)
+}
+
 pub fn has_tl_skin_cape_support(minecraft_dir: &Path, version_id: &str) -> bool {
     if validate_pack_name(version_id).is_err() {
         return false;
@@ -2120,9 +2135,9 @@ pub fn has_tl_skin_cape_support(minecraft_dir: &Path, version_id: &str) -> bool 
         .get("modpack")
         .and_then(|modpack| modpack.get("version"))
     else {
-        let metadata = read_json_file::<Value>(&version_dir.join(format!("{version_id}.json")));
+        let metadata = read_profile_version_metadata(minecraft_dir, version_id).ok();
         return crate::launcher::is_external_tlauncher_profile(minecraft_dir, version_id)
-            && metadata.is_ok_and(|version| {
+            && metadata.is_some_and(|version| {
                 matches!(
                     infer_local_pack_version(version_id, &version)
                         .loader
@@ -2161,7 +2176,7 @@ pub fn inspect_modpack_version(
 ) -> Result<ModpackVersionInfo, String> {
     validate_pack_name(version_id)?;
     let version_dir = minecraft_dir.join("versions").join(version_id);
-    let version = read_json_file::<Value>(&version_dir.join(format!("{version_id}.json")))?;
+    let version = read_profile_version_metadata(minecraft_dir, version_id)?;
     let additional = read_json_file::<Value>(&version_dir.join("TLauncherAdditional.json"))
         .unwrap_or_else(|_| json!({}));
     Ok(modpack_version_info(version_id, &version, &additional))
@@ -2557,12 +2572,7 @@ fn resolve_pack_spec(
     if let Ok(spec) = repair_spec_from_additional(version_id, additional) {
         return Ok(spec);
     }
-    let version = read_json_file::<Value>(
-        &minecraft_dir
-            .join("versions")
-            .join(version_id)
-            .join(format!("{version_id}.json")),
-    )?;
+    let version = read_profile_version_metadata(minecraft_dir, version_id)?;
     let info = modpack_version_info(version_id, &version, additional);
     if info.loader.eq_ignore_ascii_case("vanilla")
         || info.loader.eq_ignore_ascii_case("vanilla + optifine")

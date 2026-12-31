@@ -42,17 +42,16 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
         return Err(tf!("install.error.version_exists", name = new_id));
     }
 
-    let old_json = source.join(format!("{old_id}.json"));
-    let old_json_metadata = std::fs::symlink_metadata(&old_json)
-        .map_err(|error| tf!("file.error.read", path = old_json.display(), error = error))?;
-    if old_json_metadata.file_type().is_symlink() || !old_json_metadata.is_file() {
-        return Err(tf!(
-            "file.error.read",
-            path = old_json.display(),
-            error = "not a regular file"
-        ));
-    }
-    let old_jar = source.join(format!("{old_id}.jar"));
+    let profile_files = profile_version_files(minecraft_dir, old_id)
+        .ok_or_else(|| t("launch.error.version_id_mismatch").to_owned())?;
+    let metadata_id = profile_files.id;
+    let old_json = source.join(profile_files.metadata_path.file_name().unwrap_or_default());
+    let old_jar = source.join(
+        profile_files
+            .client_jar_path
+            .file_name()
+            .unwrap_or_default(),
+    );
     let old_json_bytes = std::fs::read(&old_json)
         .map_err(|error| tf!("file.error.read", path = old_json.display(), error = error))?;
     let mut version: Value = serde_json::from_slice(&old_json_bytes).map_err(|error| {
@@ -62,7 +61,7 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
             error = error
         )
     })?;
-    if version.get("id").and_then(Value::as_str) != Some(old_id) {
+    if version.get("id").and_then(Value::as_str) != Some(metadata_id.as_str()) {
         return Err(t("launch.error.version_id_mismatch").to_owned());
     }
     let jar_metadata = std::fs::symlink_metadata(&old_jar)
@@ -94,15 +93,27 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
     let mut additional_changed = false;
 
     version["id"] = Value::String(new_id.to_owned());
-    if version.get("jar").and_then(Value::as_str) == Some(old_id) {
+    if version
+        .get("jar")
+        .and_then(Value::as_str)
+        .is_some_and(|jar_id| jar_id == old_id || jar_id == metadata_id)
+    {
         version["jar"] = Value::String(new_id.to_owned());
     }
     if let Some(additional) = additional.as_mut() {
         if additional
+            .get("jar")
+            .and_then(Value::as_str)
+            .is_some_and(|jar_id| jar_id == old_id || jar_id == metadata_id)
+        {
+            additional["jar"] = Value::String(new_id.to_owned());
+            additional_changed = true;
+        }
+        if additional
             .get("modpack")
             .and_then(|modpack| modpack.get("name"))
             .and_then(Value::as_str)
-            == Some(old_id)
+            .is_some_and(|name| name == old_id || name == metadata_id)
         {
             additional["modpack"]["name"] = Value::String(new_id.to_owned());
             additional_changed = true;
@@ -132,8 +143,8 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
 
     let new_json = target.join(format!("{new_id}.json"));
     let new_jar = target.join(format!("{new_id}.jar"));
-    let old_json_in_target = target.join(format!("{old_id}.json"));
-    let old_jar_in_target = target.join(format!("{old_id}.jar"));
+    let old_json_in_target = target.join(old_json.file_name().unwrap_or_default());
+    let old_jar_in_target = target.join(old_jar.file_name().unwrap_or_default());
     let temporary_in_target = target.join(temporary_json.file_name().unwrap_or_default());
     let result = (|| {
         std::fs::rename(&old_jar_in_target, &new_jar).map_err(|error| {
@@ -176,6 +187,233 @@ pub fn rename_modpack(minecraft_dir: &Path, old_id: &str, new_id: &str) -> Resul
         let _ = std::fs::remove_file(&temporary_in_target);
         let _ = std::fs::rename(&target, &source);
         return Err(error);
+    }
+    Ok(())
+}
+
+pub fn copy_modpack(minecraft_dir: &Path, source_id: &str, new_id: &str) -> Result<(), String> {
+    validate_modpack_id(source_id)?;
+    validate_modpack_id(new_id)?;
+    if source_id == new_id {
+        return Err(tf!("install.error.version_exists", name = new_id));
+    }
+    let versions_dir = minecraft_dir
+        .join("versions")
+        .canonicalize()
+        .map_err(|error| tf!("launcher.error.open_versions", error = error))?;
+    let requested_source = versions_dir.join(source_id);
+    let source_metadata = std::fs::symlink_metadata(&requested_source)
+        .map_err(|error| tf!("launcher.error.pack_folder_missing", error = error))?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        return Err(t("launcher.error.pack_not_directory").to_owned());
+    }
+    let source = requested_source
+        .canonicalize()
+        .map_err(|error| tf!("launcher.error.verify_pack_path", error = error))?;
+    if source.parent() != Some(versions_dir.as_path()) {
+        return Err(t("launcher.error.pack_outside_versions").to_owned());
+    }
+    let target = versions_dir.join(new_id);
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => return Err(tf!("install.error.version_exists", name = new_id)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(tf!("launcher.error.verify_pack_path", error = error));
+        }
+    }
+    let profile_files = profile_version_files(minecraft_dir, source_id)
+        .ok_or_else(|| t("launch.error.version_id_mismatch").to_owned())?;
+    let metadata_filename = profile_files
+        .metadata_path
+        .file_name()
+        .ok_or_else(|| t("launch.error.version_id_mismatch").to_owned())?;
+    let jar_filename = profile_files
+        .client_jar_path
+        .file_name()
+        .ok_or_else(|| t("launch.error.version_id_mismatch").to_owned())?;
+    let source_metadata_id = profile_files.id;
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = versions_dir.join(format!(".prplauncher-copy-{}-{suffix}", std::process::id()));
+    std::fs::create_dir(&staging).map_err(|error| {
+        tf!(
+            "launcher.error.create_folder",
+            path = staging.display(),
+            error = error
+        )
+    })?;
+    let result = (|| {
+        copy_directory_contents(&source, &staging)?;
+        let staged_metadata = staging.join(metadata_filename);
+        let staged_jar = staging.join(jar_filename);
+        let new_metadata = staging.join(format!("{new_id}.json"));
+        let new_jar = staging.join(format!("{new_id}.jar"));
+        if (staged_metadata != new_metadata && new_metadata.exists())
+            || (staged_jar != new_jar && new_jar.exists())
+        {
+            return Err(tf!("install.error.version_exists", name = new_id));
+        }
+        let metadata_bytes = std::fs::read(&staged_metadata).map_err(|error| {
+            tf!(
+                "file.error.read",
+                path = staged_metadata.display(),
+                error = error
+            )
+        })?;
+        let mut version: Value = serde_json::from_slice(&metadata_bytes).map_err(|error| {
+            tf!(
+                "file.error.invalid_json",
+                path = staged_metadata.display(),
+                error = error
+            )
+        })?;
+        if version.get("id").and_then(Value::as_str) != Some(source_metadata_id.as_str()) {
+            return Err(t("launch.error.version_id_mismatch").to_owned());
+        }
+        version["id"] = Value::String(new_id.to_owned());
+        if version
+            .get("jar")
+            .and_then(Value::as_str)
+            .is_some_and(|jar_id| jar_id == source_id || jar_id == source_metadata_id)
+        {
+            version["jar"] = Value::String(new_id.to_owned());
+        }
+        let encoded = serde_json::to_vec_pretty(&version)
+            .map_err(|error| tf!("file.error.encode_json", error = error))?;
+        std::fs::write(&new_metadata, encoded).map_err(|error| {
+            tf!(
+                "file.error.write",
+                path = new_metadata.display(),
+                error = error
+            )
+        })?;
+        if staged_metadata != new_metadata {
+            std::fs::remove_file(&staged_metadata).map_err(|error| {
+                tf!(
+                    "file.error.write",
+                    path = staged_metadata.display(),
+                    error = error
+                )
+            })?;
+        }
+        if staged_jar != new_jar {
+            std::fs::rename(&staged_jar, &new_jar).map_err(|error| {
+                tf!(
+                    "file.error.finalize",
+                    path = new_jar.display(),
+                    error = error
+                )
+            })?;
+        }
+        let additional_path = staging.join("TLauncherAdditional.json");
+        if additional_path.is_file() {
+            let bytes = std::fs::read(&additional_path)
+                .map_err(|error| tf!("launcher.error.read_pack_settings", error = error))?;
+            let mut additional: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| tf!("launcher.error.invalid_pack_settings", error = error))?;
+            let mut additional_changed = false;
+            if additional
+                .get("jar")
+                .and_then(Value::as_str)
+                .is_some_and(|jar_id| jar_id == source_id || jar_id == source_metadata_id)
+            {
+                additional["jar"] = Value::String(new_id.to_owned());
+                additional_changed = true;
+            }
+            if additional.get("modpack").is_some_and(Value::is_object) {
+                additional["modpack"]["name"] = Value::String(new_id.to_owned());
+                additional_changed = true;
+            }
+            if additional_changed {
+                write_json_atomically(&additional_path, &additional)?;
+            }
+        }
+        let copied_summary: PackSummary =
+            serde_json::from_slice(&std::fs::read(&new_metadata).map_err(|error| {
+                tf!(
+                    "file.error.read",
+                    path = new_metadata.display(),
+                    error = error
+                )
+            })?)
+            .map_err(|error| {
+                tf!(
+                    "file.error.invalid_json",
+                    path = new_metadata.display(),
+                    error = error
+                )
+            })?;
+        if copied_summary.id != new_id
+            || !copied_summary.version_type.eq_ignore_ascii_case("modified")
+            || copied_summary.main_class.trim().is_empty()
+            || !new_jar.is_file()
+        {
+            return Err(t("launch.error.version_id_mismatch").to_owned());
+        }
+        std::fs::rename(&staging, &target)
+            .map_err(|error| tf!("install.error.finalize_pack_folder", error = error))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn copy_directory_contents(source: &Path, destination: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(source).map_err(|error| {
+        tf!(
+            "launcher.error.copy_pack_entry",
+            path = source.display(),
+            error = error
+        )
+    })? {
+        let entry = entry.map_err(|error| {
+            tf!(
+                "launcher.error.copy_pack_entry",
+                path = source.display(),
+                error = error
+            )
+        })?;
+        let source_path = entry.path();
+        let target_path = destination.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(&source_path).map_err(|error| {
+            tf!(
+                "launcher.error.copy_pack_entry",
+                path = source_path.display(),
+                error = error
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(tf!(
+                "launcher.error.copy_pack_symlink",
+                path = source_path.display()
+            ));
+        }
+        if metadata.is_dir() {
+            std::fs::create_dir(&target_path).map_err(|error| {
+                tf!(
+                    "launcher.error.copy_pack_entry",
+                    path = target_path.display(),
+                    error = error
+                )
+            })?;
+            copy_directory_contents(&source_path, &target_path)?;
+        } else if metadata.is_file() {
+            std::fs::copy(&source_path, &target_path).map_err(|error| {
+                tf!(
+                    "launcher.error.copy_pack_entry",
+                    path = source_path.display(),
+                    error = error
+                )
+            })?;
+        } else {
+            return Err(tf!(
+                "launcher.error.copy_pack_symlink",
+                path = source_path.display()
+            ));
+        }
     }
     Ok(())
 }

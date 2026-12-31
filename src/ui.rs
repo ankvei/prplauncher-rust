@@ -41,7 +41,6 @@ const PINK_LIGHT: Color32 = Color32::from_rgba_unmultiplied_const(224, 111, 151,
 const TEXT: Color32 = Color32::from_rgb(238, 246, 249);
 const MUTED: Color32 = Color32::from_rgb(174, 190, 204);
 const LIGHT: Color32 = Color32::from_rgba_unmultiplied_const(25, 29, 38, 218);
-const WINDOW_BG: Color32 = Color32::from_rgb(25, 29, 38);
 const PACK_LIST_TEXT: Color32 = Color32::from_rgb(190, 190, 190);
 const CONSOLE: Color32 = Color32::from_rgba_unmultiplied_const(9, 12, 18, 220);
 const RED: Color32 = Color32::from_rgb(255, 133, 145);
@@ -163,6 +162,14 @@ enum AppEvent {
         previous_id: String,
         result: Result<String, String>,
     },
+    PackCopyFinished {
+        source_id: String,
+        result: Result<String, String>,
+    },
+    PackModrinthUpdateLoaded {
+        version_id: String,
+        result: Result<Option<String>, String>,
+    },
     PackLoaderVersionsLoaded {
         version_id: String,
         result: Result<Vec<LoaderVersion>, String>,
@@ -240,6 +247,45 @@ fn show_centered_viewport(ctx: &egui::Context, viewport_id: egui::ViewportId, in
     restore_viewport(ctx, viewport_id);
 }
 
+fn suggested_pack_copy_name(source: &str) -> String {
+    let suffix = t("pack.copy.name_suffix");
+    let max_prefix_bytes = 48usize.saturating_sub(suffix.len());
+    let mut prefix = String::new();
+    for character in source.trim().chars() {
+        if prefix.len() + character.len_utf8() > max_prefix_bytes {
+            break;
+        }
+        prefix.push(character);
+    }
+    format!("{}{suffix}", prefix.trim_end())
+}
+
+fn draw_modal_backdrop(ctx: &egui::Context, active: bool) {
+    let opacity = ctx.animate_bool_with_time(
+        egui::Id::unique("prplauncher-modal-backdrop-opacity"),
+        active,
+        0.22,
+    );
+    if opacity <= 0.001 {
+        return;
+    }
+    let rect = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("prplauncher-modal-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .interactable(true)
+        .sense(egui::Sense::click_and_drag())
+        .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            ui.set_max_size(rect.size());
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                Color32::from_black_alpha((opacity * 132.0).round() as u8),
+            );
+        });
+}
+
 fn loader_versions_result_matches(
     current_key: Option<(u64, u64)>,
     result_loader_id: u64,
@@ -284,7 +330,7 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
             .with_icon(load_app_icon())
             .with_transparent(true)
             .with_inner_size([980.0, 700.0])
-            .with_min_inner_size([700.0, 540.0]),
+            .with_min_inner_size([900.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -297,6 +343,15 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
             Ok(Box::new(LauncherApp::new(cc, settings)))
         }),
     )
+}
+
+#[derive(Clone, Debug)]
+struct InstalledModrinthInfo {
+    project_id: String,
+    slug: String,
+    title: String,
+    version_label: String,
+    source_version_id: String,
 }
 
 #[derive(Clone)]
@@ -313,6 +368,9 @@ struct PackSettingsDraft {
     loader_versions_error: Option<String>,
     error: Option<String>,
     is_modpack: bool,
+    modrinth: Option<InstalledModrinthInfo>,
+    modrinth_update_loading: bool,
+    modrinth_update: Option<Option<String>>,
     launch: PackLaunchSettings,
 }
 
@@ -498,6 +556,11 @@ struct LauncherApp {
     pack_settings_open: bool,
     pack_settings_draft: Option<PackSettingsDraft>,
     pack_settings_busy: bool,
+    pack_copy_open: bool,
+    pack_copy_source: Option<String>,
+    pack_copy_name: String,
+    pack_copy_busy: bool,
+    pack_copy_error: Option<String>,
     directory_edit: String,
     create_windows: HashMap<u64, CreateWindowState>,
     active_create_window: Option<u64>,
@@ -656,6 +719,11 @@ impl LauncherApp {
             pack_settings_open: false,
             pack_settings_draft: None,
             pack_settings_busy: false,
+            pack_copy_open: false,
+            pack_copy_source: None,
+            pack_copy_name: String::new(),
+            pack_copy_busy: false,
+            pack_copy_error: None,
             create_windows: HashMap::new(),
             active_create_window: None,
             next_create_window_id: 1,
@@ -1003,6 +1071,7 @@ impl LauncherApp {
             || self.install_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
         {
             let error = t("status.cannot_edit_pack_busy").to_owned();
             self.status = Some((error.clone(), true));
@@ -1018,6 +1087,37 @@ impl LauncherApp {
             == launcher::ProfileKind::Modpack;
         let mut launch =
             launcher::load_pack_launch_settings(&self.settings.minecraft_dir, &version_id);
+        let modrinth = std::fs::read(
+            self.settings
+                .minecraft_dir
+                .join("versions")
+                .join(&version_id)
+                .join(".prplauncher")
+                .join("modrinth.json"),
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| {
+            Some(InstalledModrinthInfo {
+                project_id: value
+                    .get("project_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                slug: value
+                    .get("slug")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                title: value.get("title")?.as_str()?.to_owned(),
+                version_label: value.get("version_label")?.as_str()?.to_owned(),
+                source_version_id: value
+                    .get("source_version_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        });
         let uses_common_settings =
             launch.use_launcher_memory && launch.use_launcher_java && launch.use_launcher_arguments;
         if !uses_common_settings {
@@ -1046,10 +1146,59 @@ impl LauncherApp {
             update_loader: false,
             loader_versions_error: None,
             error: None,
+            modrinth,
+            modrinth_update_loading: false,
+            modrinth_update: None,
             launch,
             version_id,
         });
         self.pack_settings_open = true;
+    }
+
+    fn open_pack_copy_dialog(&mut self, source_id: String) {
+        if self.launch_in_progress || self.repair_busy || self.pack_copy_busy {
+            return;
+        }
+        self.pack_copy_name = suggested_pack_copy_name(&source_id);
+        self.pack_copy_source = Some(source_id);
+        self.pack_copy_error = None;
+        self.pack_copy_open = true;
+        self.pack_settings_open = false;
+        self.pack_settings_draft = None;
+    }
+
+    fn start_pack_copy(&mut self, ctx: &egui::Context) {
+        if self.pack_copy_busy || self.launch_in_progress || self.repair_busy {
+            return;
+        }
+        let Some(source_id) = self.pack_copy_source.clone() else {
+            return;
+        };
+        let new_id = self.pack_copy_name.trim().to_owned();
+        if let Err(error) = versions::validate_pack_name(&new_id) {
+            self.pack_copy_error = Some(error.clone());
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+            return;
+        }
+        if new_id == source_id {
+            let error = t("launcher.error.invalid_pack_name").to_owned();
+            self.pack_copy_error = Some(error.clone());
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+            return;
+        }
+        self.pack_copy_busy = true;
+        self.pack_copy_error = None;
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result =
+                launcher::copy_modpack(&minecraft_dir, &source_id, &new_id).map(|()| new_id);
+            let _ = sender.send(AppEvent::PackCopyFinished { source_id, result });
+            ctx.request_repaint();
+        });
     }
 
     fn check_pack_loader_versions(&mut self, ctx: &egui::Context) {
@@ -1197,6 +1346,7 @@ impl LauncherApp {
             || self.install_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
         {
             return;
         }
@@ -1285,6 +1435,7 @@ impl LauncherApp {
             || self.install_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
         {
             return;
         }
@@ -1540,6 +1691,7 @@ impl LauncherApp {
             || self.repair_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
         {
             return;
         }
@@ -1655,6 +1807,7 @@ impl LauncherApp {
             || self.repair_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
         {
             return;
         }
@@ -2035,6 +2188,63 @@ impl LauncherApp {
                             self.status = Some((error.clone(), true));
                             self.push_console(error, true);
                         }
+                    }
+                }
+                AppEvent::PackCopyFinished { source_id, result } => {
+                    if self.pack_copy_source.as_deref() != Some(source_id.as_str()) {
+                        continue;
+                    }
+                    self.pack_copy_busy = false;
+                    match result {
+                        Ok(new_id) => {
+                            self.packs = launcher::discover_modpacks(&self.settings.minecraft_dir);
+                            self.pack_copy_open = false;
+                            self.pack_copy_source = None;
+                            self.pack_copy_error = None;
+                            if self.packs.iter().any(|pack| pack.id == new_id) {
+                                self.settings.selected_modpack = new_id.clone();
+                            }
+                            match launcher::save_settings(&self.settings) {
+                                Ok(()) => {
+                                    let message = tf!("pack.copy.completed", name = new_id);
+                                    self.status = Some((message.clone(), false));
+                                    self.push_console(message, false);
+                                }
+                                Err(error) => {
+                                    self.status = Some((error.clone(), true));
+                                    self.push_console(error, true);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.pack_copy_error = Some(error.clone());
+                            self.status = Some((error.clone(), true));
+                            self.push_console(error, true);
+                        }
+                    }
+                }
+                AppEvent::PackModrinthUpdateLoaded { version_id, result } => {
+                    let mut error_to_log = None;
+                    if let Some(draft) = self
+                        .pack_settings_draft
+                        .as_mut()
+                        .filter(|draft| draft.version_id == version_id)
+                    {
+                        draft.modrinth_update_loading = false;
+                        match result {
+                            Ok(update) => {
+                                draft.modrinth_update = Some(update);
+                                draft.error = None;
+                            }
+                            Err(error) => {
+                                draft.error = Some(error.clone());
+                                error_to_log = Some(error);
+                            }
+                        }
+                    }
+                    if let Some(error) = error_to_log {
+                        self.status = Some((error.clone(), true));
+                        self.push_console(error, true);
                     }
                 }
                 AppEvent::PackLoaderVersionsLoaded { version_id, result } => {
@@ -2462,6 +2672,9 @@ impl LauncherApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .order(egui::Order::Foreground)
+            .fade_in(true)
+            .fade_out(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(430.0)
             .show(ctx, |ui| {
@@ -2538,6 +2751,9 @@ impl LauncherApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
+            .fade_in(true)
+            .fade_out(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(420.0, 130.0))
             .show(ctx, |ui| {
@@ -2563,6 +2779,9 @@ impl LauncherApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
+            .fade_in(true)
+            .fade_out(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(370.0, 260.0))
             .show(ctx, |ui| {
@@ -2684,21 +2903,36 @@ impl LauncherApp {
         let mut nickname_commit = false;
         let mut ely_clicked = false;
         let mut microsoft_clicked = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.vertical(|ui| {
+        const NICKNAME_CONTROLS_WIDTH: f32 = 341.0;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_sized(
+                    [NICKNAME_CONTROLS_WIDTH, 14.0],
+                    egui::Label::new(
+                        RichText::new(t("main.nickname"))
+                            .size(10.0)
+                            .strong()
+                            .color(MUTED),
+                    ),
+                );
                 ui.label(
-                    RichText::new(t("main.nickname"))
+                    RichText::new(t("main.pack"))
                         .size(10.0)
                         .strong()
                         .color(MUTED),
                 );
-                ui.horizontal(|ui| {
-                    ui.scope(|ui| {
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(NICKNAME_CONTROLS_WIDTH, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                         ui.spacing_mut().button_padding.y = 4.0;
                         ui.spacing_mut().interact_size.y = 36.0;
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let width = ui.available_width().min(205.0);
+                        let width = 205.0;
                         if let Some(account) = &active_ely {
                             let mut display = account.username.clone();
                             ui.add_sized(
@@ -2740,24 +2974,7 @@ impl LauncherApp {
                         if draw_ely_button(ui, &ely_tooltip, &self.icons.ely) {
                             ely_clicked = true;
                         }
-                    });
-                });
-            });
-            if nickname_commit {
-                self.commit_nickname(true);
-            }
-            if microsoft_clicked {
-                self.microsoft_sign_in_notice_open = true;
-            }
-            if ely_clicked {
-                self.open_ely_window(ctx);
-            }
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(t("main.pack"))
-                        .size(10.0)
-                        .strong()
-                        .color(MUTED),
+                    },
                 );
                 let mut selected_pack = self.settings.selected_modpack.clone();
                 let settings_requested = draw_pack_combo(
@@ -2774,44 +2991,37 @@ impl LauncherApp {
                 if let Some(version_id) = settings_requested {
                     self.open_pack_settings(version_id);
                 }
-            });
-            let create_clicked = ui
-                .vertical(|ui| {
-                    ui.add_space(18.0);
-                    draw_create_button(ui)
-                })
-                .inner;
-            if create_clicked
-                && !self.launch_in_progress
-                && !self.repair_busy
-                && !self.pack_delete_busy
-                && !self.pack_settings_busy
-            {
-                self.open_create_window(ctx);
-            }
-            let launch_button_label = if self.launch_in_progress {
-                if self.game_started {
-                    t("main.finish_game")
-                } else {
-                    t("main.cancel_launch")
+                if draw_create_button(ui)
+                    && !self.launch_in_progress
+                    && !self.repair_busy
+                    && !self.pack_delete_busy
+                    && !self.pack_settings_busy
+                    && !self.pack_copy_busy
+                {
+                    self.open_create_window(ctx);
                 }
-            } else {
-                t("main.launch")
-            };
-            let launch_button_color = if self.launch_in_progress {
-                Color32::from_rgb(125, 25, 35)
-            } else {
-                Color32::from_rgb(30, 123, 148)
-            };
-            let launch_clicked = ui
-                .vertical(|ui| {
-                    ui.add_space(18.0);
-                    ui.add_enabled(
+                let launch_button_label = if self.launch_in_progress {
+                    if self.game_started {
+                        t("main.finish_game")
+                    } else {
+                        t("main.cancel_launch")
+                    }
+                } else {
+                    t("main.launch")
+                };
+                let launch_button_color = if self.launch_in_progress {
+                    Color32::from_rgb(125, 25, 35)
+                } else {
+                    Color32::from_rgb(30, 123, 148)
+                };
+                if ui
+                    .add_enabled(
                         self.launch_in_progress
                             || (!self.repair_busy
                                 && !self.install_busy
                                 && !self.pack_delete_busy
-                                && !self.pack_settings_busy),
+                                && !self.pack_settings_busy
+                                && !self.pack_copy_busy),
                         egui::Button::new(
                             RichText::new(launch_button_label)
                                 .size(15.0)
@@ -2822,16 +3032,24 @@ impl LauncherApp {
                         .fill(launch_button_color),
                     )
                     .clicked()
-                })
-                .inner;
-            if launch_clicked {
-                if self.launch_in_progress {
-                    self.cancel_launch();
-                } else {
-                    self.start_game(ctx);
+                {
+                    if self.launch_in_progress {
+                        self.cancel_launch();
+                    } else {
+                        self.start_game(ctx);
+                    }
                 }
-            }
+            });
         });
+        if nickname_commit {
+            self.commit_nickname(true);
+        }
+        if microsoft_clicked {
+            self.microsoft_sign_in_notice_open = true;
+        }
+        if ely_clicked {
+            self.open_ely_window(ctx);
+        }
     }
 
     fn draw_repair_confirmation(&mut self, ctx: &egui::Context) {
@@ -2851,6 +3069,9 @@ impl LauncherApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
+            .fade_in(true)
+            .fade_out(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(510.0)
             .show(ctx, |ui| {
@@ -2914,6 +3135,9 @@ impl LauncherApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
+            .fade_in(true)
+            .fade_out(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .default_width(390.0)
             .show(ctx, |ui| {
@@ -3074,11 +3298,20 @@ impl eframe::App for LauncherApp {
                     self.draw_console(ui);
                 });
             });
+        let modal_active = self.about_open
+            || self.microsoft_sign_in_notice_open
+            || self.launch_diagnostic.is_some()
+            || self.pack_settings_open
+            || self.pack_copy_open
+            || self.repair_pending.is_some()
+            || self.delete_pack_pending.is_some();
+        draw_modal_backdrop(&ctx, modal_active);
         self.draw_settings(&ctx);
         self.draw_about(&ctx);
         self.draw_microsoft_sign_in_notice(&ctx);
         self.draw_launch_diagnostic(&ctx);
         self.draw_pack_settings(&ctx);
+        self.draw_pack_copy_dialog(&ctx);
         self.draw_create(&ctx);
         self.draw_repair_confirmation(&ctx);
         self.draw_delete_confirmation(&ctx);
@@ -3088,6 +3321,7 @@ impl eframe::App for LauncherApp {
             || self.repair_busy
             || self.pack_delete_busy
             || self.pack_settings_busy
+            || self.pack_copy_busy
             || self.catalog_loading
             || self.loader_versions_loading
             || self.install_busy

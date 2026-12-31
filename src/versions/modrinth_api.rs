@@ -135,6 +135,8 @@ pub struct ModrinthVersion {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub version_number: String,
@@ -334,6 +336,14 @@ pub fn get_modrinth_project(id_or_slug: &str) -> Result<ModrinthProject, String>
     let url = format!(
         "{MODRINTH_API_BASE}/project/{}",
         encode_path_segment(id_or_slug.trim())
+    );
+    api_get_json(&url)
+}
+
+pub fn get_modrinth_version(version_id: &str) -> Result<ModrinthVersion, String> {
+    let url = format!(
+        "{MODRINTH_API_BASE}/version/{}",
+        encode_path_segment(version_id.trim())
     );
     api_get_json(&url)
 }

@@ -166,8 +166,16 @@ fn build_plan_with_offline_skin(
     let version_dir = minecraft_dir
         .join("versions")
         .join(&settings.selected_modpack);
-    let version_file = version_dir.join(format!("{}.json", settings.selected_modpack));
-    let version: Version =
+    let profile_files = profile_version_files(minecraft_dir, &settings.selected_modpack)
+        .ok_or_else(|| {
+            tf!(
+                "launch.error.read_version",
+                version = settings.selected_modpack,
+                error = "no valid modified version JSON and matching client JAR were found in the profile folder"
+            )
+        })?;
+    let version_file = profile_files.metadata_path;
+    let mut version: Version =
         serde_json::from_slice(&std::fs::read(&version_file).map_err(|error| {
             tf!(
                 "launch.error.read_version",
@@ -176,7 +184,7 @@ fn build_plan_with_offline_skin(
             )
         })?)
         .map_err(|error| tf!("launch.error.invalid_version_json", error = error))?;
-    if version.id != settings.selected_modpack {
+    if version.id != profile_files.id {
         return Err(t("launch.error.version_id_mismatch").to_owned());
     }
     let main_class = resolved_main_class(&version.main_class, &version.libraries);
@@ -232,6 +240,7 @@ fn build_plan_with_offline_skin(
         || tlauncher_has_neoforge_client_artifacts(&version_dir);
     let classpath =
         build_profile_classpath(minecraft_dir, &version_dir, &version, has_neoforge_runtime)?;
+    version.id = settings.selected_modpack.clone();
     let mut classpath = classpath
         .iter()
         .map(|path| path_without_windows_extended_prefix(path))

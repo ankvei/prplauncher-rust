@@ -39,7 +39,7 @@ impl LauncherApp {
                 let close_requested = ui.input(|i| i.viewport().close_requested());
                 let mut actions = ElyWindowActions::default();
                 egui::Frame::new()
-                    .fill(LIGHT)
+                    .fill(WINDOW_BG)
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
@@ -478,7 +478,7 @@ impl LauncherApp {
             let mut browse_curseforge_directory = false;
             let mut reset_curseforge_directory = false;
             egui::Frame::new()
-                .fill(LIGHT)
+                .fill(WINDOW_BG)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -772,7 +772,7 @@ impl LauncherApp {
         let modal = egui::Modal::new(egui::Id::unique("prplauncher-pack-settings-modal"))
             .frame(
                 egui::Frame::new()
-                    .fill(LIGHT)
+                    .fill(WINDOW_BG)
                     .stroke(Stroke::new(1.0, Color32::from_rgb(47, 76, 91)))
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(14)),
@@ -1107,9 +1107,11 @@ impl LauncherApp {
     }
 
     fn draw_create_window(&mut self, window_id: u64, ctx: &egui::Context) -> bool {
-        let detected_import_profile = self.mrpack_preview.as_ref().is_some_and(|preview| {
-            preview.format != versions::ImportFormat::GenericZip || !preview.profiles.is_empty()
-        });
+        let is_modrinth = self.modrinth_source.is_some();
+        let detected_import_profile = is_modrinth
+            || self.mrpack_preview.as_ref().is_some_and(|preview| {
+                preview.format != versions::ImportFormat::GenericZip || !preview.profiles.is_empty()
+            });
         if !detected_import_profile {
             self.request_loader_versions();
         }
@@ -1127,6 +1129,7 @@ impl LauncherApp {
             create,
             choose_mrpack,
             install_mrpack,
+            install_modrinth,
             cancel_import,
             cancel_install,
             close,
@@ -1142,6 +1145,7 @@ impl LauncherApp {
             let mut create = false;
             let mut choose_mrpack = false;
             let mut install_mrpack = false;
+            let mut install_modrinth = false;
             let mut cancel_import = false;
             let mut cancel_install = false;
             let mut open_settings = false;
@@ -1150,7 +1154,7 @@ impl LauncherApp {
             let mut reset_java = false;
             let mut choose_manual_file = false;
             egui::Frame::new()
-                .fill(LIGHT)
+                .fill(WINDOW_BG)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -1315,22 +1319,26 @@ impl LauncherApp {
                                 }
                             }
                             ui.add_space(4.0);
-                            if ui
-                                .add_enabled(
-                                    !self.install_busy,
-                                    egui::Button::new(t("import.choose_button")),
-                                )
-                                .clicked()
+                            if !is_modrinth {
+                                if ui
+                                    .add_enabled(
+                                        !self.install_busy,
+                                        egui::Button::new(t("import.choose_button")),
+                                    )
+                                    .clicked()
+                                {
+                                    choose_mrpack = true;
+                                }
+                                if self.mrpack_preview_loading {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(t("import.reading_archive"));
+                                    });
+                                }
+                            }
+                            if let Some(preview) =
+                                self.mrpack_preview.as_mut().filter(|_| !is_modrinth)
                             {
-                                choose_mrpack = true;
-                            }
-                            if self.mrpack_preview_loading {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(t("import.reading_archive"));
-                                });
-                            }
-                            if let Some(preview) = self.mrpack_preview.as_mut() {
                                 let format_label = match preview.format {
                                     versions::ImportFormat::Modrinth => t("import.format.modrinth"),
                                     versions::ImportFormat::MultiMc => t("import.format.multimc"),
@@ -1508,8 +1516,82 @@ impl LauncherApp {
                                     }
                                 });
                             }
-                            if let Some(error) = &self.mrpack_preview_error {
-                                ui.colored_label(Color32::DARK_RED, error);
+                            if !is_modrinth {
+                                if let Some(error) = &self.mrpack_preview_error {
+                                    ui.colored_label(Color32::DARK_RED, error);
+                                }
+                            }
+                            if is_modrinth {
+                                let source = self.modrinth_source.clone();
+                                if let Some(source) = source {
+                                    ui.separator();
+                                    ui.label(RichText::new(t("modrinth.install_heading")).strong());
+                                    ui.label(tf!(
+                                        "modrinth.install_source",
+                                        name = source.project_title
+                                    ));
+                                    ui.label(tf!(
+                                        "modrinth.install_version",
+                                        version = source.version_label
+                                    ));
+                                    if !source.game_versions.is_empty() {
+                                        ui.label(tf!(
+                                            "modrinth.install_game",
+                                            versions = source.game_versions.join(", ")
+                                        ));
+                                    }
+                                    if !source.loaders.is_empty() {
+                                        ui.label(tf!(
+                                            "modrinth.install_loader",
+                                            loaders = source.loaders.join(", ")
+                                        ));
+                                    }
+                                    ui.label(tf!(
+                                        "modrinth.install_file",
+                                        file = source.file.filename,
+                                        size = format_bytes(source.file.size)
+                                    ));
+                                    let name_is_valid =
+                                        versions::validate_pack_name(self.create_name.trim())
+                                            .is_ok();
+                                    let target_exists = name_is_valid
+                                        && self
+                                            .settings
+                                            .minecraft_dir
+                                            .join("versions")
+                                            .join(self.create_name.trim())
+                                            .exists();
+                                    if target_exists {
+                                        ui.colored_label(
+                                            Color32::DARK_RED,
+                                            tf!(
+                                                "install.error.version_exists",
+                                                name = self.create_name.trim()
+                                            ),
+                                        );
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if self.install_busy {
+                                            if ui.button(t("install.cancel_current")).clicked() {
+                                                cancel_install = true;
+                                            }
+                                        } else {
+                                            if ui
+                                                .add_enabled(
+                                                    name_is_valid && !target_exists,
+                                                    egui::Button::new(t("import.install_button"))
+                                                        .fill(PINK),
+                                                )
+                                                .clicked()
+                                            {
+                                                install_modrinth = true;
+                                            }
+                                            if ui.button(t("import.cancel_import")).clicked() {
+                                                cancel_import = true;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             ui.separator();
                             ui.heading(t("pack.settings.launch_configuration"));
@@ -1636,7 +1718,7 @@ impl LauncherApp {
                                 ui.colored_label(Color32::DARK_RED, error);
                             }
                             ui.separator();
-                            if self.mrpack_preview.is_none() {
+                            if self.mrpack_preview.is_none() && !is_modrinth {
                                 ui.horizontal(|ui| {
                                     if self.install_busy {
                                         if ui.button(t("install.cancel_current")).clicked() {
@@ -1670,6 +1752,7 @@ impl LauncherApp {
                 create,
                 choose_mrpack,
                 install_mrpack,
+                install_modrinth,
                 cancel_import,
                 cancel_install,
                 close,
@@ -1746,6 +1829,8 @@ impl LauncherApp {
         }
         if install_mrpack {
             self.start_mrpack_install(window_id, ctx);
+        } else if install_modrinth {
+            self.start_modrinth_install(window_id, ctx);
         } else if create {
             self.start_install(window_id, ctx);
         }

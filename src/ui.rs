@@ -29,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod components;
+mod modrinth;
 mod windows;
 use components::*;
 
@@ -40,6 +41,7 @@ const PINK_LIGHT: Color32 = Color32::from_rgba_unmultiplied_const(224, 111, 151,
 const TEXT: Color32 = Color32::from_rgb(238, 246, 249);
 const MUTED: Color32 = Color32::from_rgb(174, 190, 204);
 const LIGHT: Color32 = Color32::from_rgba_unmultiplied_const(25, 29, 38, 218);
+const WINDOW_BG: Color32 = Color32::from_rgb(25, 29, 38);
 const PACK_LIST_TEXT: Color32 = Color32::from_rgb(190, 190, 190);
 const CONSOLE: Color32 = Color32::from_rgba_unmultiplied_const(9, 12, 18, 220);
 const RED: Color32 = Color32::from_rgb(255, 133, 145);
@@ -51,6 +53,64 @@ const MAX_CREATE_WINDOWS: usize = 5;
 struct ConsoleLine {
     text: String,
     is_error: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchDiagnosticKind {
+    TlauncherBytecode,
+    ElySkinOverlap,
+    JavaVersion,
+    OutOfMemory,
+    ModCompatibility,
+}
+
+impl LaunchDiagnosticKind {
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::TlauncherBytecode => "launch.diagnostic.tlauncher_bytecode.title",
+            Self::ElySkinOverlap => "launch.diagnostic.ely_skin_overlap.title",
+            Self::JavaVersion => "launch.diagnostic.java_version.title",
+            Self::OutOfMemory => "launch.diagnostic.out_of_memory.title",
+            Self::ModCompatibility => "launch.diagnostic.mod_compatibility.title",
+        }
+    }
+
+    fn body_key(self) -> &'static str {
+        match self {
+            Self::TlauncherBytecode => "launch.diagnostic.tlauncher_bytecode.body",
+            Self::ElySkinOverlap => "launch.diagnostic.ely_skin_overlap.body",
+            Self::JavaVersion => "launch.diagnostic.java_version.body",
+            Self::OutOfMemory => "launch.diagnostic.out_of_memory.body",
+            Self::ModCompatibility => "launch.diagnostic.mod_compatibility.body",
+        }
+    }
+}
+
+fn detect_launch_diagnostic(lines: &VecDeque<String>) -> Option<LaunchDiagnosticKind> {
+    let log = lines
+        .iter()
+        .map(|line| line.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if log.contains("java.lang.outofmemoryerror") {
+        Some(LaunchDiagnosticKind::OutOfMemory)
+    } else if log.contains("unsupportedclassversionerror") {
+        Some(LaunchDiagnosticKind::JavaVersion)
+    } else if log.contains("unsupported class file major version 65")
+        && (log.contains("org.tlauncher.injection")
+            || log.contains("org.tlauncher.tweaker")
+            || log.contains("tlskincape"))
+    {
+        Some(LaunchDiagnosticKind::TlauncherBytecode)
+    } else if log.contains("mixinapplyerror")
+        || log.contains("mixin apply failed")
+        || log.contains("modloadingexception")
+        || log.contains("failed to load mod")
+    {
+        Some(LaunchDiagnosticKind::ModCompatibility)
+    } else {
+        None
+    }
 }
 
 enum AppEvent {
@@ -116,6 +176,26 @@ enum AppEvent {
         account_id: String,
         result: Result<Option<Vec<u8>>, String>,
     },
+    ModrinthTagsLoaded(Result<versions::ModrinthTags, String>),
+    ModrinthSearchLoaded {
+        generation: u64,
+        append: bool,
+        result: Result<versions::ModrinthSearchPage, String>,
+    },
+    ModrinthProjectLoaded {
+        project_id: String,
+        generation: u64,
+        result: Result<versions::ModrinthProject, String>,
+    },
+    ModrinthVersionsLoaded {
+        project_id: String,
+        generation: u64,
+        result: Result<Vec<versions::ModrinthVersion>, String>,
+    },
+    ModrinthIconLoaded {
+        url: String,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 fn load_app_icon() -> egui::IconData {
@@ -141,10 +221,23 @@ fn ely_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("prplauncher-ely")
 }
 
+fn modrinth_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("prplauncher-modrinth")
+}
+
 fn restore_viewport(ctx: &egui::Context, viewport_id: egui::ViewportId) {
     ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+}
+
+fn show_centered_viewport(ctx: &egui::Context, viewport_id: egui::ViewportId, inner_size: Vec2) {
+    if let Some(parent_rect) = ctx.input(|input| input.viewport().outer_rect) {
+        let outer_size = inner_size + Vec2::new(16.0, 40.0);
+        let position = parent_rect.center() - outer_size * 0.5;
+        ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::OuterPosition(position));
+    }
+    restore_viewport(ctx, viewport_id);
 }
 
 fn loader_versions_result_matches(
@@ -175,8 +268,11 @@ struct IconTextures {
     folder: egui::TextureHandle,
     reload: egui::TextureHandle,
     settings: egui::TextureHandle,
+    modrinth: egui::TextureHandle,
+    modrinth_hover: egui::TextureHandle,
     modpack: egui::TextureHandle,
     tlskincape: egui::TextureHandle,
+    microsoft: egui::TextureHandle,
     ely: egui::TextureHandle,
     info: egui::TextureHandle,
 }
@@ -237,6 +333,7 @@ struct CreateFormState {
     import_preview: Option<versions::ImportPreview>,
     import_preview_loading: bool,
     import_preview_error: Option<String>,
+    modrinth_source: Option<versions::ModrinthInstallSource>,
 }
 
 impl Default for CreateFormState {
@@ -257,6 +354,87 @@ impl Default for CreateFormState {
             import_preview: None,
             import_preview_loading: false,
             import_preview_error: None,
+            modrinth_source: None,
+        }
+    }
+}
+
+struct ModrinthWindowState {
+    search_query: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+    category: Option<String>,
+    sort: versions::ModrinthSort,
+    tags_loading: bool,
+    tags_loaded: bool,
+    tags_error: Option<String>,
+    game_versions: Vec<String>,
+    categories: Vec<String>,
+    search_results: Vec<versions::ModrinthSearchHit>,
+    total_hits: usize,
+    search_loading: bool,
+    search_append_loading: bool,
+    search_error: Option<String>,
+    search_generation: u64,
+    selected_project_id: Option<String>,
+    selected_hit: Option<versions::ModrinthSearchHit>,
+    project: Option<versions::ModrinthProject>,
+    project_body: Option<modrinth::ProjectBody>,
+    body_expanded: bool,
+    project_loading: bool,
+    project_error: Option<String>,
+    project_generation: u64,
+    versions: Vec<versions::ModrinthVersion>,
+    version_cards: Vec<modrinth::VersionCard>,
+    visible_version_count: usize,
+    versions_loading: bool,
+    versions_error: Option<String>,
+    versions_generation: u64,
+    selected_version_id: Option<String>,
+    action_error: Option<String>,
+    icon_textures: HashMap<String, egui::TextureHandle>,
+    icon_loading: HashSet<String>,
+    icon_errors: HashSet<String>,
+}
+
+impl Default for ModrinthWindowState {
+    fn default() -> Self {
+        Self {
+            search_query: String::new(),
+            game_version: None,
+            loader: None,
+            category: None,
+            sort: versions::ModrinthSort::Relevance,
+            tags_loading: false,
+            tags_loaded: false,
+            tags_error: None,
+            game_versions: Vec::new(),
+            categories: Vec::new(),
+            search_results: Vec::new(),
+            total_hits: 0,
+            search_loading: false,
+            search_append_loading: false,
+            search_error: None,
+            search_generation: 0,
+            selected_project_id: None,
+            selected_hit: None,
+            project: None,
+            project_body: None,
+            body_expanded: false,
+            project_loading: false,
+            project_error: None,
+            project_generation: 0,
+            versions: Vec::new(),
+            version_cards: Vec::new(),
+            visible_version_count: 0,
+            versions_loading: false,
+            versions_error: None,
+            versions_generation: 0,
+            selected_version_id: None,
+            action_error: None,
+            icon_textures: HashMap::new(),
+            icon_loading: HashSet::new(),
+            icon_errors: HashSet::new(),
         }
     }
 }
@@ -303,6 +481,8 @@ struct LauncherApp {
     game_started: bool,
     launch_cancellation: Option<versions::InstallCancellation>,
     launch_clock: Option<Instant>,
+    launch_log_tail: VecDeque<String>,
+    launch_diagnostic: Option<LaunchDiagnosticKind>,
     minecraft_boot_marker_seen: bool,
     first_window_seen: bool,
     loading_screen_marker_seen: bool,
@@ -312,6 +492,7 @@ struct LauncherApp {
     clipboard_notice: Option<(String, Instant)>,
     settings_open: bool,
     about_open: bool,
+    microsoft_sign_in_notice_open: bool,
     settings_draft: Option<LauncherSettings>,
     settings_error: Option<String>,
     pack_settings_open: bool,
@@ -339,6 +520,10 @@ struct LauncherApp {
     mrpack_preview: Option<versions::ImportPreview>,
     mrpack_preview_loading: bool,
     mrpack_preview_error: Option<String>,
+    modrinth_source: Option<versions::ModrinthInstallSource>,
+    modrinth_window_open: bool,
+    modrinth_fonts_loaded: bool,
+    modrinth: ModrinthWindowState,
     install_busy: bool,
     install_progress: Option<InstallProgress>,
     install_cancellation: Option<versions::InstallCancellation>,
@@ -403,6 +588,8 @@ impl LauncherApp {
             .cloned()
             .or_else(|| ely_load_error.clone());
         let (sender, receiver) = mpsc::channel();
+        let (modrinth_icon, modrinth_hover_icon) =
+            load_modrinth_icon_variants(&cc.egui_ctx, include_bytes!("icons/modrinth.png"));
         let mut app = Self {
             directory_edit: settings.minecraft_dir.display().to_string(),
             settings,
@@ -426,6 +613,8 @@ impl LauncherApp {
                     "settings",
                     include_bytes!("icons/settings.png"),
                 ),
+                modrinth: modrinth_icon,
+                modrinth_hover: modrinth_hover_icon,
                 modpack: load_tinted_icon(
                     &cc.egui_ctx,
                     "modpack",
@@ -437,7 +626,12 @@ impl LauncherApp {
                     include_bytes!("icons/tlskincape.png"),
                 ),
                 ely: load_icon(&cc.egui_ctx, "ely", include_bytes!("icons/ely.png")),
-                info: load_icon(&cc.egui_ctx, "info", include_bytes!("icons/info.png")),
+                microsoft: load_icon(
+                    &cc.egui_ctx,
+                    "microsoft-logo",
+                    include_bytes!("icons/mslogo.png"),
+                ),
+                info: load_tinted_icon(&cc.egui_ctx, "info", include_bytes!("icons/info.png")),
             },
             sender,
             receiver,
@@ -445,6 +639,8 @@ impl LauncherApp {
             game_started: false,
             launch_cancellation: None,
             launch_clock: None,
+            launch_log_tail: VecDeque::new(),
+            launch_diagnostic: None,
             minecraft_boot_marker_seen: false,
             first_window_seen: false,
             loading_screen_marker_seen: false,
@@ -454,6 +650,7 @@ impl LauncherApp {
             clipboard_notice: None,
             settings_open: false,
             about_open: false,
+            microsoft_sign_in_notice_open: false,
             settings_draft: None,
             settings_error: None,
             pack_settings_open: false,
@@ -480,6 +677,10 @@ impl LauncherApp {
             mrpack_preview: None,
             mrpack_preview_loading: false,
             mrpack_preview_error: None,
+            modrinth_source: None,
+            modrinth_window_open: false,
+            modrinth_fonts_loaded: false,
+            modrinth: ModrinthWindowState::default(),
             install_busy: false,
             install_progress: None,
             install_cancellation: None,
@@ -573,7 +774,7 @@ impl LauncherApp {
         }
         self.ely_window_open = true;
         self.ensure_ely_skins(ctx);
-        restore_viewport(ctx, ely_viewport_id());
+        show_centered_viewport(ctx, ely_viewport_id(), Vec2::new(660.0, 540.0));
     }
 
     fn open_settings_window(&mut self, ctx: &egui::Context) {
@@ -583,7 +784,7 @@ impl LauncherApp {
             self.settings_error = None;
             self.settings_open = true;
         }
-        restore_viewport(ctx, settings_viewport_id());
+        show_centered_viewport(ctx, settings_viewport_id(), Vec2::new(620.0, 600.0));
     }
 
     fn ensure_ely_skins(&mut self, ctx: &egui::Context) {
@@ -760,6 +961,12 @@ impl LauncherApp {
         }
         if self.ely_window_open {
             ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::Visible(visible));
+        }
+        if self.modrinth_window_open {
+            ctx.send_viewport_cmd_to(
+                modrinth_viewport_id(),
+                egui::ViewportCommand::Visible(visible),
+            );
         }
     }
 
@@ -1004,11 +1211,14 @@ impl LauncherApp {
             self.push_console(message, true);
             return;
         }
+        self.launch_log_tail.clear();
+        self.launch_diagnostic = None;
         let pack_skin_settings = launcher::load_pack_launch_settings(
             &self.settings.minecraft_dir,
             &self.settings.selected_modpack,
         );
         if pack_skin_settings.tl_skin_cape && self.active_ely_account().is_some() {
+            self.launch_diagnostic = Some(LaunchDiagnosticKind::ElySkinOverlap);
             self.push_console(t("skin.warning.ely_overlap"), false);
         }
         self.launch_clock = Some(Instant::now());
@@ -1098,7 +1308,7 @@ impl LauncherApp {
         if let Some(window) = self.create_windows.get_mut(&window_id) {
             window.minimized = false;
         }
-        restore_viewport(ctx, create_viewport_id(window_id));
+        show_centered_viewport(ctx, create_viewport_id(window_id), Vec2::new(650.0, 590.0));
     }
 
     fn set_create_window_error(&mut self, window_id: u64, error: String) {
@@ -1169,6 +1379,7 @@ impl LauncherApp {
         self.mrpack_preview = form.import_preview;
         self.mrpack_preview_loading = form.import_preview_loading;
         self.mrpack_preview_error = form.import_preview_error;
+        self.modrinth_source = form.modrinth_source;
         self.install_busy = window.install_busy;
         self.install_progress = window.install_progress;
         self.install_cancellation = window.install_cancellation;
@@ -1193,6 +1404,7 @@ impl LauncherApp {
             import_preview: self.mrpack_preview.clone(),
             import_preview_loading: self.mrpack_preview_loading,
             import_preview_error: self.mrpack_preview_error.clone(),
+            modrinth_source: self.modrinth_source.clone(),
         };
         if let Some(window) = self.create_windows.get_mut(&window_id) {
             window.form = form;
@@ -1283,6 +1495,7 @@ impl LauncherApp {
         self.mrpack_preview = None;
         self.mrpack_preview_loading = false;
         self.mrpack_preview_error = None;
+        self.modrinth_source = None;
     }
 
     fn cancel_current_install(&mut self) {
@@ -1557,6 +1770,7 @@ impl LauncherApp {
             match event {
                 AppEvent::Log(text, is_error) => {
                     self.record_launch_marker(&text);
+                    self.observe_launch_diagnostic(&text);
                     self.push_console(text, is_error);
                 }
                 AppEvent::GameStarted {
@@ -2112,7 +2326,39 @@ impl LauncherApp {
                         }
                     }
                 }
+                AppEvent::ModrinthTagsLoaded(result) => self.on_modrinth_tags_loaded(result),
+                AppEvent::ModrinthSearchLoaded {
+                    generation,
+                    append,
+                    result,
+                } => self.on_modrinth_search_loaded(generation, append, result),
+                AppEvent::ModrinthProjectLoaded {
+                    project_id,
+                    generation,
+                    result,
+                } => self.on_modrinth_project_loaded(project_id, generation, result),
+                AppEvent::ModrinthVersionsLoaded {
+                    project_id,
+                    generation,
+                    result,
+                } => self.on_modrinth_versions_loaded(project_id, generation, result),
+                AppEvent::ModrinthIconLoaded { url, result } => {
+                    self.on_modrinth_icon_loaded(ctx, url, result)
+                }
             }
+        }
+    }
+
+    fn observe_launch_diagnostic(&mut self, line: &str) {
+        if self.launch_clock.is_none() {
+            return;
+        }
+        self.launch_log_tail.push_back(line.to_owned());
+        while self.launch_log_tail.len() > 160 {
+            self.launch_log_tail.pop_front();
+        }
+        if let Some(kind) = detect_launch_diagnostic(&self.launch_log_tail) {
+            self.launch_diagnostic = Some(kind);
         }
     }
 
@@ -2191,6 +2437,119 @@ impl LauncherApp {
         }
     }
 
+    fn draw_launch_diagnostic(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.launch_diagnostic else {
+            return;
+        };
+        let show_pack_settings = matches!(
+            kind,
+            LaunchDiagnosticKind::TlauncherBytecode
+                | LaunchDiagnosticKind::ElySkinOverlap
+                | LaunchDiagnosticKind::JavaVersion
+                | LaunchDiagnosticKind::OutOfMemory
+                | LaunchDiagnosticKind::ModCompatibility
+        );
+        let show_launcher_settings = kind == LaunchDiagnosticKind::JavaVersion;
+        let show_ely_accounts = kind == LaunchDiagnosticKind::ElySkinOverlap;
+        let mut open = true;
+        let mut dismiss = false;
+        let mut open_pack_settings = false;
+        let mut open_launcher_settings = false;
+        let mut open_ely_accounts = false;
+        let mut copy_log = false;
+        egui::Window::new(t(kind.title_key()))
+            .id(egui::Id::unique("prplauncher-launch-diagnostic"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(430.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t(kind.body_key())).size(13.0));
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if show_pack_settings
+                        && ui
+                            .add_enabled(
+                                !self.launch_in_progress,
+                                egui::Button::new(t("launch.diagnostic.open_pack_settings")),
+                            )
+                            .clicked()
+                    {
+                        open_pack_settings = true;
+                    }
+                    if show_launcher_settings
+                        && ui
+                            .add_enabled(
+                                !self.launch_in_progress,
+                                egui::Button::new(t("launch.diagnostic.open_settings")),
+                            )
+                            .clicked()
+                    {
+                        open_launcher_settings = true;
+                    }
+                    if show_ely_accounts && ui.button(t("launch.diagnostic.open_ely")).clicked() {
+                        open_ely_accounts = true;
+                    }
+                    if !self.launch_log_tail.is_empty()
+                        && ui.button(t("launch.diagnostic.copy_log")).clicked()
+                    {
+                        copy_log = true;
+                    }
+                    if ui.button(t("about.close")).clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if dismiss || !open {
+            self.launch_diagnostic = None;
+        }
+        if open_pack_settings {
+            self.open_pack_settings(self.settings.selected_modpack.clone());
+            self.launch_diagnostic = None;
+        }
+        if open_launcher_settings {
+            self.open_settings_window(ctx);
+            self.launch_diagnostic = None;
+        }
+        if open_ely_accounts {
+            self.open_ely_window(ctx);
+            self.launch_diagnostic = None;
+        }
+        if copy_log {
+            ctx.copy_text(
+                self.launch_log_tail
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+    }
+
+    fn draw_microsoft_sign_in_notice(&mut self, ctx: &egui::Context) {
+        if !self.microsoft_sign_in_notice_open {
+            return;
+        }
+        let mut open = self.microsoft_sign_in_notice_open;
+        let mut close_clicked = false;
+        egui::Window::new(t("main.microsoft_sign_in_notice.title"))
+            .id(egui::Id::unique("prplauncher-microsoft-sign-in-notice"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(420.0, 130.0))
+            .show(ctx, |ui| {
+                ui.label(t("main.microsoft_sign_in_notice.body"));
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close_clicked = ui.button(t("about.close")).clicked();
+                });
+            });
+        self.microsoft_sign_in_notice_open = open && !close_clicked;
+    }
+
     fn draw_about(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;
@@ -2198,12 +2557,14 @@ impl LauncherApp {
 
         let mut open = self.about_open;
         let mut close_clicked = false;
+        let mut open_url: Option<&'static str> = None;
         egui::Window::new(t("about.title"))
             .id(egui::Id::unique("prplauncher-about-v2"))
             .open(&mut open)
             .collapsible(false)
-            .auto_sized()
-            .default_size(Vec2::new(370.0, 260.0))
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(370.0, 260.0))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.heading("PRP Launcher");
@@ -2215,20 +2576,39 @@ impl LauncherApp {
                 ui.add_space(8.0);
                 ui.label(t("about.copyright"));
                 ui.add(egui::Label::new(t("about.license_notice")).wrap());
-                ui.hyperlink_to(
-                    t("about.license_link"),
-                    "https://github.com/ankvei/prplauncher-rust/blob/main/LICENSE",
-                );
-                ui.hyperlink_to(
-                    t("about.repository_link"),
-                    "https://github.com/ankvei/prplauncher-rust",
-                );
+                for (label, url) in [
+                    (
+                        t("about.license_link"),
+                        "https://github.com/ankvei/prplauncher-rust/blob/main/LICENSE",
+                    ),
+                    (
+                        t("about.repository_link"),
+                        "https://github.com/ankvei/prplauncher-rust",
+                    ),
+                ] {
+                    let response = ui
+                        .add(
+                            egui::Label::new(RichText::new(label).underline().color(PINK_LIGHT))
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        open_url = Some(url);
+                    }
+                }
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close_clicked = ui.button(t("about.close")).clicked();
                 });
             });
         self.about_open = open && !close_clicked;
+        if let Some(url) = open_url {
+            if let Err(error) = ely::open_url(url) {
+                let message = tf!("about.open_link_failed", error = error);
+                self.status = Some((message.clone(), true));
+                self.push_console(message, true);
+            }
+        }
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2284,10 +2664,18 @@ impl LauncherApp {
                         ) {
                             self.open_settings_window(ctx);
                         }
+                        if draw_modrinth_button(
+                            ui,
+                            &self.icons.modrinth,
+                            &self.icons.modrinth_hover,
+                            t("header.modrinth"),
+                        ) {
+                            self.open_modrinth_window(ctx);
+                        }
                     });
                 });
             });
-        ui.add_space(14.0);
+        ui.add_space(2.0);
         let active_ely = self.active_ely_account().cloned();
         let ely_tooltip = match &active_ely {
             Some(account) => tf!("main.ely_account_active", account = account.username),
@@ -2295,80 +2683,104 @@ impl LauncherApp {
         };
         let mut nickname_commit = false;
         let mut ely_clicked = false;
+        let mut microsoft_clicked = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(t("main.nickname"))
-                    .size(10.0)
-                    .strong()
-                    .color(MUTED),
-            );
-            ui.scope(|ui| {
-                ui.spacing_mut().button_padding.y = 4.0;
-                ui.spacing_mut().interact_size.y = 36.0;
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let width = ui.available_width().min(205.0);
-                if let Some(account) = &active_ely {
-                    let mut display = account.username.clone();
-                    ui.add_sized(
-                        [width, 36.0],
-                        egui::TextEdit::singleline(&mut display)
-                            .font(egui::FontId::proportional(16.0))
-                            .align(Align2::LEFT_CENTER)
-                            .interactive(false)
-                            .text_color(MUTED),
-                    )
-                    .on_hover_text(t("main.nickname_ely_locked"));
-                } else {
-                    let response = ui.add_sized(
-                        [width, 36.0],
-                        egui::TextEdit::singleline(&mut self.nickname)
-                            .font(egui::FontId::proportional(16.0))
-                            .align(Align2::LEFT_CENTER)
-                            .text_color(Color32::WHITE)
-                            .hint_text(
-                                RichText::new(t("main.nickname_hint"))
-                                    .color(Color32::from_rgb(175, 190, 198)),
-                            ),
-                    );
-                    if response.lost_focus()
-                        || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        nickname_commit = true;
-                    }
-                }
-                if draw_ely_button(ui, &ely_tooltip, &self.icons.ely) {
-                    ely_clicked = true;
-                }
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(t("main.nickname"))
+                        .size(10.0)
+                        .strong()
+                        .color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().button_padding.y = 4.0;
+                        ui.spacing_mut().interact_size.y = 36.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let width = ui.available_width().min(205.0);
+                        if let Some(account) = &active_ely {
+                            let mut display = account.username.clone();
+                            ui.add_sized(
+                                [width, 36.0],
+                                egui::TextEdit::singleline(&mut display)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
+                                    .interactive(false)
+                                    .text_color(MUTED),
+                            )
+                            .on_hover_text(t("main.nickname_ely_locked"));
+                        } else {
+                            let response = ui.add_sized(
+                                [width, 36.0],
+                                egui::TextEdit::singleline(&mut self.nickname)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .align(Align2::LEFT_CENTER)
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(
+                                        RichText::new(t("main.nickname_hint"))
+                                            .color(Color32::from_rgb(175, 190, 198)),
+                                    ),
+                            );
+                            if response.lost_focus()
+                                || (response.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                nickname_commit = true;
+                            }
+                        }
+                        if draw_microsoft_sign_in_button(
+                            ui,
+                            &self.icons.microsoft,
+                            t("main.microsoft_sign_in"),
+                            t("main.microsoft_sign_in_tooltip"),
+                        ) {
+                            microsoft_clicked = true;
+                        }
+                        if draw_ely_button(ui, &ely_tooltip, &self.icons.ely) {
+                            ely_clicked = true;
+                        }
+                    });
+                });
             });
             if nickname_commit {
                 self.commit_nickname(true);
             }
+            if microsoft_clicked {
+                self.microsoft_sign_in_notice_open = true;
+            }
             if ely_clicked {
                 self.open_ely_window(ctx);
             }
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(t("main.pack"))
-                    .size(10.0)
-                    .strong()
-                    .color(MUTED),
-            );
-            let mut selected_pack = self.settings.selected_modpack.clone();
-            let settings_requested = draw_pack_combo(
-                ui,
-                &self.settings.minecraft_dir,
-                &mut selected_pack,
-                &self.packs,
-                &self.icons.modpack,
-                &self.icons.tlskincape,
-            );
-            if selected_pack != self.settings.selected_modpack {
-                self.set_selected_pack(selected_pack);
-            }
-            if let Some(version_id) = settings_requested {
-                self.open_pack_settings(version_id);
-            }
-            let create_clicked = draw_create_button(ui);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(t("main.pack"))
+                        .size(10.0)
+                        .strong()
+                        .color(MUTED),
+                );
+                let mut selected_pack = self.settings.selected_modpack.clone();
+                let settings_requested = draw_pack_combo(
+                    ui,
+                    &self.settings.minecraft_dir,
+                    &mut selected_pack,
+                    &self.packs,
+                    &self.icons.modpack,
+                    &self.icons.tlskincape,
+                );
+                if selected_pack != self.settings.selected_modpack {
+                    self.set_selected_pack(selected_pack);
+                }
+                if let Some(version_id) = settings_requested {
+                    self.open_pack_settings(version_id);
+                }
+            });
+            let create_clicked = ui
+                .vertical(|ui| {
+                    ui.add_space(18.0);
+                    draw_create_button(ui)
+                })
+                .inner;
             if create_clicked
                 && !self.launch_in_progress
                 && !self.repair_busy
@@ -2391,24 +2803,28 @@ impl LauncherApp {
             } else {
                 Color32::from_rgb(30, 123, 148)
             };
-            if ui
-                .add_enabled(
-                    self.launch_in_progress
-                        || (!self.repair_busy
-                            && !self.install_busy
-                            && !self.pack_delete_busy
-                            && !self.pack_settings_busy),
-                    egui::Button::new(
-                        RichText::new(launch_button_label)
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT),
+            let launch_clicked = ui
+                .vertical(|ui| {
+                    ui.add_space(18.0);
+                    ui.add_enabled(
+                        self.launch_in_progress
+                            || (!self.repair_busy
+                                && !self.install_busy
+                                && !self.pack_delete_busy
+                                && !self.pack_settings_busy),
+                        egui::Button::new(
+                            RichText::new(launch_button_label)
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT),
+                        )
+                        .min_size(Vec2::new(150.0, 36.0))
+                        .fill(launch_button_color),
                     )
-                    .min_size(Vec2::new(150.0, 36.0))
-                    .fill(launch_button_color),
-                )
-                .clicked()
-            {
+                    .clicked()
+                })
+                .inner;
+            if launch_clicked {
                 if self.launch_in_progress {
                     self.cancel_launch();
                 } else {
@@ -2660,11 +3076,14 @@ impl eframe::App for LauncherApp {
             });
         self.draw_settings(&ctx);
         self.draw_about(&ctx);
+        self.draw_microsoft_sign_in_notice(&ctx);
+        self.draw_launch_diagnostic(&ctx);
         self.draw_pack_settings(&ctx);
         self.draw_create(&ctx);
         self.draw_repair_confirmation(&ctx);
         self.draw_delete_confirmation(&ctx);
         self.draw_ely_window(&ctx);
+        self.draw_modrinth_window(&ctx);
         if self.launch_in_progress
             || self.repair_busy
             || self.pack_delete_busy
@@ -2675,6 +3094,12 @@ impl eframe::App for LauncherApp {
             || self.ely_auth_busy
             || self.ely_refresh_busy.is_some()
             || !self.skin_loading.is_empty()
+            || self.modrinth.tags_loading
+            || self.modrinth.search_loading
+            || self.modrinth.search_append_loading
+            || self.modrinth.project_loading
+            || self.modrinth.versions_loading
+            || !self.modrinth.icon_loading.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -2856,8 +3281,11 @@ fn wait_for_game(
 
 #[cfg(test)]
 mod tests {
-    use super::{create_window_to_reuse, loader_versions_result_matches, CreateWindowState};
-    use std::collections::HashMap;
+    use super::{
+        create_window_to_reuse, detect_launch_diagnostic, loader_versions_result_matches,
+        CreateWindowState, LaunchDiagnosticKind,
+    };
+    use std::collections::{HashMap, VecDeque};
 
     #[test]
     fn create_button_reuses_minimized_windows_newest_first() {
@@ -2902,5 +3330,39 @@ mod tests {
         assert!(!loader_versions_result_matches(selected, 1, 1201));
         assert!(!loader_versions_result_matches(selected, 2, 1192));
         assert!(!loader_versions_result_matches(None, 1, 1192));
+    }
+
+    #[test]
+    fn launch_diagnostic_detects_tlauncher_asm_java_21_error() {
+        let log = VecDeque::from([
+            "at org.tlauncher.injection.InjectionHelper.init(InjectionHelper.java:41)".to_owned(),
+            "Caused by: java.lang.IllegalArgumentException: Unsupported class file major version 65".to_owned(),
+        ]);
+        assert_eq!(
+            detect_launch_diagnostic(&log),
+            Some(LaunchDiagnosticKind::TlauncherBytecode)
+        );
+    }
+
+    #[test]
+    fn launch_diagnostic_detects_common_runtime_and_mod_failures() {
+        assert_eq!(
+            detect_launch_diagnostic(&VecDeque::from([
+                "java.lang.UnsupportedClassVersionError: class file version mismatch".to_owned()
+            ])),
+            Some(LaunchDiagnosticKind::JavaVersion)
+        );
+        assert_eq!(
+            detect_launch_diagnostic(&VecDeque::from([
+                "java.lang.OutOfMemoryError: Java heap space".to_owned()
+            ])),
+            Some(LaunchDiagnosticKind::OutOfMemory)
+        );
+        assert_eq!(
+            detect_launch_diagnostic(&VecDeque::from([
+                "org.spongepowered.asm.mixin.transformer.throwables.MixinApplyError".to_owned()
+            ])),
+            Some(LaunchDiagnosticKind::ModCompatibility)
+        );
     }
 }

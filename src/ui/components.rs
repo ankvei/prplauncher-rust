@@ -79,6 +79,66 @@ pub(super) fn load_tinted_icon(
     ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
 }
 
+pub(super) fn load_modrinth_icon_variants(
+    ctx: &egui::Context,
+    bytes: &[u8],
+) -> (egui::TextureHandle, egui::TextureHandle) {
+    let rgba = image::load_from_memory(bytes)
+        .expect("embedded Modrinth icon must be a valid image")
+        .to_rgba8();
+    let [width, height] = [rgba.width() as usize, rgba.height() as usize];
+    let normal = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
+    let lightened_pixels: Vec<u8> = rgba
+        .pixels()
+        .flat_map(|pixel| {
+            let [r, g, b, a] = pixel.0;
+            let lighten =
+                |channel: u8| (channel as u16 + ((255u16 - channel as u16) * 22 + 50) / 100) as u8;
+            [lighten(r), lighten(g), lighten(b), a]
+        })
+        .collect();
+    let lightened = egui::ColorImage::from_rgba_unmultiplied([width, height], &lightened_pixels);
+    (
+        ctx.load_texture("modrinth", normal, egui::TextureOptions::LINEAR),
+        ctx.load_texture("modrinth-hover", lightened, egui::TextureOptions::LINEAR),
+    )
+}
+
+pub(super) fn draw_modrinth_button(
+    ui: &mut egui::Ui,
+    texture: &egui::TextureHandle,
+    hover_texture: &egui::TextureHandle,
+    label: &str,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(70.0, 57.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label);
+    let pressed = response.is_pointer_button_down_on();
+    let hovered = response.hovered();
+    let active_texture = if hovered { hover_texture } else { texture };
+    let icon_size = if pressed { 20.7 } else { 23.0 };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + 17.0),
+        Vec2::splat(icon_size),
+    );
+    let painter = ui.painter();
+    painter.image(
+        active_texture.id(),
+        icon_rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 9.0),
+        Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.5),
+        if hovered { Color32::WHITE } else { TEXT },
+    );
+    response.clicked()
+}
+
 pub(super) fn draw_icon_action(
     ui: &mut egui::Ui,
     texture: &egui::TextureHandle,
@@ -134,6 +194,50 @@ pub(super) fn draw_info_button(
         egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
         Color32::WHITE,
+    );
+    response.clicked()
+}
+
+pub(super) fn draw_microsoft_sign_in_button(
+    ui: &mut egui::Ui,
+    icon: &egui::TextureHandle,
+    label: &str,
+    tooltip: &str,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(92.0, 36.0), egui::Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let fill = if response.is_pointer_button_down_on() {
+        Color32::from_rgb(229, 229, 229)
+    } else if response.hovered() {
+        Color32::from_rgb(245, 245, 245)
+    } else {
+        Color32::WHITE
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, Color32::from_rgb(138, 138, 138)),
+        egui::StrokeKind::Inside,
+    );
+    painter.image(
+        icon.id(),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 17.0, rect.center().y),
+            Vec2::splat(18.0),
+        ),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 32.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        Color32::from_rgb(91, 91, 91),
     );
     response.clicked()
 }
@@ -293,6 +397,16 @@ pub(super) fn draw_pack_combo(
     }
 
     let popup_id = ui.make_persistent_id("pack-list-popup");
+    let popup_was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let popup_will_open = if toggle_response.clicked() {
+        !popup_was_open
+    } else {
+        popup_was_open
+    };
+    let reveal = ui
+        .ctx()
+        .animate_bool_with_time(popup_id.with("reveal"), popup_will_open, 0.12);
+    let popup_gap = -18.0 + reveal * 10.0;
     let mut settings_requested = if gear_response.clicked() && selected_exists {
         Some(selected.clone())
     } else {
@@ -301,6 +415,7 @@ pub(super) fn draw_pack_combo(
     egui::Popup::menu(&toggle_response)
         .id(popup_id)
         .width(button_rect.width())
+        .gap(popup_gap)
         .frame(
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(11, 13, 19, 238))
@@ -318,7 +433,7 @@ pub(super) fn draw_pack_combo(
                 .scroll_bar_visibility(
                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
                 )
-                .auto_shrink([false, false])
+                .auto_shrink([false, true])
                 .show(popup_ui, |popup_ui| {
                     popup_ui.spacing_mut().item_spacing.y = 1.0;
                     for pack in packs {
@@ -594,7 +709,7 @@ pub(super) fn set_light_controls(ui: &mut egui::Ui) {
     visuals.override_text_color = Some(TEXT);
     visuals.weak_text_color = Some(MUTED);
     visuals.panel_fill = LIGHT;
-    visuals.window_fill = LIGHT;
+    visuals.window_fill = WINDOW_BG;
     visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
     visuals.text_edit_bg_color = Some(Color32::from_rgba_unmultiplied(10, 12, 18, 232));
     visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 242, 255, 44));
@@ -622,10 +737,49 @@ pub(super) fn set_light_controls(ui: &mut egui::Ui) {
     visuals.selection.bg_fill = PINK;
 }
 
+pub(super) fn load_modrinth_font_fallbacks(ctx: &egui::Context) {
+    let Some(windows_dir) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot"))
+    else {
+        return;
+    };
+    let fonts_dir = PathBuf::from(windows_dir).join("Fonts");
+    let candidates = [
+        ("modrinth-symbols", "seguisym.ttf"),
+        ("modrinth-cjk-sc", "msyh.ttc"),
+        ("modrinth-cjk-jp", "YuGothR.ttc"),
+        ("modrinth-cjk-kr", "malgun.ttf"),
+    ];
+    let mut definitions = egui::FontDefinitions::default();
+    let mut loaded_any = false;
+    for (name, filename) in candidates {
+        let path = fonts_dir.join(filename);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        definitions
+            .font_data
+            .insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            definitions
+                .families
+                .entry(family)
+                .or_default()
+                .push(name.to_owned());
+        }
+        loaded_any = true;
+    }
+    if loaded_any {
+        ctx.set_fonts(definitions);
+    }
+}
+
 pub(super) fn set_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
-    visuals.window_fill = LIGHT;
+    visuals.window_fill = WINDOW_BG;
     visuals.override_text_color = Some(TEXT);
     visuals.weak_text_color = Some(MUTED);
     visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
@@ -657,7 +811,7 @@ pub(super) fn set_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.visuals.window_fill = LIGHT;
+        style.visuals.window_fill = WINDOW_BG;
     });
 }
 
@@ -671,6 +825,22 @@ mod tests {
             .expect("embedded about icon should decode as PNG");
         assert!(icon.width() > 0);
         assert!(icon.height() > 0);
+    }
+
+    #[test]
+    fn embedded_modrinth_icon_is_a_valid_image() {
+        let icon = image::load_from_memory(include_bytes!("../icons/modrinth.png"))
+            .expect("embedded Modrinth icon should decode");
+        assert!(icon.width() > 0);
+        assert!(icon.height() > 0);
+    }
+
+    #[test]
+    fn embedded_microsoft_logo_is_a_valid_image() {
+        let logo = image::load_from_memory(include_bytes!("../icons/mslogo.png"))
+            .expect("embedded Microsoft logo should decode");
+        assert!(logo.width() > 0);
+        assert!(logo.height() > 0);
     }
 
     #[test]

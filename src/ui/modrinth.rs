@@ -1,0 +1,1405 @@
+// Copyright (C) 2026 ankvei
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use super::*;
+
+const MODRINTH_PAGE_SIZE: usize = 20;
+const MAX_ICON_REQUESTS_PER_FRAME: usize = 8;
+const VERSIONS_PAGE_SIZE: usize = 20;
+const BODY_PREVIEW_MAX_LINES: usize = 10;
+const BODY_PREVIEW_MAX_CHARS: usize = 1000;
+const DETAILS_SCROLLBAR_GUTTER: f32 = 16.0;
+
+#[derive(Default)]
+struct ModrinthWindowActions {
+    retry_tags: bool,
+    filters_changed: bool,
+    search: bool,
+    search_append: bool,
+    select_project: Option<versions::ModrinthSearchHit>,
+    install_version: Option<String>,
+    open_url: Option<String>,
+    icon_requests: Vec<String>,
+}
+
+pub(super) struct VersionCard {
+    id: String,
+    label: String,
+    version_type: String,
+    game_versions: String,
+    loaders: String,
+    file_line: Option<String>,
+    date: String,
+}
+
+pub(super) struct ProjectBody {
+    full: String,
+    preview: String,
+    truncated: bool,
+}
+
+fn build_body_preview(full: &str) -> (String, bool) {
+    let mut preview = String::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+    for (line_index, line) in full.split('\n').enumerate() {
+        if line_index >= BODY_PREVIEW_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if line_index > 0 {
+            preview.push('\n');
+            used_chars += 1;
+        }
+        let mut line_chars = 0usize;
+        for ch in line.chars() {
+            if used_chars >= BODY_PREVIEW_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            preview.push(ch);
+            used_chars += 1;
+            line_chars += 1;
+        }
+        if line_chars < line.chars().count() {
+            truncated = true;
+            break;
+        }
+    }
+    if truncated && !preview.is_empty() {
+        preview.push('…');
+    }
+    (preview, truncated)
+}
+
+fn build_project_body(markdown: &str) -> Option<ProjectBody> {
+    let full = versions::clean_markdown_text(markdown);
+    if full.is_empty() {
+        return None;
+    }
+    let (preview, truncated) = build_body_preview(&full);
+    Some(ProjectBody {
+        full,
+        preview,
+        truncated,
+    })
+}
+
+fn sort_label(sort: versions::ModrinthSort) -> &'static str {
+    match sort {
+        versions::ModrinthSort::Relevance => t("modrinth.sort.relevance"),
+        versions::ModrinthSort::Downloads => t("modrinth.sort.downloads"),
+        versions::ModrinthSort::Follows => t("modrinth.sort.follows"),
+        versions::ModrinthSort::Newest => t("modrinth.sort.newest"),
+        versions::ModrinthSort::Updated => t("modrinth.sort.updated"),
+    }
+}
+
+fn loader_choices() -> [(&'static str, &'static str); 4] {
+    [
+        ("fabric", t("modrinth.loader.fabric")),
+        ("forge", t("modrinth.loader.forge")),
+        ("neoforge", t("modrinth.loader.neoforge")),
+        ("quilt", t("modrinth.loader.quilt")),
+    ]
+}
+
+fn loader_label(loader: Option<&str>) -> String {
+    match loader {
+        None => t("modrinth.filter.any_loader").to_owned(),
+        Some(value) => loader_choices()
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(value))
+            .map(|(_, label)| (*label).to_owned())
+            .unwrap_or_else(|| value.to_owned()),
+    }
+}
+
+fn display_category(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn truncate_card_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max_chars).collect();
+    truncated.push('…');
+    truncated
+}
+
+impl LauncherApp {
+    pub(super) fn open_modrinth_window(&mut self, ctx: &egui::Context) {
+        self.modrinth_window_open = true;
+        if !self.modrinth_fonts_loaded {
+            self.modrinth_fonts_loaded = true;
+            load_modrinth_font_fallbacks(ctx);
+        }
+        if !self.modrinth.tags_loaded && !self.modrinth.tags_loading {
+            self.start_modrinth_tags_request(ctx);
+        }
+        if self.modrinth.search_generation == 0 && !self.modrinth.search_loading {
+            self.start_modrinth_search(ctx, false);
+        }
+        show_centered_viewport(ctx, modrinth_viewport_id(), Vec2::new(980.0, 680.0));
+    }
+
+    fn start_modrinth_tags_request(&mut self, ctx: &egui::Context) {
+        if self.modrinth.tags_loading {
+            return;
+        }
+        self.modrinth.tags_loading = true;
+        self.modrinth.tags_error = None;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::load_modrinth_tags();
+            let _ = sender.send(AppEvent::ModrinthTagsLoaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_modrinth_search(&mut self, ctx: &egui::Context, append: bool) {
+        let state = &mut self.modrinth;
+        if append {
+            if state.search_loading
+                || state.search_append_loading
+                || state.search_results.is_empty()
+                || state.search_results.len() >= state.total_hits
+            {
+                return;
+            }
+            state.search_append_loading = true;
+            state.search_error = None;
+        } else {
+            state.search_generation = state.search_generation.wrapping_add(1);
+            state.search_loading = true;
+            state.search_append_loading = false;
+            state.search_error = None;
+        }
+        let generation = state.search_generation;
+        let offset = if append {
+            state.search_results.len()
+        } else {
+            0
+        };
+        let query = state.search_query.trim().to_owned();
+        let game_version = state.game_version.clone();
+        let loader = state.loader.clone();
+        let category = state.category.clone();
+        let sort = state.sort;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::search_modpacks(
+                &query,
+                game_version.as_deref(),
+                loader.as_deref(),
+                category.as_deref(),
+                sort,
+                offset,
+                MODRINTH_PAGE_SIZE,
+            );
+            let _ = sender.send(AppEvent::ModrinthSearchLoaded {
+                generation,
+                append,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn select_modrinth_project(&mut self, ctx: &egui::Context, hit: versions::ModrinthSearchHit) {
+        let project_id = hit.project_id.clone();
+        let state = &mut self.modrinth;
+        state.selected_project_id = Some(project_id.clone());
+        state.selected_hit = Some(hit);
+        state.project = None;
+        state.project_body = None;
+        state.body_expanded = false;
+        state.project_loading = true;
+        state.project_error = None;
+        state.project_generation = state.project_generation.wrapping_add(1);
+        state.versions.clear();
+        state.version_cards.clear();
+        state.visible_version_count = 0;
+        state.versions_loading = true;
+        state.versions_error = None;
+        state.versions_generation = state.versions_generation.wrapping_add(1);
+        state.selected_version_id = None;
+        state.action_error = None;
+        self.start_modrinth_project_request(ctx, project_id.clone());
+        self.start_modrinth_versions_request(ctx, project_id);
+    }
+
+    fn start_modrinth_project_request(&mut self, ctx: &egui::Context, project_id: String) {
+        let generation = self.modrinth.project_generation;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::get_modrinth_project(&project_id);
+            let _ = sender.send(AppEvent::ModrinthProjectLoaded {
+                project_id,
+                generation,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_modrinth_versions_request(&mut self, ctx: &egui::Context, project_id: String) {
+        let state = &mut self.modrinth;
+        state.versions_generation = state.versions_generation.wrapping_add(1);
+        let generation = state.versions_generation;
+        state.versions_loading = true;
+        state.versions_error = None;
+        let game_version = state.game_version.clone();
+        let loader = state.loader.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::get_modrinth_versions(
+                &project_id,
+                game_version.as_deref(),
+                loader.as_deref(),
+            );
+            let _ = sender.send(AppEvent::ModrinthVersionsLoaded {
+                project_id,
+                generation,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_modrinth_icon(&mut self, ctx: &egui::Context, url: String) {
+        let state = &mut self.modrinth;
+        if state.icon_textures.contains_key(&url)
+            || state.icon_errors.contains(&url)
+            || state.icon_loading.contains(&url)
+        {
+            return;
+        }
+        state.icon_loading.insert(url.clone());
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::fetch_modrinth_icon(&url);
+            let _ = sender.send(AppEvent::ModrinthIconLoaded { url, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_selected_modrinth_version(&mut self, ctx: &egui::Context, version_id: String) {
+        let Some(version) = self
+            .modrinth
+            .versions
+            .iter()
+            .find(|version| version.id == version_id)
+            .cloned()
+        else {
+            return;
+        };
+        let project_title = self
+            .modrinth
+            .project
+            .as_ref()
+            .map(|project| project.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| {
+                self.modrinth
+                    .selected_hit
+                    .as_ref()
+                    .map(|hit| hit.title.clone())
+            })
+            .unwrap_or_else(|| "Modrinth Pack".to_owned());
+        let source = match versions::modrinth_version_install_source(&project_title, &version) {
+            Ok(source) => source,
+            Err(error) => {
+                self.modrinth.action_error = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = self.open_modrinth_create_window(ctx, source) {
+            self.modrinth.action_error = Some(error.clone());
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+        }
+    }
+
+    fn open_modrinth_create_window(
+        &mut self,
+        ctx: &egui::Context,
+        source: versions::ModrinthInstallSource,
+    ) -> Result<(), String> {
+        if self.launch_in_progress
+            || self.repair_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
+        {
+            return Err(t("status.cannot_edit_pack_busy").to_owned());
+        }
+        let minimized_id = self
+            .create_windows
+            .iter()
+            .filter(|(_, window)| window.minimized && !window.install_busy)
+            .map(|(id, _)| *id)
+            .max();
+        self.ensure_catalog();
+        let window_id = if let Some(id) = minimized_id {
+            id
+        } else if self.create_windows.len() < MAX_CREATE_WINDOWS {
+            let id = self.next_create_window_id;
+            self.next_create_window_id = self.next_create_window_id.wrapping_add(1).max(1);
+            id
+        } else if let Some(id) = self
+            .create_windows
+            .iter()
+            .filter(|(_, window)| !window.install_busy)
+            .map(|(id, _)| *id)
+            .max()
+        {
+            id
+        } else {
+            return Err(t("status.create_window_limit").to_owned());
+        };
+        let mut window = CreateWindowState::default();
+        window.form.name = versions::sanitize_modrinth_pack_name(&source.project_title);
+        window.form.modrinth_source = Some(source);
+        self.create_windows.insert(window_id, window);
+        self.focus_create_window(ctx, window_id);
+        ctx.send_viewport_cmd_to(
+            create_viewport_id(window_id),
+            egui::ViewportCommand::InnerSize(Vec2::new(650.0, 590.0)),
+        );
+        Ok(())
+    }
+
+    pub(super) fn start_modrinth_install(&mut self, window_id: u64, ctx: &egui::Context) {
+        if self.install_busy
+            || self.launch_in_progress
+            || self.repair_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
+        {
+            return;
+        }
+        let Some(source) = self.modrinth_source.clone() else {
+            return;
+        };
+        if !self.validate_create_java(window_id, ctx) {
+            return;
+        }
+        let name = self.create_name.trim().to_owned();
+        if let Err(error) = versions::validate_pack_name(&name) {
+            self.set_create_window_error(window_id, error.clone());
+            self.focus_create_window(ctx, window_id);
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+            return;
+        }
+        if self
+            .settings
+            .minecraft_dir
+            .join("versions")
+            .join(&name)
+            .exists()
+        {
+            let error = tf!("install.error.version_exists", name = name);
+            self.set_create_window_error(window_id, error.clone());
+            self.focus_create_window(ctx, window_id);
+            self.status = Some((error.clone(), true));
+            self.push_console(error, true);
+            return;
+        }
+        self.install_busy = true;
+        self.install_progress = None;
+        self.create_install_error = None;
+        let cancellation = versions::InstallCancellation::new();
+        self.install_cancellation = Some(cancellation.clone());
+        self.push_console(tf!("console.modrinth_installing", name = name), false);
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let launch_settings = self.create_launch_settings.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let installed = versions::install_modrinth_source(
+                &minecraft_dir,
+                &source,
+                &versions::ModrinthInstallOptions {
+                    name: &name,
+                    use_launcher_memory: launch_settings.use_launcher_memory,
+                    memory_mb: launch_settings.memory_mb,
+                    tl_skin_cape: launch_settings.tl_skin_cape,
+                },
+                cancellation,
+                |progress| {
+                    let _ = sender.send(AppEvent::CreateInstallProgress {
+                        window_id,
+                        progress,
+                    });
+                    ctx.request_repaint();
+                },
+            );
+            let result = installed.and_then(|name| {
+                launcher::save_pack_launch_settings(&minecraft_dir, &name, &launch_settings)?;
+                Ok(name)
+            });
+            let _ = sender.send(AppEvent::CreateInstallFinished { window_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn on_modrinth_tags_loaded(
+        &mut self,
+        result: Result<versions::ModrinthTags, String>,
+    ) {
+        self.modrinth.tags_loading = false;
+        match result {
+            Ok(tags) => {
+                self.modrinth.tags_loaded = true;
+                self.modrinth.tags_error = None;
+                self.modrinth.game_versions = tags.game_versions;
+                self.modrinth.categories = tags.categories;
+            }
+            Err(error) => {
+                self.modrinth.tags_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn on_modrinth_search_loaded(
+        &mut self,
+        generation: u64,
+        append: bool,
+        result: Result<versions::ModrinthSearchPage, String>,
+    ) {
+        if generation != self.modrinth.search_generation {
+            return;
+        }
+        self.modrinth.search_loading = false;
+        self.modrinth.search_append_loading = false;
+        match result {
+            Ok(page) => {
+                if append {
+                    self.modrinth.search_results.extend(page.hits);
+                } else {
+                    self.modrinth.search_results = page.hits;
+                }
+                self.modrinth.total_hits = page.total_hits;
+                self.modrinth.search_error = None;
+            }
+            Err(error) => {
+                if !append {
+                    self.modrinth.search_results.clear();
+                    self.modrinth.total_hits = 0;
+                }
+                self.modrinth.search_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn on_modrinth_project_loaded(
+        &mut self,
+        project_id: String,
+        generation: u64,
+        result: Result<versions::ModrinthProject, String>,
+    ) {
+        if generation != self.modrinth.project_generation
+            || self.modrinth.selected_project_id.as_deref() != Some(project_id.as_str())
+        {
+            return;
+        }
+        self.modrinth.project_loading = false;
+        match result {
+            Ok(project) => {
+                self.modrinth.project_body = build_project_body(&project.body);
+                self.modrinth.body_expanded = false;
+                self.modrinth.project = Some(project);
+                self.modrinth.project_error = None;
+            }
+            Err(error) => {
+                self.modrinth.project = None;
+                self.modrinth.project_body = None;
+                self.modrinth.body_expanded = false;
+                self.modrinth.project_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn on_modrinth_versions_loaded(
+        &mut self,
+        project_id: String,
+        generation: u64,
+        result: Result<Vec<versions::ModrinthVersion>, String>,
+    ) {
+        if generation != self.modrinth.versions_generation
+            || self.modrinth.selected_project_id.as_deref() != Some(project_id.as_str())
+        {
+            return;
+        }
+        self.modrinth.versions_loading = false;
+        match result {
+            Ok(versions) => {
+                let versions: Vec<versions::ModrinthVersion> = versions
+                    .into_iter()
+                    .filter(versions::modrinth_version_supported)
+                    .collect();
+                let selection_valid = self
+                    .modrinth
+                    .selected_version_id
+                    .as_deref()
+                    .is_some_and(|id| versions.iter().any(|version| version.id == id));
+                if !selection_valid {
+                    self.modrinth.selected_version_id =
+                        versions.first().map(|version| version.id.clone());
+                }
+                let cards = build_version_cards(&versions);
+                self.modrinth.visible_version_count = cards.len().min(VERSIONS_PAGE_SIZE);
+                self.modrinth.version_cards = cards;
+                self.modrinth.versions = versions;
+                self.modrinth.versions_error = None;
+                self.modrinth.action_error = None;
+            }
+            Err(error) => {
+                self.modrinth.versions.clear();
+                self.modrinth.version_cards.clear();
+                self.modrinth.visible_version_count = 0;
+                self.modrinth.selected_version_id = None;
+                self.modrinth.versions_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn on_modrinth_icon_loaded(
+        &mut self,
+        ctx: &egui::Context,
+        url: String,
+        result: Result<Vec<u8>, String>,
+    ) {
+        self.modrinth.icon_loading.remove(&url);
+        match result {
+            Ok(bytes) => match image::load_from_memory(&bytes) {
+                Ok(decoded) => {
+                    let rgba = decoded.to_rgba8();
+                    let width = rgba.width() as usize;
+                    let height = rgba.height() as usize;
+                    let color_image =
+                        egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
+                    let texture = ctx.load_texture(
+                        format!("modrinth-icon-{url}"),
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.modrinth.icon_textures.insert(url.clone(), texture);
+                    self.modrinth.icon_errors.remove(&url);
+                }
+                Err(_) => {
+                    self.modrinth.icon_errors.insert(url);
+                }
+            },
+            Err(_) => {
+                self.modrinth.icon_errors.insert(url);
+            }
+        }
+    }
+
+    pub(super) fn draw_modrinth_window(&mut self, ctx: &egui::Context) {
+        if !self.modrinth_window_open {
+            return;
+        }
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("modrinth.window_title"))
+            .with_icon(self.icon.clone())
+            .with_inner_size([980.0, 680.0])
+            .with_min_inner_size([740.0, 480.0])
+            .with_resizable(true)
+            .with_transparent(true)
+            .with_app_id("prplauncher-modrinth");
+        let (close_requested, mut actions) =
+            ctx.show_viewport_immediate(modrinth_viewport_id(), builder, |ui, _class| {
+                let mut actions = ModrinthWindowActions::default();
+                egui::Frame::new()
+                    .fill(WINDOW_BG)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        set_light_controls(ui);
+                        self.draw_modrinth_ui(ui, &mut actions);
+                    });
+                (ui.input(|i| i.viewport().close_requested()), actions)
+            });
+        if close_requested {
+            self.modrinth_window_open = false;
+        }
+        if actions.retry_tags {
+            self.start_modrinth_tags_request(ctx);
+        }
+        if actions.filters_changed {
+            self.start_modrinth_search(ctx, false);
+            if let Some(project_id) = self.modrinth.selected_project_id.clone() {
+                self.start_modrinth_versions_request(ctx, project_id);
+            }
+        } else if actions.search {
+            self.start_modrinth_search(ctx, false);
+        }
+        if actions.search_append {
+            self.start_modrinth_search(ctx, true);
+        }
+        if let Some(hit) = actions.select_project.take() {
+            self.select_modrinth_project(ctx, hit);
+        }
+        if let Some(version_id) = actions.install_version.take() {
+            self.install_selected_modrinth_version(ctx, version_id);
+        }
+        if let Some(url) = actions.open_url.take() {
+            if let Err(error) = ely::open_url(&url) {
+                self.modrinth.action_error =
+                    Some(tf!("modrinth.error.open_project", error = error));
+            }
+        }
+        for url in actions.icon_requests {
+            self.request_modrinth_icon(ctx, url);
+        }
+    }
+
+    fn draw_modrinth_ui(&mut self, ui: &mut egui::Ui, actions: &mut ModrinthWindowActions) {
+        ui.heading(t("modrinth.heading"));
+        ui.label(RichText::new(t("modrinth.intro")).size(11.0).color(MUTED));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let search_width = (ui.available_width() - 110.0).max(160.0);
+            let response = ui.add_sized(
+                [search_width, 34.0],
+                egui::TextEdit::singleline(&mut self.modrinth.search_query)
+                    .hint_text(t("modrinth.search_hint")),
+            );
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                actions.search = true;
+            }
+            if ui
+                .add_sized(
+                    [100.0, 34.0],
+                    egui::Button::new(RichText::new(t("modrinth.search")).strong().color(TEXT))
+                        .fill(PINK),
+                )
+                .clicked()
+            {
+                actions.search = true;
+            }
+        });
+        if self.modrinth.tags_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(t("modrinth.loading_tags"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+        } else if let Some(error) = self.modrinth.tags_error.clone() {
+            ui.horizontal(|ui| {
+                ui.colored_label(Color32::DARK_RED, error);
+                if ui.button(t("modrinth.retry")).clicked() {
+                    actions.retry_tags = true;
+                }
+            });
+        }
+        let game_versions = self.modrinth.game_versions.clone();
+        let categories = self.modrinth.categories.clone();
+        let mut filters_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(t("modrinth.filters.version"))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            with_white_input(ui, |ui| {
+                let selected_label = self
+                    .modrinth
+                    .game_version
+                    .clone()
+                    .unwrap_or_else(|| t("modrinth.filter.any_version").to_owned());
+                egui::ComboBox::from_id_salt("modrinth-filter-version")
+                    .selected_text(selected_label)
+                    .width(110.0)
+                    .height(260.0)
+                    .show_ui(ui, |ui| {
+                        set_light_controls(ui);
+                        if ui
+                            .selectable_value(
+                                &mut self.modrinth.game_version,
+                                None,
+                                t("modrinth.filter.any_version"),
+                            )
+                            .changed()
+                        {
+                            filters_changed = true;
+                        }
+                        for version in &game_versions {
+                            if ui
+                                .selectable_value(
+                                    &mut self.modrinth.game_version,
+                                    Some(version.clone()),
+                                    version,
+                                )
+                                .changed()
+                            {
+                                filters_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new(t("modrinth.filters.loader"))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            with_white_input(ui, |ui| {
+                egui::ComboBox::from_id_salt("modrinth-filter-loader")
+                    .selected_text(loader_label(self.modrinth.loader.as_deref()))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        set_light_controls(ui);
+                        if ui
+                            .selectable_value(
+                                &mut self.modrinth.loader,
+                                None,
+                                t("modrinth.filter.any_loader"),
+                            )
+                            .changed()
+                        {
+                            filters_changed = true;
+                        }
+                        for (value, label) in loader_choices() {
+                            if ui
+                                .selectable_value(
+                                    &mut self.modrinth.loader,
+                                    Some(value.to_owned()),
+                                    label,
+                                )
+                                .changed()
+                            {
+                                filters_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new(t("modrinth.filters.category"))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            with_white_input(ui, |ui| {
+                let selected_label = self
+                    .modrinth
+                    .category
+                    .as_deref()
+                    .map(display_category)
+                    .unwrap_or_else(|| t("modrinth.filter.any_category").to_owned());
+                egui::ComboBox::from_id_salt("modrinth-filter-category")
+                    .selected_text(selected_label)
+                    .width(120.0)
+                    .height(260.0)
+                    .show_ui(ui, |ui| {
+                        set_light_controls(ui);
+                        if ui
+                            .selectable_value(
+                                &mut self.modrinth.category,
+                                None,
+                                t("modrinth.filter.any_category"),
+                            )
+                            .changed()
+                        {
+                            filters_changed = true;
+                        }
+                        for category in &categories {
+                            if ui
+                                .selectable_value(
+                                    &mut self.modrinth.category,
+                                    Some(category.clone()),
+                                    display_category(category),
+                                )
+                                .changed()
+                            {
+                                filters_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new(t("modrinth.filters.sort"))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            with_white_input(ui, |ui| {
+                let current_sort = self.modrinth.sort;
+                egui::ComboBox::from_id_salt("modrinth-filter-sort")
+                    .selected_text(sort_label(current_sort))
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        set_light_controls(ui);
+                        for sort in versions::ModrinthSort::ALL {
+                            if ui
+                                .selectable_value(&mut self.modrinth.sort, sort, sort_label(sort))
+                                .changed()
+                            {
+                                filters_changed = true;
+                            }
+                        }
+                    });
+            });
+        });
+        if filters_changed {
+            actions.filters_changed = true;
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        let available = ui.available_size();
+        ui.horizontal_top(|ui| {
+            let left_width = (available.x * 0.54).clamp(280.0, 560.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_width, available.y),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    draw_results_pane(ui, &self.modrinth, actions);
+                },
+            );
+            ui.separator();
+            let right_width = (ui.available_width() - DETAILS_SCROLLBAR_GUTTER).max(220.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_width, available.y),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    draw_details_pane(ui, &mut self.modrinth, actions);
+                },
+            );
+        });
+    }
+}
+
+fn draw_modrinth_icon(
+    ui: &mut egui::Ui,
+    state: &ModrinthWindowState,
+    icon_url: Option<&str>,
+    size: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let painter = ui.painter();
+    if let Some(texture) = icon_url.and_then(|url| state.icon_textures.get(url.trim())) {
+        painter.image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(rect, egui::CornerRadius::same(8), PANEL_LIGHT);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "M",
+            egui::FontId::proportional(size * 0.45),
+            MUTED,
+        );
+    }
+}
+
+fn request_icon_for(
+    state: &ModrinthWindowState,
+    actions: &mut ModrinthWindowActions,
+    icon_url: Option<&str>,
+) {
+    let Some(url) = icon_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return;
+    };
+    if state.icon_textures.contains_key(url)
+        || state.icon_loading.contains(url)
+        || state.icon_errors.contains(url)
+        || actions.icon_requests.len() >= MAX_ICON_REQUESTS_PER_FRAME
+        || actions.icon_requests.iter().any(|existing| existing == url)
+    {
+        return;
+    }
+    actions.icon_requests.push(url.to_owned());
+}
+
+fn draw_results_pane(
+    ui: &mut egui::Ui,
+    state: &ModrinthWindowState,
+    actions: &mut ModrinthWindowActions,
+) {
+    if state.search_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(t("modrinth.searching"));
+        });
+    } else if let Some(error) = &state.search_error {
+        ui.colored_label(Color32::DARK_RED, error);
+    } else if !state.search_results.is_empty() {
+        ui.label(
+            RichText::new(tf!("modrinth.results_count", count = state.total_hits))
+                .size(11.0)
+                .color(MUTED),
+        );
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("modrinth-results-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if state.search_results.is_empty()
+                && !state.search_loading
+                && state.search_error.is_none()
+            {
+                ui.label(RichText::new(t("modrinth.no_results")).color(MUTED));
+            }
+            for hit in &state.search_results {
+                let icon_url = hit
+                    .icon_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty());
+                request_icon_for(state, actions, icon_url);
+                let selected =
+                    state.selected_project_id.as_deref() == Some(hit.project_id.as_str());
+                let frame = egui::Frame::new()
+                    .fill(if selected {
+                        Color32::from_rgba_unmultiplied(177, 67, 111, 84)
+                    } else {
+                        PANEL
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            PINK_LIGHT
+                        } else {
+                            Color32::from_rgba_unmultiplied(225, 235, 250, 36)
+                        },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            draw_modrinth_icon(ui, state, icon_url, 46.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&hit.title).strong().size(14.0).color(TEXT));
+                                if !hit.author.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(tf!(
+                                            "modrinth.by_author",
+                                            author = hit.author
+                                        ))
+                                        .size(10.5)
+                                        .color(MUTED),
+                                    );
+                                }
+                                let description = truncate_card_text(hit.description.trim(), 180);
+                                if !description.is_empty() {
+                                    ui.label(RichText::new(description).size(11.0).color(MUTED));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(tf!(
+                                            "modrinth.downloads",
+                                            count = hit.downloads
+                                        ))
+                                        .size(10.0)
+                                        .color(MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(tf!("modrinth.follows", count = hit.follows))
+                                            .size(10.0)
+                                            .color(MUTED),
+                                    );
+                                    for loader in hit
+                                        .categories
+                                        .iter()
+                                        .filter(|category| {
+                                            versions::MODRINTH_SUPPORTED_LOADERS
+                                                .contains(&category.as_str())
+                                        })
+                                        .take(3)
+                                    {
+                                        ui.label(
+                                            RichText::new(format!("#{loader}"))
+                                                .size(10.0)
+                                                .color(PINK_LIGHT),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                    });
+                let response = ui
+                    .interact(
+                        frame.response.rect,
+                        ui.scope_id().with(("modrinth-hit", &hit.project_id)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    actions.select_project = Some(hit.clone());
+                }
+                ui.add_space(6.0);
+            }
+            if !state.search_results.is_empty() && state.search_results.len() < state.total_hits {
+                ui.vertical_centered(|ui| {
+                    if state.search_append_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(t("modrinth.loading_more"));
+                        });
+                    } else if ui.button(t("modrinth.load_more")).clicked() {
+                        actions.search_append = true;
+                    }
+                });
+            }
+        });
+}
+
+fn build_version_cards(versions_list: &[versions::ModrinthVersion]) -> Vec<VersionCard> {
+    versions_list
+        .iter()
+        .map(|version| {
+            let file_line = version
+                .files
+                .iter()
+                .find(|file| file.primary)
+                .or_else(|| version.files.first())
+                .map(|file| {
+                    tf!(
+                        "modrinth.version_file",
+                        file = file.filename,
+                        size = format_bytes(file.size)
+                    )
+                });
+            VersionCard {
+                id: version.id.clone(),
+                label: versions::modrinth_version_label(version),
+                version_type: version.version_type.clone(),
+                game_versions: version.game_versions.join(", "),
+                loaders: version.loaders.join(", "),
+                file_line,
+                date: version
+                    .date_published
+                    .split('T')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn draw_details_pane(
+    ui: &mut egui::Ui,
+    state: &mut ModrinthWindowState,
+    actions: &mut ModrinthWindowActions,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("modrinth-details-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let content_width = (ui.available_width() - DETAILS_SCROLLBAR_GUTTER).max(160.0);
+            ui.set_min_width(content_width);
+            ui.set_max_width(content_width);
+            let Some(project_id) = state.selected_project_id.clone() else {
+                ui.label(RichText::new(t("modrinth.select_hint")).color(MUTED));
+                return;
+            };
+            {
+                let project = state.project.as_ref();
+                let hit = state.selected_hit.as_ref();
+                if state.project_loading && project.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(t("modrinth.loading_project"));
+                    });
+                }
+                if let Some(error) = &state.project_error {
+                    ui.colored_label(Color32::DARK_RED, error);
+                }
+                let title = project
+                    .map(|project| project.title.trim())
+                    .filter(|title| !title.is_empty())
+                    .or_else(|| {
+                        hit.map(|hit| hit.title.trim())
+                            .filter(|title| !title.is_empty())
+                    })
+                    .unwrap_or(project_id.as_str())
+                    .to_owned();
+                let icon_url = project
+                    .and_then(|project| project.icon_url.as_deref())
+                    .or_else(|| hit.and_then(|hit| hit.icon_url.as_deref()))
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_owned);
+                request_icon_for(state, actions, icon_url.as_deref());
+                ui.horizontal(|ui| {
+                    draw_modrinth_icon(ui, state, icon_url.as_deref(), 64.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&title).size(18.0).strong().color(TEXT));
+                        if let Some(hit) = hit {
+                            if !hit.author.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(tf!("modrinth.by_author", author = hit.author))
+                                        .size(11.0)
+                                        .color(MUTED),
+                                );
+                            }
+                        }
+                        if let Some(project) = project {
+                            ui.label(
+                                RichText::new(tf!("modrinth.downloads", count = project.downloads))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                            ui.label(
+                                RichText::new(tf!("modrinth.follows", count = project.followers))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        }
+                    });
+                });
+                let slug = project
+                    .map(|project| project.slug.trim())
+                    .filter(|slug| !slug.is_empty())
+                    .or_else(|| {
+                        hit.map(|hit| hit.slug.trim())
+                            .filter(|slug| !slug.is_empty())
+                    })
+                    .unwrap_or(project_id.as_str());
+                let selected_version_available = !state.versions_loading
+                    && state
+                        .selected_version_id
+                        .as_deref()
+                        .is_some_and(|id| state.versions.iter().any(|version| version.id == id));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(t("modrinth.open_project")).clicked() {
+                        actions.open_url = Some(format!("https://modrinth.com/modpack/{slug}"));
+                    }
+                    if ui
+                        .add_enabled(
+                            selected_version_available,
+                            egui::Button::new(t("modrinth.install_selected")).fill(PINK),
+                        )
+                        .clicked()
+                    {
+                        actions.install_version = state.selected_version_id.clone();
+                    }
+                });
+                let description = project
+                    .map(|project| project.description.trim())
+                    .filter(|description| !description.is_empty())
+                    .or_else(|| {
+                        hit.map(|hit| hit.description.trim())
+                            .filter(|description| !description.is_empty())
+                    });
+                if let Some(description) = description {
+                    ui.label(RichText::new(description).size(12.0).color(TEXT));
+                }
+                let expanded = state.body_expanded;
+                let mut toggle_body = false;
+                if let Some(body) = state.project_body.as_ref() {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            let text = if expanded {
+                                body.full.as_str()
+                            } else {
+                                body.preview.as_str()
+                            };
+                            ui.label(RichText::new(text).size(11.5).color(MUTED));
+                            if body.truncated {
+                                ui.add_space(4.0);
+                                let label = if expanded {
+                                    t("modrinth.show_less")
+                                } else {
+                                    t("modrinth.show_more")
+                                };
+                                if ui.button(label).clicked() {
+                                    toggle_body = true;
+                                }
+                            }
+                        });
+                }
+                if toggle_body {
+                    state.body_expanded = !expanded;
+                }
+                if let Some(error) = &state.action_error {
+                    ui.colored_label(Color32::DARK_RED, error);
+                }
+                ui.separator();
+                ui.label(RichText::new(t("modrinth.versions_heading")).strong());
+                if state.versions_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(t("modrinth.loading_versions"));
+                    });
+                } else if let Some(error) = &state.versions_error {
+                    ui.colored_label(Color32::DARK_RED, error);
+                } else if state.versions.is_empty() && !state.project_loading {
+                    ui.label(
+                        RichText::new(t("modrinth.no_versions"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+            }
+            if state.versions_loading || state.versions_error.is_some() {
+                return;
+            }
+            let cards_len = state.version_cards.len();
+            let visible_versions = state.visible_version_count.min(cards_len);
+            let mut clicked_version: Option<String> = None;
+            for card in &state.version_cards[..visible_versions] {
+                let selected = state.selected_version_id.as_deref() == Some(card.id.as_str());
+                let frame = egui::Frame::new()
+                    .fill(if selected {
+                        Color32::from_rgba_unmultiplied(177, 67, 111, 64)
+                    } else {
+                        PANEL
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            PINK_LIGHT
+                        } else {
+                            Color32::from_rgba_unmultiplied(225, 235, 250, 30)
+                        },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&card.label).strong().size(12.5).color(TEXT));
+                            let (type_key, color) = match card.version_type.as_str() {
+                                "release" => ("modrinth.version_type.release", GREEN),
+                                "beta" => (
+                                    "modrinth.version_type.beta",
+                                    Color32::from_rgb(230, 190, 110),
+                                ),
+                                "alpha" => ("modrinth.version_type.alpha", RED),
+                                _ => ("", MUTED),
+                            };
+                            if !type_key.is_empty() {
+                                ui.label(RichText::new(t(type_key)).size(10.0).color(color));
+                            }
+                        });
+                        if !card.game_versions.is_empty() {
+                            ui.label(
+                                RichText::new(tf!(
+                                    "modrinth.version_game",
+                                    versions = card.game_versions
+                                ))
+                                .size(10.5)
+                                .color(MUTED),
+                            );
+                        }
+                        if !card.loaders.is_empty() {
+                            ui.label(
+                                RichText::new(tf!(
+                                    "modrinth.version_loaders",
+                                    loaders = card.loaders
+                                ))
+                                .size(10.5)
+                                .color(MUTED),
+                            );
+                        }
+                        if let Some(file_line) = &card.file_line {
+                            ui.label(RichText::new(file_line).size(10.5).color(MUTED));
+                        }
+                        if !card.date.is_empty() {
+                            ui.label(
+                                RichText::new(tf!("modrinth.version_date", date = card.date))
+                                    .size(10.5)
+                                    .color(MUTED),
+                            );
+                        }
+                    });
+                let response = ui
+                    .interact(
+                        frame.response.rect,
+                        ui.scope_id().with(("modrinth-version", &card.id)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    clicked_version = Some(card.id.clone());
+                }
+                ui.add_space(4.0);
+            }
+            if let Some(version_id) = clicked_version {
+                state.selected_version_id = Some(version_id);
+                state.action_error = None;
+            }
+            let mut show_more_versions = false;
+            if cards_len > 0 && visible_versions < cards_len {
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    if ui
+                        .button(tf!(
+                            "modrinth.versions_show_more",
+                            shown = visible_versions,
+                            total = cards_len
+                        ))
+                        .clicked()
+                    {
+                        show_more_versions = true;
+                    }
+                });
+            }
+            if show_more_versions {
+                state.visible_version_count =
+                    (visible_versions + VERSIONS_PAGE_SIZE).min(cards_len);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_preview_limits_lines_and_characters() {
+        let body = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11";
+        let (preview, truncated) = build_body_preview(body);
+        assert!(truncated);
+        assert_eq!(preview.lines().count(), BODY_PREVIEW_MAX_LINES);
+        assert!(preview.ends_with('…'));
+
+        let short = "line 1\nline 2";
+        let (preview, truncated) = build_body_preview(short);
+        assert!(!truncated);
+        assert_eq!(preview, short);
+
+        let long_line = "a".repeat(BODY_PREVIEW_MAX_CHARS + 50);
+        let (preview, truncated) = build_body_preview(&long_line);
+        assert!(truncated);
+        assert_eq!(
+            preview.trim_end_matches('…').chars().count(),
+            BODY_PREVIEW_MAX_CHARS
+        );
+    }
+}

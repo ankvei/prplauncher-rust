@@ -35,9 +35,18 @@ pub(crate) use install::validate_pack_name;
 use install::*;
 mod import;
 mod modrinth;
+mod modrinth_api;
 pub use import::{
     curseforge_proxy_configured, inspect_import, install_import, ImportFormat,
     ImportInstallOptions, ImportPreview,
+};
+pub use modrinth_api::{
+    clean_markdown_text, fetch_modrinth_icon, get_modrinth_project, get_modrinth_versions,
+    install_modrinth_source, load_modrinth_tags, modrinth_version_install_source,
+    modrinth_version_label, modrinth_version_supported, sanitize_modrinth_pack_name,
+    search_modpacks, ModrinthInstallOptions, ModrinthInstallSource, ModrinthProject,
+    ModrinthSearchHit, ModrinthSearchPage, ModrinthSort, ModrinthTags, ModrinthVersion,
+    MODRINTH_SUPPORTED_LOADERS,
 };
 mod repair;
 #[cfg(test)]

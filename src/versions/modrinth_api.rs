@@ -205,6 +205,18 @@ pub struct ModrinthManagedMod {
     pub latest_version_label: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ModrinthSearchOptions<'a> {
+    pub project_type: ModrinthProjectType,
+    pub query: &'a str,
+    pub game_version: Option<&'a str>,
+    pub loader: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub sort: ModrinthSort,
+    pub offset: usize,
+    pub limit: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct ModrinthInstallSource {
     pub project_title: String,
@@ -248,8 +260,8 @@ pub fn build_search_url(
     offset: usize,
     limit: usize,
 ) -> String {
-    build_project_search_url(
-        ModrinthProjectType::Modpack,
+    build_project_search_url(&ModrinthSearchOptions {
+        project_type: ModrinthProjectType::Modpack,
         query,
         game_version,
         loader,
@@ -257,37 +269,34 @@ pub fn build_search_url(
         sort,
         offset,
         limit,
-    )
+    })
 }
 
-pub fn build_project_search_url(
-    project_type: ModrinthProjectType,
-    query: &str,
-    game_version: Option<&str>,
-    loader: Option<&str>,
-    category: Option<&str>,
-    sort: ModrinthSort,
-    offset: usize,
-    limit: usize,
-) -> String {
-    let mut facets = vec![vec![format!("project_type:{}", project_type.as_str())]];
-    if let Some(version) = game_version.filter(|value| !value.trim().is_empty()) {
+pub fn build_project_search_url(options: &ModrinthSearchOptions<'_>) -> String {
+    let mut facets = vec![vec![format!(
+        "project_type:{}",
+        options.project_type.as_str()
+    )]];
+    if let Some(version) = options
+        .game_version
+        .filter(|value| !value.trim().is_empty())
+    {
         facets.push(vec![format!("versions:{}", version.trim())]);
     }
-    if let Some(loader) = loader.filter(|value| !value.trim().is_empty()) {
+    if let Some(loader) = options.loader.filter(|value| !value.trim().is_empty()) {
         facets.push(vec![format!("categories:{}", loader.trim())]);
     }
-    if let Some(category) = category.filter(|value| !value.trim().is_empty()) {
+    if let Some(category) = options.category.filter(|value| !value.trim().is_empty()) {
         facets.push(vec![format!("categories:{}", category.trim())]);
     }
     let facets_json = serde_json::to_string(&facets).unwrap_or_else(|_| "[[]]".to_owned());
     format!(
         "{MODRINTH_API_BASE}/search?query={}&facets={}&index={}&offset={}&limit={}",
-        encode_query_component(query.trim()),
+        encode_query_component(options.query.trim()),
         encode_query_component(&facets_json),
-        sort.index(),
-        offset,
-        limit.clamp(1, 100)
+        options.sort.index(),
+        options.offset,
+        options.limit.clamp(1, 100)
     )
 }
 
@@ -354,8 +363,8 @@ pub fn search_mods(
     offset: usize,
     limit: usize,
 ) -> Result<ModrinthSearchPage, String> {
-    search_projects(
-        ModrinthProjectType::Mod,
+    search_projects(&ModrinthSearchOptions {
+        project_type: ModrinthProjectType::Mod,
         query,
         game_version,
         loader,
@@ -363,29 +372,11 @@ pub fn search_mods(
         sort,
         offset,
         limit,
-    )
+    })
 }
 
-pub fn search_projects(
-    project_type: ModrinthProjectType,
-    query: &str,
-    game_version: Option<&str>,
-    loader: Option<&str>,
-    category: Option<&str>,
-    sort: ModrinthSort,
-    offset: usize,
-    limit: usize,
-) -> Result<ModrinthSearchPage, String> {
-    let url = build_project_search_url(
-        project_type,
-        query,
-        game_version,
-        loader,
-        category,
-        sort,
-        offset,
-        limit,
-    );
+pub fn search_projects(options: &ModrinthSearchOptions<'_>) -> Result<ModrinthSearchPage, String> {
+    let url = build_project_search_url(options);
     api_get_json(&url)
 }
 
@@ -1700,16 +1691,16 @@ mod tests {
 
     #[test]
     fn mod_search_url_uses_mod_project_type_and_pack_compatibility_facets() {
-        let url = build_project_search_url(
-            ModrinthProjectType::Mod,
-            "sodium",
-            Some("1.21.1"),
-            Some("fabric"),
-            Some("technology"),
-            ModrinthSort::Downloads,
-            0,
-            20,
-        );
+        let url = build_project_search_url(&ModrinthSearchOptions {
+            project_type: ModrinthProjectType::Mod,
+            query: "sodium",
+            game_version: Some("1.21.1"),
+            loader: Some("fabric"),
+            category: Some("technology"),
+            sort: ModrinthSort::Downloads,
+            offset: 0,
+            limit: 20,
+        });
         let facets = url
             .split("facets=")
             .nth(1)

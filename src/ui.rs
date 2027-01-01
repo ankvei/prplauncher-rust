@@ -166,6 +166,14 @@ enum AppEvent {
         source_id: String,
         result: Result<String, String>,
     },
+    PackExportProgress {
+        version_id: String,
+        progress: InstallProgress,
+    },
+    PackExportFinished {
+        version_id: String,
+        result: Result<PathBuf, String>,
+    },
     PackModrinthUpdateLoaded {
         version_id: String,
         result: Result<Option<String>, String>,
@@ -371,6 +379,9 @@ struct PackSettingsDraft {
     modrinth: Option<InstalledModrinthInfo>,
     modrinth_update_loading: bool,
     modrinth_update: Option<Option<String>>,
+    export_format: versions::ExportFormat,
+    export_busy: bool,
+    export_progress: Option<InstallProgress>,
     launch: PackLaunchSettings,
 }
 
@@ -1149,6 +1160,9 @@ impl LauncherApp {
             modrinth,
             modrinth_update_loading: false,
             modrinth_update: None,
+            export_format: versions::ExportFormat::Prism,
+            export_busy: false,
+            export_progress: None,
             launch,
             version_id,
         });
@@ -2223,6 +2237,46 @@ impl LauncherApp {
                         }
                     }
                 }
+                AppEvent::PackExportProgress {
+                    version_id,
+                    progress,
+                } => {
+                    if let Some(draft) = self
+                        .pack_settings_draft
+                        .as_mut()
+                        .filter(|draft| draft.version_id == version_id)
+                    {
+                        draft.export_progress = Some(progress);
+                    }
+                }
+                AppEvent::PackExportFinished { version_id, result } => match result {
+                    Ok(path) => {
+                        if let Some(draft) = self
+                            .pack_settings_draft
+                            .as_mut()
+                            .filter(|draft| draft.version_id == version_id)
+                        {
+                            draft.export_busy = false;
+                            draft.export_progress = None;
+                        }
+                        let message = tf!("pack.export.completed", path = path.display());
+                        self.status = Some((message.clone(), false));
+                        self.push_console(message, false);
+                    }
+                    Err(error) => {
+                        if let Some(draft) = self
+                            .pack_settings_draft
+                            .as_mut()
+                            .filter(|draft| draft.version_id == version_id)
+                        {
+                            draft.export_busy = false;
+                            draft.export_progress = None;
+                            draft.error = Some(error.clone());
+                        }
+                        self.status = Some((error.clone(), true));
+                        self.push_console(error, true);
+                    }
+                },
                 AppEvent::PackModrinthUpdateLoaded { version_id, result } => {
                     let mut error_to_log = None;
                     if let Some(draft) = self

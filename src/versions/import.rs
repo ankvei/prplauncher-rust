@@ -887,6 +887,27 @@ fn missing_curseforge_file_ids(requested: &[u64], metadata: &[Value]) -> Vec<u64
     missing
 }
 
+fn extract_curseforge_overrides(
+    archive: &mut ZipArchive<File>,
+    root: &str,
+    manifest: &Value,
+    stage: &Path,
+) -> Result<(), String> {
+    let overrides = nonempty_string(manifest, "overrides")
+        .unwrap_or_else(|| "overrides".to_owned())
+        .trim_matches('/')
+        .to_owned();
+    safe_member_path(&overrides)?;
+    extract_selected(
+        archive,
+        &format!("{root}{overrides}/"),
+        stage,
+        &["*"],
+        true,
+        false,
+    )
+}
+
 fn install_curseforge<F>(
     archive: &mut ZipArchive<File>,
     root: &str,
@@ -899,15 +920,18 @@ fn install_curseforge<F>(
 where
     F: FnMut(InstallProgress),
 {
-    let key = api_key.map(str::trim).filter(|v| !v.is_empty());
-    if key.is_none() && !curseforge_proxy_configured() {
-        return Err("CurseForge API key is required to resolve mod files. Configure it in launcher settings.".to_owned());
-    }
     let manifest = read_archive_json(archive, &format!("{root}manifest.json"))?;
     let files = manifest
         .get("files")
         .and_then(Value::as_array)
         .ok_or("CurseForge manifest has no files list")?;
+    if files.is_empty() {
+        return extract_curseforge_overrides(archive, root, &manifest, stage);
+    }
+    let key = api_key.map(str::trim).filter(|v| !v.is_empty());
+    if key.is_none() && !curseforge_proxy_configured() {
+        return Err("CurseForge API key is required to resolve mod files. Configure it in launcher settings.".to_owned());
+    }
     let (ids, mut mod_ids) = curseforge_manifest_ids(files)?;
     let file_meta = cf_post("mods/files", "fileIds", &ids, key)?;
     let requested_file_ids = ids.iter().copied().collect::<HashSet<_>>();
@@ -1033,19 +1057,7 @@ where
             fraction: (index + 1) as f32 / total.max(1) as f32,
         });
     }
-    let overrides = nonempty_string(&manifest, "overrides")
-        .unwrap_or_else(|| "overrides".to_owned())
-        .trim_matches('/')
-        .to_owned();
-    safe_member_path(&overrides)?;
-    extract_selected(
-        archive,
-        &format!("{root}{overrides}/"),
-        stage,
-        &["*"],
-        true,
-        false,
-    )?;
+    extract_curseforge_overrides(archive, root, &manifest, stage)?;
     Ok(())
 }
 
@@ -1569,6 +1581,39 @@ mod tests {
         assert_eq!(preview.loader, "Forge");
         assert_eq!(preview.loader_version, "47.2.0");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn installs_curseforge_overrides_without_api_key_when_manifest_has_no_files() {
+        let archive_path = temp_zip(
+            "curseforge-overrides-only",
+            &[
+                (
+                    "manifest.json",
+                    r#"{"manifestType":"minecraftModpack","name":"Pack","minecraft":{"version":"1.20.1","modLoaders":[]},"files":[],"overrides":"overrides"}"#,
+                ),
+                ("overrides/mods/example.jar", "local mod"),
+            ],
+        );
+        let stage = env::temp_dir().join(format!("prp-cf-overrides-{}", unique_suffix()));
+        fs::create_dir_all(&stage).unwrap();
+        let mut archive = ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+        install_curseforge(
+            &mut archive,
+            "",
+            &stage,
+            None,
+            None,
+            &Arc::new(Mutex::new(None)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(stage.join("mods/example.jar")).unwrap(),
+            b"local mod"
+        );
+        let _ = fs::remove_dir_all(stage);
+        let _ = fs::remove_file(archive_path);
     }
 
     #[test]

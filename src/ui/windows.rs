@@ -789,8 +789,16 @@ impl LauncherApp {
                 let mut delete = false;
                 let mut copy = false;
                 let mut check_loader_versions = false;
+                let mut export_pack = false;
                 let Some(draft) = self.pack_settings_draft.as_mut() else {
-                    return (save, cancel, delete, copy, check_loader_versions);
+                    return (
+                        save,
+                        cancel,
+                        delete,
+                        copy,
+                        check_loader_versions,
+                        export_pack,
+                    );
                 };
                 egui::ScrollArea::vertical()
                     .max_height(720.0)
@@ -963,6 +971,83 @@ impl LauncherApp {
                         } else {
                             ui.label(&draft.version_id);
                         }
+                        if draft.is_modpack {
+                            ui.separator();
+                            ui.heading(t("pack.settings.export"));
+                            ui.label(
+                                if draft.export_format == versions::ExportFormat::GenericZip {
+                                    t("pack.export.full_zip_note")
+                                } else {
+                                    t("pack.export.local_files_note")
+                                },
+                            );
+                            let selected_format = match draft.export_format {
+                                versions::ExportFormat::Prism => t("pack.export.format.prism"),
+                                versions::ExportFormat::Modrinth => {
+                                    t("pack.export.format.modrinth")
+                                }
+                                versions::ExportFormat::CurseForge => {
+                                    t("pack.export.format.curseforge")
+                                }
+                                versions::ExportFormat::GenericZip => t("pack.export.format.zip"),
+                            };
+                            egui::ComboBox::from_id_salt("pack-export-format")
+                                .selected_text(selected_format)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut draft.export_format,
+                                        versions::ExportFormat::Prism,
+                                        t("pack.export.format.prism"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.export_format,
+                                        versions::ExportFormat::Modrinth,
+                                        t("pack.export.format.modrinth"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.export_format,
+                                        versions::ExportFormat::CurseForge,
+                                        t("pack.export.format.curseforge"),
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.export_format,
+                                        versions::ExportFormat::GenericZip,
+                                        t("pack.export.format.zip"),
+                                    );
+                                });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !draft.export_busy,
+                                        egui::Button::new(t("pack.export.button")).fill(PINK),
+                                    )
+                                    .clicked()
+                                {
+                                    export_pack = true;
+                                }
+                            });
+                            if draft.export_busy {
+                                if let Some(progress) = &draft.export_progress {
+                                    ui.label(format!(
+                                        "{} · {}/{} · {}",
+                                        progress.stage,
+                                        progress.completed,
+                                        progress.total,
+                                        progress.detail
+                                    ));
+                                    ui.add_sized(
+                                        [ui.available_width(), 18.0],
+                                        egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
+                                            .show_percentage(),
+                                    );
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(t("pack.export.busy"));
+                                    });
+                                }
+                            }
+                        }
                         ui.separator();
                         ui.heading(t("pack.settings.launch_configuration"));
                         let mut use_launcher_settings = draft.launch.use_launcher_memory
@@ -1062,36 +1147,61 @@ impl LauncherApp {
                         }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            if dialog_button(ui, t("common.save"), PINK) {
+                            let actions_enabled = !draft.export_busy;
+                            if ui
+                                .add_enabled(
+                                    actions_enabled,
+                                    egui::Button::new(t("common.save")).fill(PINK),
+                                )
+                                .clicked()
+                            {
                                 save = true;
                             }
-                            if dialog_button(
-                                ui,
-                                t("common.cancel"),
-                                Color32::from_rgb(30, 123, 148),
-                            ) {
+                            if ui
+                                .add_enabled(
+                                    actions_enabled,
+                                    egui::Button::new(t("common.cancel"))
+                                        .fill(Color32::from_rgb(30, 123, 148)),
+                                )
+                                .clicked()
+                            {
                                 cancel = true;
                             }
                             if draft.is_modpack
-                                && dialog_button(ui, t("pack.settings.copy"), PANEL_LIGHT)
+                                && ui
+                                    .add_enabled(
+                                        actions_enabled,
+                                        egui::Button::new(t("pack.settings.copy"))
+                                            .fill(PANEL_LIGHT),
+                                    )
+                                    .clicked()
                             {
                                 copy = true;
                             }
                             if draft.is_modpack
-                                && dialog_button(
-                                    ui,
-                                    t("pack.settings.delete"),
-                                    Color32::from_rgb(156, 48, 65),
-                                )
+                                && ui
+                                    .add_enabled(
+                                        actions_enabled,
+                                        egui::Button::new(t("pack.settings.delete"))
+                                            .fill(Color32::from_rgb(156, 48, 65)),
+                                    )
+                                    .clicked()
                             {
                                 delete = true;
                             }
                         });
                     });
-                (save, cancel, delete, copy, check_loader_versions)
+                (
+                    save,
+                    cancel,
+                    delete,
+                    copy,
+                    check_loader_versions,
+                    export_pack,
+                )
             });
         let close = modal.should_close();
-        let (save, cancel, delete, copy, check_loader_versions) = modal.inner;
+        let (save, cancel, delete, copy, check_loader_versions, export_pack) = modal.inner;
         if browse_pack_java {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Java", &["exe"])
@@ -1107,13 +1217,17 @@ impl LauncherApp {
                 draft.launch.java_path = None;
             }
         }
-        if delete && !self.pack_settings_busy {
+        let export_busy = self
+            .pack_settings_draft
+            .as_ref()
+            .is_some_and(|draft| draft.export_busy);
+        if delete && !self.pack_settings_busy && !export_busy {
             if let Some(draft) = self.pack_settings_draft.as_ref() {
                 self.delete_pack_pending = Some(draft.version_id.clone());
             }
             self.pack_settings_open = false;
             self.pack_settings_draft = None;
-        } else if copy && !self.pack_settings_busy {
+        } else if copy && !self.pack_settings_busy && !export_busy {
             let source_id = self
                 .pack_settings_draft
                 .as_ref()
@@ -1121,7 +1235,7 @@ impl LauncherApp {
             if let Some(source_id) = source_id {
                 self.open_pack_copy_dialog(source_id);
             }
-        } else if (close || cancel) && !self.pack_settings_busy {
+        } else if (close || cancel) && !self.pack_settings_busy && !export_busy {
             self.pack_settings_open = false;
             self.pack_settings_draft = None;
         }
@@ -1131,9 +1245,67 @@ impl LauncherApp {
         if check_modrinth_updates {
             self.check_pack_modrinth_updates(ctx);
         }
-        if save {
+        if export_pack && !export_busy {
+            self.start_pack_export(ctx);
+        }
+        if save && !export_busy {
             self.save_pack_settings(ctx);
         }
+    }
+
+    fn start_pack_export(&mut self, ctx: &egui::Context) {
+        if self.pack_settings_busy || self.pack_delete_busy || self.launch_in_progress {
+            return;
+        }
+        let Some(draft) = self.pack_settings_draft.as_ref() else {
+            return;
+        };
+        if !draft.is_modpack || draft.export_busy {
+            return;
+        }
+        let version_id = draft.version_id.clone();
+        let format = draft.export_format;
+        let extension = format.extension();
+        let description = match format {
+            versions::ExportFormat::Prism => t("pack.export.format.prism"),
+            versions::ExportFormat::Modrinth => t("pack.export.format.modrinth"),
+            versions::ExportFormat::CurseForge => t("pack.export.format.curseforge"),
+            versions::ExportFormat::GenericZip => t("pack.export.format.zip"),
+        };
+        let Some(destination) = rfd::FileDialog::new()
+            .add_filter(description, &[extension])
+            .set_file_name(format!("{version_id}.{extension}"))
+            .save_file()
+        else {
+            return;
+        };
+        if let Some(draft) = self.pack_settings_draft.as_mut() {
+            draft.export_busy = true;
+            draft.export_progress = None;
+            draft.error = None;
+        }
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let sender = self.sender.clone();
+        let progress_sender = sender.clone();
+        let ctx = ctx.clone();
+        let progress_ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::export_modpack_with_progress(
+                &minecraft_dir,
+                &version_id,
+                &destination,
+                format,
+                |progress| {
+                    let _ = progress_sender.send(AppEvent::PackExportProgress {
+                        version_id: version_id.clone(),
+                        progress,
+                    });
+                    progress_ctx.request_repaint();
+                },
+            );
+            let _ = sender.send(AppEvent::PackExportFinished { version_id, result });
+            ctx.request_repaint();
+        });
     }
 
     fn check_pack_modrinth_updates(&mut self, ctx: &egui::Context) {

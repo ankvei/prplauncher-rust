@@ -33,9 +33,11 @@ mod catalog;
 mod install;
 pub(crate) use install::validate_pack_name;
 use install::*;
+mod export;
 mod import;
 mod modrinth;
 mod modrinth_api;
+pub use export::{export_modpack_with_progress, ExportFormat};
 pub use import::{
     curseforge_proxy_configured, inspect_import, install_import, ImportFormat,
     ImportInstallOptions, ImportPreview,

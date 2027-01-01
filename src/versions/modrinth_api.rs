@@ -106,6 +106,20 @@ pub struct ModrinthProject {
     pub followers: u64,
     #[serde(default)]
     pub icon_url: Option<String>,
+    #[serde(default)]
+    pub gallery: Vec<ModrinthGalleryImage>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ModrinthGalleryImage {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub featured: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -149,6 +163,8 @@ pub struct ModrinthVersion {
     #[serde(default)]
     pub date_published: String,
     #[serde(default)]
+    pub changelog: String,
+    #[serde(default)]
     pub files: Vec<ModrinthVersionFile>,
 }
 
@@ -175,6 +191,8 @@ pub struct ModrinthTags {
     pub game_versions: Vec<String>,
     pub categories: Vec<String>,
     pub mod_categories: Vec<String>,
+    pub resourcepack_categories: Vec<String>,
+    pub shader_categories: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -182,13 +200,19 @@ pub enum ModrinthProjectType {
     #[default]
     Modpack,
     Mod,
+    Resourcepack,
+    Shader,
+    /// Datapacks are exposed by Modrinth as `mod` projects in the `datapack` category.
+    Datapack,
 }
 
 impl ModrinthProjectType {
     fn as_str(self) -> &'static str {
         match self {
             Self::Modpack => "modpack",
-            Self::Mod => "mod",
+            Self::Mod | Self::Datapack => "mod",
+            Self::Resourcepack => "resourcepack",
+            Self::Shader => "shader",
         }
     }
 }
@@ -232,6 +256,13 @@ pub struct ModrinthInstallOptions<'a> {
     pub use_launcher_memory: bool,
     pub memory_mb: u32,
     pub tl_skin_cape: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModrinthContentKind {
+    Resourcepack,
+    Shaderpack,
+    Datapack,
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -286,7 +317,9 @@ pub fn build_project_search_url(options: &ModrinthSearchOptions<'_>) -> String {
     if let Some(loader) = options.loader.filter(|value| !value.trim().is_empty()) {
         facets.push(vec![format!("categories:{}", loader.trim())]);
     }
-    if let Some(category) = options.category.filter(|value| !value.trim().is_empty()) {
+    if options.project_type == ModrinthProjectType::Datapack {
+        facets.push(vec!["categories:datapack".to_owned()]);
+    } else if let Some(category) = options.category.filter(|value| !value.trim().is_empty()) {
         facets.push(vec![format!("categories:{}", category.trim())]);
     }
     let facets_json = serde_json::to_string(&facets).unwrap_or_else(|_| "[[]]".to_owned());
@@ -404,6 +437,8 @@ pub fn load_modrinth_tags() -> Result<ModrinthTags, String> {
     }
     let mut categories: Vec<String> = Vec::new();
     let mut mod_categories: Vec<String> = Vec::new();
+    let mut resourcepack_categories: Vec<String> = Vec::new();
+    let mut shader_categories: Vec<String> = Vec::new();
     for tag in category_tags {
         if tag.name.trim().is_empty() {
             continue;
@@ -411,6 +446,8 @@ pub fn load_modrinth_tags() -> Result<ModrinthTags, String> {
         let destination = match tag.project_type.as_str() {
             "modpack" => &mut categories,
             "mod" => &mut mod_categories,
+            "resourcepack" => &mut resourcepack_categories,
+            "shader" => &mut shader_categories,
             _ => continue,
         };
         if !destination.iter().any(|existing| existing == &tag.name) {
@@ -419,10 +456,14 @@ pub fn load_modrinth_tags() -> Result<ModrinthTags, String> {
     }
     categories.sort();
     mod_categories.sort();
+    resourcepack_categories.sort();
+    shader_categories.sort();
     Ok(ModrinthTags {
         game_versions,
         categories,
         mod_categories,
+        resourcepack_categories,
+        shader_categories,
     })
 }
 
@@ -447,6 +488,15 @@ pub fn get_modrinth_versions(
     game_version: Option<&str>,
     loader: Option<&str>,
 ) -> Result<Vec<ModrinthVersion>, String> {
+    get_modrinth_versions_for_type(id_or_slug, game_version, loader, false)
+}
+
+pub fn get_modrinth_versions_for_type(
+    id_or_slug: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    allow_other_loaders: bool,
+) -> Result<Vec<ModrinthVersion>, String> {
     let mut url = format!(
         "{MODRINTH_API_BASE}/project/{}/version",
         encode_path_segment(id_or_slug.trim())
@@ -469,7 +519,7 @@ pub fn get_modrinth_versions(
     let versions: Vec<ModrinthVersion> = api_get_json(&url)?;
     Ok(versions
         .into_iter()
-        .filter(modrinth_version_supported)
+        .filter(|version| modrinth_version_supported(version) || allow_other_loaders)
         .collect())
 }
 
@@ -1631,6 +1681,271 @@ pub fn install_modrinth_mod(
     result
 }
 
+fn ensure_content_directory(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(tf!(
+            "file.error.read",
+            path = path.display(),
+            error = "not a regular directory"
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(path)
+            .map_err(|error| tf!("download.error.create_folder", error = error)),
+        Err(error) => Err(tf!("file.error.read", path = path.display(), error = error)),
+    }
+}
+
+fn safe_zip_filename(value: &str) -> Result<String, String> {
+    let name = value.trim();
+    if name.is_empty()
+        || name.len() > 240
+        || name == "."
+        || name == ".."
+        || !name.to_ascii_lowercase().ends_with(".zip")
+        || name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+    {
+        return Err(tf!("modrinth.error.invalid_content_filename", file = value));
+    }
+    Ok(name.to_owned())
+}
+
+pub fn install_modrinth_content(
+    minecraft_dir: &Path,
+    profile_id: &str,
+    version: &ModrinthVersion,
+    kind: ModrinthContentKind,
+) -> Result<String, String> {
+    validate_pack_name(profile_id)?;
+    if version.project_id.trim().is_empty() || version.id.trim().is_empty() {
+        return Err(t("modrinth.error.invalid_mod_version").to_owned());
+    }
+    let game_version = super::inspect_modpack_version(minecraft_dir, profile_id)?.game_version;
+    if game_version.trim().is_empty() {
+        return Err(t("modrinth.manager.profile_unknown").to_owned());
+    }
+    if !version.game_versions.is_empty()
+        && !version
+            .game_versions
+            .iter()
+            .any(|version| version == &game_version)
+    {
+        return Err(tf!("modrinth.mods.incompatible_game", game = game_version));
+    }
+    let file = version
+        .files
+        .iter()
+        .find(|file| file.primary && file.filename.to_ascii_lowercase().ends_with(".zip"))
+        .or_else(|| {
+            version
+                .files
+                .iter()
+                .find(|file| file.filename.to_ascii_lowercase().ends_with(".zip"))
+        })
+        .ok_or_else(|| t("modrinth.error.invalid_content_file").to_owned())?;
+    validate_modrinth_file_metadata(file)?;
+    let file_name = safe_zip_filename(&file.filename)?;
+    let profile_dir = minecraft_dir.join("versions").join(profile_id);
+    let destination_dir = match kind {
+        ModrinthContentKind::Resourcepack => profile_dir.join("resourcepacks"),
+        ModrinthContentKind::Shaderpack => profile_dir.join("shaderpacks"),
+        ModrinthContentKind::Datapack => minecraft_dir.join(".prplauncher").join("datapacks"),
+    };
+    ensure_content_directory(&destination_dir)?;
+    let destination = destination_dir.join(&file_name);
+    if destination.exists() {
+        return Err(tf!("modrinth.error.content_file_exists", file = file_name));
+    }
+    let temporary = destination_dir.join(format!(".{file_name}.{}.part", unique_suffix()));
+    let result = (|| {
+        let url = validate_modrinth_cdn_url(&file.url)?;
+        let mut response = modrinth_http_agent()
+            .get(&url)
+            .header("User-Agent", MODRINTH_USER_AGENT)
+            .call()
+            .map_err(|error| map_modrinth_request_error(&url, error))?;
+        let mut output = File::create(&temporary)
+            .map_err(|error| tf!("download.error.create_temp", error = error))?;
+        let mut sha1 = Sha1::new();
+        let mut sha512 = Sha512::new();
+        let mut downloaded = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut reader = response.body_mut().as_reader();
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|error| tf!("download.error.interrupted", url = url, error = error))?;
+            if count == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(count as u64);
+            if downloaded > file.size || downloaded > MAX_DOWNLOAD_BYTES {
+                return Err(tf!("download.error.size_exceeds", url = url));
+            }
+            output
+                .write_all(&buffer[..count])
+                .map_err(|error| tf!("download.error.write", error = error))?;
+            sha1.update(&buffer[..count]);
+            sha512.update(&buffer[..count]);
+        }
+        output
+            .flush()
+            .map_err(|error| tf!("download.error.flush", error = error))?;
+        drop(output);
+        if downloaded != file.size {
+            return Err(tf!("download.error.size_mismatch", url = url));
+        }
+        let actual_sha1 = format_sha1(sha1.finalize().as_slice());
+        let actual_sha512 = format_sha512_hex(sha512.finalize().as_slice());
+        if file
+            .hashes
+            .sha1
+            .as_deref()
+            .is_some_and(|expected| !actual_sha1.eq_ignore_ascii_case(expected))
+            || file
+                .hashes
+                .sha512
+                .as_deref()
+                .is_some_and(|expected| !actual_sha512.eq_ignore_ascii_case(expected))
+        {
+            return Err(tf!("mrpack.error.hash_mismatch", path = file_name));
+        }
+        fs::rename(&temporary, &destination).map_err(|error| {
+            tf!(
+                "file.error.finalize",
+                path = destination.display(),
+                error = error
+            )
+        })?;
+        Ok(file_name.clone())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub fn list_modrinth_datapacks(minecraft_dir: &Path) -> Vec<String> {
+    let directory = minecraft_dir.join(".prplauncher").join("datapacks");
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let metadata = entry.file_type().ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (metadata.is_file()
+                && !metadata.is_symlink()
+                && name.to_ascii_lowercase().ends_with(".zip"))
+            .then_some(name)
+        })
+        .collect::<Vec<_>>();
+    files.sort_by_key(|name| name.to_ascii_lowercase());
+    files
+}
+
+pub fn copy_modrinth_datapack_to_world(
+    minecraft_dir: &Path,
+    profile_id: &str,
+    file_name: &str,
+    world_name: &str,
+) -> Result<String, String> {
+    validate_pack_name(profile_id)?;
+    let file_name = safe_zip_filename(file_name)?;
+    let world_name = world_name.trim();
+    if world_name.is_empty()
+        || world_name == "."
+        || world_name == ".."
+        || world_name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return Err(t("modrinth.error.invalid_world").to_owned());
+    }
+    let library_dir = minecraft_dir.join(".prplauncher").join("datapacks");
+    let source = library_dir.join(&file_name);
+    let source_meta = fs::symlink_metadata(&source)
+        .map_err(|error| tf!("file.error.read", path = source.display(), error = error))?;
+    if !source_meta.is_file() || source_meta.file_type().is_symlink() {
+        return Err(tf!(
+            "file.error.read",
+            path = source.display(),
+            error = "not a regular file"
+        ));
+    }
+    let game_dir = crate::launcher::profile_game_directory(minecraft_dir, profile_id);
+    let saves_dir = game_dir.join("saves");
+    let saves_meta = fs::symlink_metadata(&saves_dir).map_err(|error| {
+        tf!(
+            "modrinth.error.world_not_found",
+            world = world_name,
+            error = error
+        )
+    })?;
+    if !saves_meta.is_dir() || saves_meta.file_type().is_symlink() {
+        return Err(t("modrinth.error.invalid_world").to_owned());
+    }
+    let save_dir = saves_dir.join(world_name);
+    let save_meta = fs::symlink_metadata(&save_dir).map_err(|error| {
+        tf!(
+            "modrinth.error.world_not_found",
+            world = world_name,
+            error = error
+        )
+    })?;
+    if !save_meta.is_dir() || save_meta.file_type().is_symlink() {
+        return Err(t("modrinth.error.invalid_world").to_owned());
+    }
+    let target_dir = save_dir.join("datapacks");
+    ensure_content_directory(&target_dir)?;
+    let target = target_dir.join(&file_name);
+    if target.exists() {
+        return Err(tf!(
+            "modrinth.error.datapack_exists_in_world",
+            file = file_name,
+            world = world_name
+        ));
+    }
+    let temporary = target_dir.join(format!(".{file_name}.{}.part", unique_suffix()));
+    fs::copy(&source, &temporary).map_err(|error| {
+        tf!(
+            "file.error.write",
+            path = temporary.display(),
+            error = error
+        )
+    })?;
+    fs::rename(&temporary, &target).map_err(|error| {
+        tf!(
+            "file.error.finalize",
+            path = target.display(),
+            error = error
+        )
+    })?;
+    Ok(file_name)
+}
+
+pub fn list_profile_worlds(minecraft_dir: &Path, profile_id: &str) -> Vec<String> {
+    if validate_pack_name(profile_id).is_err() {
+        return Vec::new();
+    }
+    let saves = crate::launcher::profile_game_directory(minecraft_dir, profile_id).join("saves");
+    let Ok(entries) = fs::read_dir(saves) else {
+        return Vec::new();
+    };
+    let mut worlds = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let metadata = entry.file_type().ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (metadata.is_dir() && !metadata.is_symlink()).then_some(name)
+        })
+        .collect::<Vec<_>>();
+    worlds.sort_by_key(|name| name.to_lowercase());
+    worlds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1717,6 +2032,107 @@ mod tests {
                 ["categories:technology"]
             ])
         );
+    }
+
+    #[test]
+    fn specialized_catalog_search_uses_correct_project_facets() {
+        for (project_type, expected) in [
+            (ModrinthProjectType::Resourcepack, "resourcepack"),
+            (ModrinthProjectType::Shader, "shader"),
+        ] {
+            let url = build_project_search_url(&ModrinthSearchOptions {
+                project_type,
+                query: "test",
+                game_version: None,
+                loader: None,
+                category: None,
+                sort: ModrinthSort::Relevance,
+                offset: 0,
+                limit: 20,
+            });
+            let facets = url
+                .split("facets=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            let value: Value = serde_json::from_str(&percent_decode(facets)).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!([[format!("project_type:{expected}")]])
+            );
+        }
+        let url = build_project_search_url(&ModrinthSearchOptions {
+            project_type: ModrinthProjectType::Datapack,
+            query: "test",
+            game_version: Some("1.21.1"),
+            loader: None,
+            category: None,
+            sort: ModrinthSort::Relevance,
+            offset: 0,
+            limit: 20,
+        });
+        let facets = url
+            .split("facets=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let value: Value = serde_json::from_str(&percent_decode(facets)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!([
+                ["project_type:mod"],
+                ["versions:1.21.1"],
+                ["categories:datapack"]
+            ])
+        );
+    }
+
+    #[test]
+    fn specialized_project_gallery_is_deserialized() {
+        let project: ModrinthProject = serde_json::from_str(
+            r#"{"title":"Pack","gallery":[{"url":"https://cdn.modrinth.com/data/x/gallery/banner.png","featured":true,"title":"Banner","description":"Preview"}]}"#,
+        ).unwrap();
+        assert_eq!(project.gallery.len(), 1);
+        assert!(project.gallery[0].featured);
+        assert_eq!(project.gallery[0].title.as_deref(), Some("Banner"));
+    }
+
+    #[test]
+    fn content_zip_names_reject_paths_and_non_zip_files() {
+        assert_eq!(safe_zip_filename("pack.zip").unwrap(), "pack.zip");
+        for invalid in [
+            "../pack.zip",
+            "folder\\pack.zip",
+            "notes.txt",
+            "",
+            "bad?.zip",
+        ] {
+            assert!(safe_zip_filename(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn datapack_library_copy_installs_into_the_selected_world() {
+        let root = std::env::temp_dir().join(format!(
+            "prplauncher-datapack-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let library = root.join(".prplauncher/datapacks");
+        let world = root.join("saves/test-world");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&world).unwrap();
+        fs::write(library.join("pack.zip"), b"datapack archive").unwrap();
+        copy_modrinth_datapack_to_world(&root, "test-profile", "pack.zip", "test-world").unwrap();
+        assert_eq!(
+            fs::read(world.join("datapacks/pack.zip")).unwrap(),
+            b"datapack archive"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

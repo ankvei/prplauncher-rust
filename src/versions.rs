@@ -43,13 +43,15 @@ pub use import::{
     ImportInstallOptions, ImportPreview,
 };
 pub use modrinth_api::{
-    check_modrinth_mod_updates, clean_markdown_text, fetch_modrinth_icon, get_modrinth_project,
-    get_modrinth_version, get_modrinth_versions, install_modrinth_mod, install_modrinth_source,
-    load_modrinth_tags, modrinth_version_install_source, modrinth_version_label,
-    modrinth_version_supported, sanitize_modrinth_pack_name, search_modpacks, search_mods,
-    ModrinthInstallOptions, ModrinthInstallSource, ModrinthManagedMod, ModrinthProject,
-    ModrinthSearchHit, ModrinthSearchPage, ModrinthSort, ModrinthTags, ModrinthVersion,
-    MODRINTH_SUPPORTED_LOADERS,
+    check_modrinth_mod_updates, clean_markdown_text, copy_modrinth_datapack_to_world,
+    fetch_modrinth_icon, get_modrinth_project, get_modrinth_version, get_modrinth_versions,
+    get_modrinth_versions_for_type, install_modrinth_content, install_modrinth_mod,
+    install_modrinth_source, list_modrinth_datapacks, list_profile_worlds, load_modrinth_tags,
+    modrinth_version_install_source, modrinth_version_label, modrinth_version_supported,
+    sanitize_modrinth_pack_name, search_modpacks, search_mods, search_projects,
+    ModrinthContentKind, ModrinthInstallOptions, ModrinthInstallSource, ModrinthManagedMod,
+    ModrinthProject, ModrinthProjectType, ModrinthSearchHit, ModrinthSearchOptions,
+    ModrinthSearchPage, ModrinthSort, ModrinthTags, ModrinthVersion, MODRINTH_SUPPORTED_LOADERS,
 };
 mod repair;
 #[cfg(test)]
@@ -3048,7 +3050,8 @@ where
     if total == 0 {
         return Ok(());
     }
-    let worker_count = total.min(8);
+    // Keep connection pressure modest; some third-party library mirrors reject bursts.
+    let worker_count = total.min(4);
     let jobs = Arc::new(jobs);
     let next = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
@@ -3172,6 +3175,48 @@ fn write_bytes_atomically(destination: &Path, bytes: &[u8]) -> Result<(), String
     Ok(())
 }
 
+fn request_download_with_retries(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut last_error = None;
+    for attempt in 0..4 {
+        match http_agent()
+            .get(url)
+            .header(
+                "User-Agent",
+                "prplauncher/0.1.0 (Minecraft modpack installer)",
+            )
+            .call()
+        {
+            Ok(response) => return Ok(response),
+            Err(error @ ureq::Error::StatusCode(_)) => {
+                return Err(tf!(
+                    "download.error.request_failed",
+                    url = url,
+                    error = error
+                ));
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 3 {
+                    let delay = Duration::from_millis(500 * (1 << attempt));
+                    let deadline = Instant::now() + delay;
+                    while Instant::now() < deadline {
+                        check_install_cancelled()?;
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+    let error = last_error
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "request failed".to_owned());
+    Err(tf!(
+        "download.error.request_failed",
+        url = url,
+        error = error
+    ))
+}
+
 fn download_to_file<F>(
     url: &str,
     destination: &Path,
@@ -3221,14 +3266,7 @@ where
         DOWNLOAD_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let url = require_https_url(url)?;
-    let mut response = http_agent()
-        .get(&url)
-        .header(
-            "User-Agent",
-            "prplauncher/0.1.0 (Minecraft modpack installer)",
-        )
-        .call()
-        .map_err(|error| tf!("download.error.request_failed", url = url, error = error))?;
+    let mut response = request_download_with_retries(&url)?;
     let advertised_size = response
         .headers()
         .get("content-length")

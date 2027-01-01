@@ -1,0 +1,7 @@
+# Fast shortcuts for use from a Visual Studio Developer PowerShell.
+# scripts/dev.ps1 loads the matching MSVC environment when running from a normal shell.
+[alias]
+check-msvc = "check --target x86_64-pc-windows-msvc"
+build-msvc = "build --target x86_64-pc-windows-msvc"
+release-msvc = "build --release --target x86_64-pc-windows-msvc"
+test-msvc = "test --target x86_64-pc-windows-msvc"

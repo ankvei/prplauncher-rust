@@ -31,13 +31,27 @@ Some CurseForge files require a user-provided API key or a manual browser downlo
 
 ## Build from source
 
-On Windows with the stable Rust toolchain for the x64 MSVC target, run:
+Install the stable Rust toolchain and Visual Studio Build Tools 2022 with the **Desktop development with C++** workload. The workload provides the MSVC linker and Windows SDK.
+
+Use the project script for release builds and for incremental MSVC debug builds, checks, tests, or a debug run. It loads the Visual Studio developer environment automatically:
 
 ```powershell
-cargo build --release
+.\scripts\dev.ps1 -Task release
+.\scripts\dev.ps1 -Task check
+.\scripts\dev.ps1 -Task build
+.\scripts\dev.ps1 -Task test
+.\scripts\dev.ps1 -Task run
 ```
 
-The executable is created at `target\release\prplauncher.exe`.
+Debug runs use `RUST_BACKTRACE=full` and write the launcher's in-app console to `%APPDATA%\.minecraft\.prplauncher\logs\launcher-debug-*.log`. To collect those logs together with Minecraft `latest.log`, crash reports, and environment details:
+
+```powershell
+.\scripts\collect-debug.ps1
+# For a non-default game folder:
+.\scripts\collect-debug.ps1 -MinecraftDir "D:\Games\.minecraft"
+```
+
+The collector includes recent launcher/debug build logs and Minecraft logs. Review the generated archive before sharing it: logs can contain usernames, local paths, server addresses, or chat. Scripted binaries are created at `target\x86_64-pc-windows-msvc\release\prplauncher.exe` (release) and `target\x86_64-pc-windows-msvc\debug\prplauncher.exe` (debug).
 
 ## License
 

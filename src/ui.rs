@@ -20,13 +20,14 @@ use crate::versions::{
 };
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod components;
 mod modrinth;
@@ -46,6 +47,35 @@ const CONSOLE: Color32 = Color32::from_rgba_unmultiplied_const(9, 12, 18, 220);
 const RED: Color32 = Color32::from_rgb(255, 133, 145);
 const GREEN: Color32 = Color32::from_rgb(145, 220, 173);
 const MAX_CONSOLE_LINES: usize = 900;
+
+fn open_debug_log(settings: &LauncherSettings) -> Option<File> {
+    if !cfg!(debug_assertions) || std::env::var_os("PRP_DEBUG_LOG").is_none() {
+        return None;
+    }
+    let directory = settings.minecraft_dir.join(".prplauncher").join("logs");
+    if let Err(error) = fs::create_dir_all(&directory) {
+        eprintln!(
+            "Could not create debug log folder {}: {error}",
+            directory.display()
+        );
+        return None;
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let path = directory.join(format!("launcher-debug-{timestamp}.log"));
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "PRP Launcher debug session started ({timestamp})");
+            Some(file)
+        }
+        Err(error) => {
+            eprintln!("Could not open debug log {}: {error}", path.display());
+            None
+        }
+    }
+}
 const MAX_CREATE_WINDOWS: usize = 5;
 
 #[derive(Clone)]
@@ -216,6 +246,10 @@ enum AppEvent {
         result: Result<Vec<versions::ModrinthManagedMod>, String>,
     },
     ModrinthModActionFinished {
+        profile_id: String,
+        result: Result<String, String>,
+    },
+    ModrinthContentActionFinished {
         profile_id: String,
         result: Result<String, String>,
     },
@@ -449,7 +483,19 @@ enum ModrinthTab {
     #[default]
     Modpacks,
     Mods,
+    Resourcepacks,
+    Shaderpacks,
+    Datapacks,
     Manager,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModrinthDetailTab {
+    #[default]
+    Description,
+    Gallery,
+    Changelog,
+    Versions,
 }
 
 struct ModrinthWindowState {
@@ -466,6 +512,8 @@ struct ModrinthWindowState {
     game_versions: Vec<String>,
     categories: Vec<String>,
     mod_categories: Vec<String>,
+    resourcepack_categories: Vec<String>,
+    shader_categories: Vec<String>,
     search_results: Vec<versions::ModrinthSearchHit>,
     total_hits: usize,
     search_loading: bool,
@@ -477,6 +525,8 @@ struct ModrinthWindowState {
     project: Option<versions::ModrinthProject>,
     project_body: Option<modrinth::ProjectBody>,
     body_expanded: bool,
+    detail_tab: ModrinthDetailTab,
+    selected_datapack_world: Option<String>,
     project_loading: bool,
     project_error: Option<String>,
     project_generation: u64,
@@ -514,6 +564,8 @@ impl Default for ModrinthWindowState {
             game_versions: Vec::new(),
             categories: Vec::new(),
             mod_categories: Vec::new(),
+            resourcepack_categories: Vec::new(),
+            shader_categories: Vec::new(),
             search_results: Vec::new(),
             total_hits: 0,
             search_loading: false,
@@ -525,6 +577,8 @@ impl Default for ModrinthWindowState {
             project: None,
             project_body: None,
             body_expanded: false,
+            detail_tab: ModrinthDetailTab::Description,
+            selected_datapack_world: None,
             project_loading: false,
             project_error: None,
             project_generation: 0,
@@ -583,6 +637,7 @@ struct LauncherApp {
     packs: Vec<ModpackInfo>,
     nickname: String,
     console: VecDeque<ConsoleLine>,
+    debug_log: Option<File>,
     icons: IconTextures,
     sender: Sender<AppEvent>,
     receiver: Receiver<AppEvent>,
@@ -704,6 +759,7 @@ impl LauncherApp {
         let (sender, receiver) = mpsc::channel();
         let (modrinth_icon, modrinth_hover_icon) =
             load_modrinth_icon_variants(&cc.egui_ctx, include_bytes!("icons/modrinth.png"));
+        let debug_log = open_debug_log(&settings);
         let mut app = Self {
             directory_edit: settings.minecraft_dir.display().to_string(),
             settings,
@@ -711,6 +767,7 @@ impl LauncherApp {
             packs,
             nickname,
             console: VecDeque::new(),
+            debug_log,
             icons: IconTextures {
                 folder: load_tinted_icon(
                     &cc.egui_ctx,
@@ -840,10 +897,17 @@ impl LauncherApp {
     }
 
     fn push_console(&mut self, text: impl Into<String>, is_error: bool) {
-        self.console.push_back(ConsoleLine {
-            text: text.into(),
-            is_error,
-        });
+        let text = text.into();
+        if let Some(log) = self.debug_log.as_mut() {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let level = if is_error { "ERROR" } else { "INFO" };
+            let _ = writeln!(log, "[{timestamp}] [{level}] {text}");
+            let _ = log.flush();
+        }
+        self.console.push_back(ConsoleLine { text, is_error });
         while self.console.len() > MAX_CONSOLE_LINES {
             self.console.pop_front();
         }
@@ -2675,6 +2739,23 @@ impl LauncherApp {
                             }
                             Err(error) => {
                                 self.modrinth.manager_error = Some(error.clone());
+                                self.modrinth.action_error = Some(error.clone());
+                                self.status = Some((error.clone(), true));
+                                self.push_console(error, true);
+                            }
+                        }
+                    }
+                }
+                AppEvent::ModrinthContentActionFinished { profile_id, result } => {
+                    self.modrinth.mod_action_busy = false;
+                    if profile_id == self.settings.selected_modpack {
+                        match result {
+                            Ok(file_name) => {
+                                let message = tf!("modrinth.content.saved", file = file_name);
+                                self.status = Some((message.clone(), false));
+                                self.push_console(message, false);
+                            }
+                            Err(error) => {
                                 self.modrinth.action_error = Some(error.clone());
                                 self.status = Some((error.clone(), true));
                                 self.push_console(error, true);

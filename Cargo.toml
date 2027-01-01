@@ -23,5 +23,13 @@ rfd = { version = "0.18.0", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 window-vibrancy = "0.6"
 
+[profile.dev]
+debug = 2
+incremental = true
+
+[profile.test]
+debug = 2
+incremental = true
+
 [build-dependencies]
 winresource = "0.1.34"

@@ -773,7 +773,7 @@ mod tests {
                 "id": version_id,
                 "type": "modified",
                 "mainClass": "net.minecraft.client.main.Main",
-                "inheritsFrom": "1.20.1",
+                "jar": "",
                 "libraries": [{
                     "name": "net.fabricmc:fabric-loader:0.15.11",
                     "downloads": {"artifact": {
@@ -900,6 +900,8 @@ mod tests {
         export_modpack(&minecraft, &version_id, &generic, ExportFormat::GenericZip).unwrap();
         let preview = super::super::inspect_import(&generic).unwrap();
         assert_eq!(preview.format, ImportFormat::GenericZip);
+        assert_eq!(preview.game_version, "1.20.1");
+        assert_eq!(preview.loader, "Fabric");
         assert_eq!(archive_entry(&generic, "mods/example.jar"), b"mod bytes");
         assert_eq!(
             archive_entry(&generic, "versions/ExportTestPack/ExportTestPack.jar"),

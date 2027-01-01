@@ -330,7 +330,8 @@ fn parse_profile_json(value: &Value, id_hint: &str) -> Option<ImportProfile> {
         return None;
     }
     let libraries = value.get("libraries").and_then(Value::as_array);
-    let mut game_version = nonempty_string(value, "inheritsFrom");
+    let mut game_version =
+        nonempty_string(value, "inheritsFrom").or_else(|| nonempty_string(value, "jar"));
     let mut loader = ("Vanilla".to_owned(), "Vanilla".to_owned());
     if let Some(libraries) = libraries {
         for library in libraries
@@ -385,6 +386,60 @@ fn parse_profile_json(value: &Value, id_hint: &str) -> Option<ImportProfile> {
     })
 }
 
+#[derive(Clone, Debug)]
+struct TlauncherImportProfileInfo {
+    game_version: String,
+    loader: Option<String>,
+    loader_version: Option<String>,
+}
+
+fn parse_tlauncher_import_profile(value: &Value) -> Option<TlauncherImportProfileInfo> {
+    let version = value.get("modpack")?.get("version")?;
+    let game_version = nonempty_string(version.get("gameVersionDTO")?, "name")?;
+    let loader = version
+        .get("minecraftVersionTypes")
+        .and_then(Value::as_array)
+        .and_then(|loaders| loaders.first())
+        .and_then(|loader| nonempty_string(loader, "name"))
+        .and_then(|loader| match loader.to_ascii_lowercase().as_str() {
+            "vanilla" => Some("Vanilla".to_owned()),
+            "fabric" => Some("Fabric".to_owned()),
+            "forge" => Some("Forge".to_owned()),
+            "neoforge" => Some("NeoForge".to_owned()),
+            "quilt" => Some("Quilt".to_owned()),
+            _ => None,
+        });
+    let loader_version = version
+        .get("minecraftVersionName")
+        .and_then(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("name").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(TlauncherImportProfileInfo {
+        game_version,
+        loader,
+        loader_version,
+    })
+}
+
+fn candidate_id_for_tlauncher_additional(relative: &str) -> Option<String> {
+    let path = safe_member_path(relative).ok()?;
+    let components = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .collect::<Vec<_>>();
+    match components.as_slice() {
+        ["versions", directory, file] if file.eq_ignore_ascii_case("TLauncherAdditional.json") => {
+            Some((*directory).to_owned())
+        }
+        _ => None,
+    }
+}
+
 fn candidate_id_for_path(relative: &str) -> Option<String> {
     let path = safe_member_path(relative).ok()?;
     let components = path
@@ -407,6 +462,7 @@ fn candidate_id_for_path(relative: &str) -> Option<String> {
 fn parse_generic(archive: &mut ZipArchive<File>, root: &str) -> Result<ImportPreview, String> {
     let names = archive.file_names().map(str::to_owned).collect::<Vec<_>>();
     let mut profiles = Vec::new();
+    let mut tla_profiles = HashMap::new();
     let mut count = 0;
     for name in names {
         let Some(relative) = name.strip_prefix(root) else {
@@ -421,6 +477,14 @@ fn parse_generic(archive: &mut ZipArchive<File>, root: &str) -> Result<ImportPre
         {
             count += 1;
         }
+        if let Some(profile_id) = candidate_id_for_tlauncher_additional(relative) {
+            if let Ok(value) = read_archive_json(archive, &name) {
+                if let Some(metadata) = parse_tlauncher_import_profile(&value) {
+                    tla_profiles.insert(profile_id, metadata);
+                }
+            }
+            continue;
+        }
         let id_hint = if !relative.contains('/') && relative.ends_with(".json") {
             relative.strip_suffix(".json").map(str::to_owned)
         } else {
@@ -431,6 +495,32 @@ fn parse_generic(archive: &mut ZipArchive<File>, root: &str) -> Result<ImportPre
             if let Some(profile) = parse_profile_json(&value, &id_hint) {
                 profiles.push(profile);
             }
+        }
+    }
+    for (profile_id, metadata) in tla_profiles {
+        if let Some(profile) = profiles.iter_mut().find(|profile| profile.id == profile_id) {
+            profile.game_version = metadata.game_version;
+            if let Some(loader) = metadata.loader {
+                profile.loader = loader;
+            }
+            if let Some(loader_version) = metadata.loader_version {
+                profile.loader_version = loader_version;
+            }
+        } else {
+            let loader = metadata.loader.unwrap_or_else(|| "Vanilla".to_owned());
+            let loader_version = metadata.loader_version.unwrap_or_else(|| {
+                if loader == "Vanilla" {
+                    "Vanilla".to_owned()
+                } else {
+                    String::new()
+                }
+            });
+            profiles.push(ImportProfile {
+                id: profile_id,
+                game_version: metadata.game_version,
+                loader,
+                loader_version,
+            });
         }
     }
     profiles.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1539,6 +1629,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_merged_profile_game_version_from_jar_field() {
+        let value = serde_json::json!({
+            "id": "modpack2",
+            "type": "modified",
+            "jar": "1.20.1",
+            "libraries": [{"name": "net.fabricmc:fabric-loader:0.20.1"}]
+        });
+        let profile = parse_profile_json(&value, "modpack2").unwrap();
+        assert_eq!(profile.game_version, "1.20.1");
+        assert_eq!(profile.loader, "Fabric");
+        assert_eq!(profile.loader_version, "0.20.1");
+    }
+
+    #[test]
     fn parses_multimc_components_memory_and_name() {
         let path = temp_zip(
             "multimc",
@@ -1661,6 +1765,31 @@ mod tests {
         name: &'static str,
         entries: &'static [(&'static str, &'static str)],
         expected: Option<ImportFormat>,
+    }
+
+    #[test]
+    fn generic_profile_import_uses_tlauncher_additional_game_and_loader_versions() {
+        let archive_path = temp_zip(
+            "generic-tlauncher-version",
+            &[
+                ("mods/example.jar", "mod"),
+                (
+                    "versions/modpack25/modpack25.json",
+                    r#"{"id":"modpack25","type":"modified","jar":"","libraries":[{"name":"net.fabricmc:fabric-loader:0.20.1"}]}"#,
+                ),
+                (
+                    "versions/modpack25/TLauncherAdditional.json",
+                    r#"{"modpack":{"version":{"gameVersionDTO":{"name":"26.2"},"minecraftVersionTypes":[{"id":2,"name":"fabric"}],"minecraftVersionName":{"name":"0.20.1"}}}}"#,
+                ),
+            ],
+        );
+        let preview = inspect_import(&archive_path).unwrap();
+        assert_eq!(preview.format, ImportFormat::GenericZip);
+        assert_eq!(preview.game_version, "26.2");
+        assert_eq!(preview.loader, "Fabric");
+        assert_eq!(preview.loader_version, "0.20.1");
+        assert_eq!(preview.selected_profile_id.as_deref(), Some("modpack25"));
+        let _ = fs::remove_file(archive_path);
     }
 
     #[test]

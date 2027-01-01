@@ -294,6 +294,14 @@ fn draw_modal_backdrop(ctx: &egui::Context, active: bool) {
         });
 }
 
+fn light_modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(LIGHT)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(47, 76, 91)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+}
+
 fn loader_versions_result_matches(
     current_key: Option<(u64, u64)>,
     result_loader_id: u64,
@@ -2715,23 +2723,19 @@ impl LauncherApp {
         );
         let show_launcher_settings = kind == LaunchDiagnosticKind::JavaVersion;
         let show_ely_accounts = kind == LaunchDiagnosticKind::ElySkinOverlap;
-        let mut open = true;
         let mut dismiss = false;
         let mut open_pack_settings = false;
         let mut open_launcher_settings = false;
         let mut open_ely_accounts = false;
         let mut copy_log = false;
-        egui::Window::new(t(kind.title_key()))
-            .id(egui::Id::unique("prplauncher-launch-diagnostic"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .order(egui::Order::Foreground)
-            .fade_in(true)
-            .fade_out(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(430.0)
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-launch-diagnostic"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(light_modal_frame())
             .show(ctx, |ui| {
+                ui.set_min_width(430.0);
+                set_light_controls(ui);
+                ui.heading(t(kind.title_key()));
+                ui.separator();
                 ui.label(RichText::new(t(kind.body_key())).size(13.0));
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2768,7 +2772,7 @@ impl LauncherApp {
                     }
                 });
             });
-        if dismiss || !open {
+        if dismiss || modal.should_close() {
             self.launch_diagnostic = None;
         }
         if open_pack_settings {
@@ -2798,26 +2802,23 @@ impl LauncherApp {
         if !self.microsoft_sign_in_notice_open {
             return;
         }
-        let mut open = self.microsoft_sign_in_notice_open;
         let mut close_clicked = false;
-        egui::Window::new(t("main.microsoft_sign_in_notice.title"))
-            .id(egui::Id::unique("prplauncher-microsoft-sign-in-notice"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .fade_in(true)
-            .fade_out(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(420.0, 130.0))
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-microsoft-sign-in-notice"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(light_modal_frame())
             .show(ctx, |ui| {
+                ui.set_min_size(Vec2::new(420.0, 130.0));
+                ui.set_max_size(Vec2::new(420.0, 130.0));
+                set_light_controls(ui);
+                ui.heading(t("main.microsoft_sign_in_notice.title"));
+                ui.separator();
                 ui.label(t("main.microsoft_sign_in_notice.body"));
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close_clicked = ui.button(t("about.close")).clicked();
                 });
             });
-        self.microsoft_sign_in_notice_open = open && !close_clicked;
+        self.microsoft_sign_in_notice_open = !modal.should_close() && !close_clicked;
     }
 
     fn draw_about(&mut self, ctx: &egui::Context) {
@@ -2825,20 +2826,17 @@ impl LauncherApp {
             return;
         }
 
-        let mut open = self.about_open;
         let mut close_clicked = false;
         let mut open_url: Option<&'static str> = None;
-        egui::Window::new(t("about.title"))
-            .id(egui::Id::unique("prplauncher-about-v2"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .fade_in(true)
-            .fade_out(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(370.0, 260.0))
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-about-modal"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(light_modal_frame())
             .show(ctx, |ui| {
+                ui.set_min_size(Vec2::new(370.0, 260.0));
+                ui.set_max_size(Vec2::new(370.0, 260.0));
+                set_light_controls(ui);
+                ui.heading(t("about.title"));
+                ui.separator();
                 ui.vertical_centered(|ui| {
                     ui.heading("PRP Launcher");
                     ui.label(tf!(
@@ -2874,7 +2872,7 @@ impl LauncherApp {
                     close_clicked = ui.button(t("about.close")).clicked();
                 });
             });
-        self.about_open = open && !close_clicked;
+        self.about_open = !modal.should_close() && !close_clicked;
         if let Some(url) = open_url {
             if let Err(error) = ely::open_url(url) {
                 let message = tf!("about.open_link_failed", error = error);
@@ -3098,20 +3096,16 @@ impl LauncherApp {
         let unknown_size_files = plan.unknown_size_files();
         let required_space_bytes = plan.required_space_bytes();
         let launch_error = launch_error.clone();
-        let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new(t("repair.window_title"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .fade_in(true)
-            .fade_out(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(510.0)
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-repair-confirmation"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(light_modal_frame())
             .show(ctx, |ui| {
+                ui.set_min_width(510.0);
                 set_light_controls(ui);
+                ui.heading(t("repair.window_title"));
+                ui.separator();
                 ui.label(tf!(
                     "repair.missing_files",
                     version = version_id,
@@ -3150,7 +3144,7 @@ impl LauncherApp {
             });
         if confirm {
             self.confirm_profile_repair(ctx);
-        } else if cancel || !open {
+        } else if cancel || modal.should_close() {
             self.repair_pending = None;
             self.launch_in_progress = false;
             self.game_started = false;
@@ -3164,20 +3158,16 @@ impl LauncherApp {
         let Some(version_id) = self.delete_pack_pending.clone() else {
             return;
         };
-        let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
-        egui::Window::new(t("delete.window_title"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .fade_in(true)
-            .fade_out(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(390.0)
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-delete-confirmation"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(light_modal_frame())
             .show(ctx, |ui| {
+                ui.set_min_width(390.0);
                 set_light_controls(ui);
+                ui.heading(t("delete.window_title"));
+                ui.separator();
                 if self.pack_delete_busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -3204,7 +3194,7 @@ impl LauncherApp {
             });
         if confirm {
             self.confirm_pack_delete();
-        } else if (cancel || !open) && !self.pack_delete_busy {
+        } else if (cancel || modal.should_close()) && !self.pack_delete_busy {
             self.delete_pack_pending = None;
         }
     }

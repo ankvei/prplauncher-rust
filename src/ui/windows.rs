@@ -1395,21 +1395,17 @@ impl LauncherApp {
             return;
         }
         let source_name = self.pack_copy_source.clone().unwrap_or_default();
-        let mut open = true;
         let mut create = false;
         let mut cancel = false;
-        egui::Window::new(t("pack.copy.title"))
-            .id(egui::Id::unique("prplauncher-pack-copy"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
-            .fade_in(true)
-            .fade_out(true)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(440.0, 210.0))
+        let modal = egui::Modal::new(egui::Id::unique("prplauncher-pack-copy"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(light_modal_frame())
             .show(ctx, |ui| {
+                ui.set_min_size(Vec2::new(440.0, 210.0));
+                ui.set_max_size(Vec2::new(440.0, 210.0));
                 set_light_controls(ui);
+                ui.heading(t("pack.copy.title"));
+                ui.separator();
                 ui.label(tf!("pack.copy.source", name = source_name));
                 ui.add_space(6.0);
                 ui.label(t("pack.copy.name"));
@@ -1452,7 +1448,7 @@ impl LauncherApp {
         if create {
             self.start_pack_copy(ctx);
         }
-        if (cancel || !open) && !self.pack_copy_busy {
+        if (cancel || modal.should_close()) && !self.pack_copy_busy {
             self.pack_copy_open = false;
             self.pack_copy_source = None;
             self.pack_copy_error = None;

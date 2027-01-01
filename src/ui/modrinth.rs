@@ -31,6 +31,9 @@ struct ModrinthWindowActions {
     install_version: Option<String>,
     open_url: Option<String>,
     icon_requests: Vec<String>,
+    select_tab: Option<ModrinthTab>,
+    check_manager: bool,
+    update_mod: Option<String>,
 }
 
 pub(super) struct VersionCard {
@@ -145,6 +148,8 @@ fn truncate_card_text(text: &str, max_chars: usize) -> String {
 
 impl LauncherApp {
     pub(super) fn open_modrinth_window(&mut self, ctx: &egui::Context) {
+        let mod_filters_changed =
+            self.modrinth.tab == ModrinthTab::Mods && self.sync_modrinth_mod_filters();
         self.modrinth_window_open = true;
         if !self.modrinth_fonts_loaded {
             self.modrinth_fonts_loaded = true;
@@ -153,7 +158,9 @@ impl LauncherApp {
         if !self.modrinth.tags_loaded && !self.modrinth.tags_loading {
             self.start_modrinth_tags_request(ctx);
         }
-        if self.modrinth.search_generation == 0 && !self.modrinth.search_loading {
+        if self.modrinth.tab == ModrinthTab::Manager {
+            self.start_modrinth_manager_check(ctx);
+        } else if self.modrinth.search_generation == 0 || mod_filters_changed {
             self.start_modrinth_search(ctx, false);
         }
         show_centered_viewport(ctx, modrinth_viewport_id(), Vec2::new(980.0, 680.0));
@@ -199,6 +206,7 @@ impl LauncherApp {
             0
         };
         let query = state.search_query.trim().to_owned();
+        let project_type = state.tab;
         let game_version = state.game_version.clone();
         let loader = state.loader.clone();
         let category = state.category.clone();
@@ -206,15 +214,27 @@ impl LauncherApp {
         let sender = self.sender.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = versions::search_modpacks(
-                &query,
-                game_version.as_deref(),
-                loader.as_deref(),
-                category.as_deref(),
-                sort,
-                offset,
-                MODRINTH_PAGE_SIZE,
-            );
+            let result = match project_type {
+                ModrinthTab::Modpacks => versions::search_modpacks(
+                    &query,
+                    game_version.as_deref(),
+                    loader.as_deref(),
+                    category.as_deref(),
+                    sort,
+                    offset,
+                    MODRINTH_PAGE_SIZE,
+                ),
+                ModrinthTab::Mods => versions::search_mods(
+                    &query,
+                    game_version.as_deref(),
+                    loader.as_deref(),
+                    category.as_deref(),
+                    sort,
+                    offset,
+                    MODRINTH_PAGE_SIZE,
+                ),
+                ModrinthTab::Manager => return,
+            };
             let _ = sender.send(AppEvent::ModrinthSearchLoaded {
                 generation,
                 append,
@@ -306,6 +326,10 @@ impl LauncherApp {
     }
 
     fn install_selected_modrinth_version(&mut self, ctx: &egui::Context, version_id: String) {
+        if self.modrinth.tab == ModrinthTab::Mods {
+            self.install_modrinth_mod_version(version_id, None, ctx);
+            return;
+        }
         let Some(version) = self
             .modrinth
             .versions
@@ -505,6 +529,216 @@ impl LauncherApp {
         });
     }
 
+    fn sync_modrinth_mod_filters(&mut self) -> bool {
+        let profile_id = self.settings.selected_modpack.clone();
+        if self.modrinth.filter_profile_id.as_deref() == Some(profile_id.as_str()) {
+            return false;
+        }
+        self.modrinth.filter_profile_id = Some(profile_id.clone());
+        self.modrinth.category = None;
+        match versions::inspect_modpack_version(&self.settings.minecraft_dir, &profile_id) {
+            Ok(info) => {
+                self.modrinth.game_version =
+                    (!info.game_version.trim().is_empty()).then_some(info.game_version);
+                self.modrinth.loader = versions::MODRINTH_SUPPORTED_LOADERS
+                    .iter()
+                    .find(|loader| loader.eq_ignore_ascii_case(&info.loader))
+                    .map(|loader| (*loader).to_owned());
+            }
+            Err(_) => {
+                self.modrinth.game_version = None;
+                self.modrinth.loader = None;
+            }
+        }
+        true
+    }
+
+    fn select_modrinth_tab(&mut self, tab: ModrinthTab, ctx: &egui::Context) {
+        if self.modrinth.tab == tab {
+            return;
+        }
+        self.modrinth.tab = tab;
+        self.modrinth.search_results.clear();
+        self.modrinth.total_hits = 0;
+        self.modrinth.search_error = None;
+        self.modrinth.search_append_loading = false;
+        self.modrinth.category = None;
+        if tab == ModrinthTab::Modpacks {
+            self.modrinth.game_version = None;
+            self.modrinth.loader = None;
+            self.modrinth.filter_profile_id = None;
+        }
+        self.modrinth.selected_project_id = None;
+        self.modrinth.selected_hit = None;
+        self.modrinth.project = None;
+        self.modrinth.project_body = None;
+        self.modrinth.versions.clear();
+        self.modrinth.version_cards.clear();
+        self.modrinth.selected_version_id = None;
+        self.modrinth.action_error = None;
+        if tab == ModrinthTab::Mods {
+            self.sync_modrinth_mod_filters();
+        }
+        if tab == ModrinthTab::Manager {
+            self.start_modrinth_manager_check(ctx);
+        } else {
+            self.start_modrinth_search(ctx, false);
+        }
+    }
+
+    pub(super) fn start_modrinth_manager_check(&mut self, ctx: &egui::Context) {
+        let profile_id = self.settings.selected_modpack.clone();
+        if self.modrinth.mod_action_busy {
+            return;
+        }
+        if self.modrinth.manager_loading
+            && self.modrinth.manager_profile_id.as_deref() == Some(profile_id.as_str())
+        {
+            return;
+        }
+        self.modrinth.manager_loading = false;
+        let info =
+            match versions::inspect_modpack_version(&self.settings.minecraft_dir, &profile_id) {
+                Ok(info) => info,
+                Err(error) => {
+                    self.modrinth.manager_error = Some(error);
+                    return;
+                }
+            };
+        if info.game_version.trim().is_empty() {
+            self.modrinth.manager_error = Some(t("modrinth.manager.profile_unknown").to_owned());
+            return;
+        }
+        let loader = versions::MODRINTH_SUPPORTED_LOADERS
+            .iter()
+            .find(|loader| loader.eq_ignore_ascii_case(&info.loader))
+            .map(|loader| (*loader).to_owned())
+            .or_else(|| {
+                (info.loader.eq_ignore_ascii_case("vanilla")
+                    || info.loader.eq_ignore_ascii_case("vanilla + optifine"))
+                .then(|| "minecraft".to_owned())
+            });
+        self.modrinth.manager_loading = true;
+        self.modrinth.manager_profile_id = Some(profile_id.clone());
+        self.modrinth.manager_error = None;
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        let game_version = info.game_version;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::check_modrinth_mod_updates(
+                &minecraft_dir,
+                &profile_id,
+                &game_version,
+                loader.as_deref().unwrap_or(""),
+            );
+            let _ = sender.send(AppEvent::ModrinthManagerLoaded { profile_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_modrinth_mod_version(
+        &mut self,
+        version_id: String,
+        replace_file_name: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        if self.modrinth.mod_action_busy
+            || self.launch_in_progress
+            || self.repair_busy
+            || self.install_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
+            || self.pack_copy_busy
+        {
+            self.modrinth.action_error = Some(t("status.cannot_edit_pack_busy").to_owned());
+            return;
+        }
+        let Some(version) = self
+            .modrinth
+            .versions
+            .iter()
+            .find(|version| version.id == version_id)
+            .cloned()
+        else {
+            return;
+        };
+        let project_title = self
+            .modrinth
+            .project
+            .as_ref()
+            .map(|project| project.title.clone())
+            .or_else(|| {
+                self.modrinth
+                    .selected_hit
+                    .as_ref()
+                    .map(|hit| hit.title.clone())
+            })
+            .unwrap_or_else(|| t("modrinth.manager.unknown_mod").to_owned());
+        let profile_id = self.settings.selected_modpack.clone();
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        self.modrinth.mod_action_busy = true;
+        self.modrinth.action_error = None;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::install_modrinth_mod(
+                &minecraft_dir,
+                &profile_id,
+                &project_title,
+                &version,
+                replace_file_name.as_deref(),
+            );
+            let _ = sender.send(AppEvent::ModrinthModActionFinished { profile_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_managed_mod(&mut self, file_name: &str, ctx: &egui::Context) {
+        if self.modrinth.mod_action_busy
+            || self.launch_in_progress
+            || self.repair_busy
+            || self.install_busy
+            || self.pack_delete_busy
+            || self.pack_settings_busy
+            || self.pack_copy_busy
+        {
+            self.modrinth.manager_error = Some(t("status.cannot_edit_pack_busy").to_owned());
+            return;
+        }
+        let Some(managed) = self
+            .modrinth
+            .manager_mods
+            .iter()
+            .find(|item| item.file_name == file_name)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(version_id) = managed.latest_version_id else {
+            return;
+        };
+        let profile_id = self.settings.selected_modpack.clone();
+        let minecraft_dir = self.settings.minecraft_dir.clone();
+        self.modrinth.mod_action_busy = true;
+        self.modrinth.manager_error = None;
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = versions::get_modrinth_version(&version_id).and_then(|version| {
+                versions::install_modrinth_mod(
+                    &minecraft_dir,
+                    &profile_id,
+                    &managed.title,
+                    &version,
+                    Some(&managed.file_name),
+                )
+            });
+            let _ = sender.send(AppEvent::ModrinthModActionFinished { profile_id, result });
+            ctx.request_repaint();
+        });
+    }
+
     pub(super) fn on_modrinth_tags_loaded(
         &mut self,
         result: Result<versions::ModrinthTags, String>,
@@ -516,6 +750,7 @@ impl LauncherApp {
                 self.modrinth.tags_error = None;
                 self.modrinth.game_versions = tags.game_versions;
                 self.modrinth.categories = tags.categories;
+                self.modrinth.mod_categories = tags.mod_categories;
             }
             Err(error) => {
                 self.modrinth.tags_error = Some(error);
@@ -690,6 +925,15 @@ impl LauncherApp {
         if actions.retry_tags {
             self.start_modrinth_tags_request(ctx);
         }
+        if let Some(tab) = actions.select_tab {
+            self.select_modrinth_tab(tab, ctx);
+        }
+        if actions.check_manager {
+            self.start_modrinth_manager_check(ctx);
+        }
+        if let Some(file_name) = actions.update_mod.take() {
+            self.update_managed_mod(&file_name, ctx);
+        }
         if actions.filters_changed {
             self.start_modrinth_search(ctx, false);
             if let Some(project_id) = self.modrinth.selected_project_id.clone() {
@@ -719,15 +963,88 @@ impl LauncherApp {
     }
 
     fn draw_modrinth_ui(&mut self, ui: &mut egui::Ui, actions: &mut ModrinthWindowActions) {
-        ui.heading(t("modrinth.heading"));
-        ui.label(RichText::new(t("modrinth.intro")).size(11.0).color(MUTED));
+        if self.modrinth.tab == ModrinthTab::Mods && self.sync_modrinth_mod_filters() {
+            actions.filters_changed = true;
+        }
+        ui.horizontal(|ui| {
+            for (tab, key) in [
+                (ModrinthTab::Modpacks, "modrinth.tab.modpacks"),
+                (ModrinthTab::Mods, "modrinth.tab.mods"),
+                (ModrinthTab::Manager, "modrinth.tab.manager"),
+            ] {
+                let selected = self.modrinth.tab == tab;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(t(key)).strong().color(TEXT))
+                            .fill(if selected { PINK } else { PANEL_LIGHT }),
+                    )
+                    .clicked()
+                    && !selected
+                {
+                    actions.select_tab = Some(tab);
+                }
+            }
+        });
+        ui.separator();
+        if self.modrinth.tab == ModrinthTab::Manager {
+            self.draw_modrinth_manager(ui, actions);
+            return;
+        }
+        let (
+            heading_key,
+            intro_key,
+            search_hint_key,
+            no_results_key,
+            select_hint_key,
+            loading_project_key,
+        ) = match self.modrinth.tab {
+            ModrinthTab::Modpacks => (
+                "modrinth.heading",
+                "modrinth.intro",
+                "modrinth.search_hint",
+                "modrinth.no_results",
+                "modrinth.select_hint",
+                "modrinth.loading_project",
+            ),
+            ModrinthTab::Mods => (
+                "modrinth.mods.heading",
+                "modrinth.mods.intro",
+                "modrinth.mods.search_hint",
+                "modrinth.mods.no_results",
+                "modrinth.mods.select_hint",
+                "modrinth.mods.loading_project",
+            ),
+            ModrinthTab::Manager => unreachable!(),
+        };
+        ui.heading(t(heading_key));
+        ui.label(RichText::new(t(intro_key)).size(11.0).color(MUTED));
+        if self.modrinth.tab == ModrinthTab::Mods {
+            ui.label(
+                RichText::new(tf!(
+                    "modrinth.mods.target_pack",
+                    pack = self.settings.selected_modpack,
+                    game = self
+                        .modrinth
+                        .game_version
+                        .as_deref()
+                        .unwrap_or(t("common.unknown")),
+                    loader = self
+                        .modrinth
+                        .loader
+                        .as_deref()
+                        .unwrap_or(t("modrinth.filter.any_loader")),
+                ))
+                .size(11.0)
+                .color(PINK_LIGHT),
+            );
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let search_width = (ui.available_width() - 110.0).max(160.0);
             let response = ui.add_sized(
                 [search_width, 34.0],
                 egui::TextEdit::singleline(&mut self.modrinth.search_query)
-                    .hint_text(t("modrinth.search_hint")),
+                    .hint_text(t(search_hint_key)),
             );
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 actions.search = true;
@@ -761,7 +1078,11 @@ impl LauncherApp {
             });
         }
         let game_versions = self.modrinth.game_versions.clone();
-        let categories = self.modrinth.categories.clone();
+        let categories = if self.modrinth.tab == ModrinthTab::Mods {
+            self.modrinth.mod_categories.clone()
+        } else {
+            self.modrinth.categories.clone()
+        };
         let mut filters_changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -917,7 +1238,7 @@ impl LauncherApp {
                 Vec2::new(left_width, available.y),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    draw_results_pane(ui, &self.modrinth, actions);
+                    draw_results_pane(ui, &self.modrinth, actions, no_results_key);
                 },
             );
             ui.separator();
@@ -926,10 +1247,142 @@ impl LauncherApp {
                 Vec2::new(right_width, available.y),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    draw_details_pane(ui, &mut self.modrinth, actions);
+                    draw_details_pane(
+                        ui,
+                        &mut self.modrinth,
+                        actions,
+                        select_hint_key,
+                        loading_project_key,
+                    );
                 },
             );
         });
+    }
+
+    fn draw_modrinth_manager(&mut self, ui: &mut egui::Ui, actions: &mut ModrinthWindowActions) {
+        ui.heading(t("modrinth.manager.heading"));
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tf!(
+                    "modrinth.manager.target_pack",
+                    pack = self.settings.selected_modpack,
+                ))
+                .strong()
+                .color(TEXT),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.modrinth.manager_loading && !self.modrinth.mod_action_busy,
+                        egui::Button::new(t("modrinth.manager.check")),
+                    )
+                    .clicked()
+                {
+                    actions.check_manager = true;
+                }
+            });
+        });
+        ui.label(
+            RichText::new(t("modrinth.manager.intro"))
+                .size(11.0)
+                .color(MUTED),
+        );
+        ui.add_space(5.0);
+        if self.modrinth.mod_action_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t("modrinth.manager.installing"));
+            });
+        }
+        if self.modrinth.manager_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t("modrinth.manager.checking"));
+            });
+        }
+        if let Some(error) = &self.modrinth.manager_error {
+            ui.colored_label(Color32::DARK_RED, error);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("modrinth-managed-mods")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.modrinth.manager_mods.is_empty()
+                    && !self.modrinth.manager_loading
+                    && self.modrinth.manager_error.is_none()
+                {
+                    ui.label(RichText::new(t("modrinth.manager.empty")).color(MUTED));
+                }
+                for managed in &self.modrinth.manager_mods {
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(225, 235, 250, 30),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&managed.title).strong().color(TEXT));
+                                    ui.label(
+                                        RichText::new(&managed.file_name).size(10.5).color(MUTED),
+                                    );
+                                    if let Some(installed) = &managed.installed_version_label {
+                                        ui.label(
+                                            RichText::new(tf!(
+                                                "modrinth.manager.installed",
+                                                version = installed
+                                            ))
+                                            .size(10.5)
+                                            .color(MUTED),
+                                        );
+                                    } else if managed.project_id.is_none() {
+                                        ui.label(
+                                            RichText::new(t("modrinth.manager.untracked"))
+                                                .size(10.5)
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    if let Some(latest) = &managed.latest_version_label {
+                                        ui.colored_label(
+                                            Color32::from_rgb(156, 100, 34),
+                                            tf!(
+                                                "modrinth.manager.update_available",
+                                                version = latest
+                                            ),
+                                        );
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if managed.latest_version_id.is_some() {
+                                        if ui
+                                            .add_enabled(
+                                                !self.modrinth.mod_action_busy,
+                                                egui::Button::new(t("modrinth.manager.update"))
+                                                    .fill(PINK),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.update_mod = Some(managed.file_name.clone());
+                                        }
+                                    } else if managed.project_id.is_some()
+                                        && managed.installed_version_id.is_some()
+                                    {
+                                        ui.label(
+                                            RichText::new(t("modrinth.manager.up_to_date"))
+                                                .size(10.5)
+                                                .color(GREEN),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(5.0);
+                }
+            });
     }
 }
 
@@ -983,6 +1436,7 @@ fn draw_results_pane(
     ui: &mut egui::Ui,
     state: &ModrinthWindowState,
     actions: &mut ModrinthWindowActions,
+    no_results_key: &'static str,
 ) {
     if state.search_loading {
         ui.horizontal(|ui| {
@@ -1006,7 +1460,7 @@ fn draw_results_pane(
                 && !state.search_loading
                 && state.search_error.is_none()
             {
-                ui.label(RichText::new(t("modrinth.no_results")).color(MUTED));
+                ui.label(RichText::new(t(no_results_key)).color(MUTED));
             }
             for hit in &state.search_results {
                 let icon_url = hit
@@ -1151,6 +1605,8 @@ fn draw_details_pane(
     ui: &mut egui::Ui,
     state: &mut ModrinthWindowState,
     actions: &mut ModrinthWindowActions,
+    select_hint_key: &'static str,
+    loading_project_key: &'static str,
 ) {
     egui::ScrollArea::vertical()
         .id_salt("modrinth-details-scroll")
@@ -1160,7 +1616,7 @@ fn draw_details_pane(
             ui.set_min_width(content_width);
             ui.set_max_width(content_width);
             let Some(project_id) = state.selected_project_id.clone() else {
-                ui.label(RichText::new(t("modrinth.select_hint")).color(MUTED));
+                ui.label(RichText::new(t(select_hint_key)).color(MUTED));
                 return;
             };
             {
@@ -1169,7 +1625,7 @@ fn draw_details_pane(
                 if state.project_loading && project.is_none() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(t("modrinth.loading_project"));
+                        ui.label(t(loading_project_key));
                     });
                 }
                 if let Some(error) = &state.project_error {
@@ -1233,12 +1689,23 @@ fn draw_details_pane(
                         .is_some_and(|id| state.versions.iter().any(|version| version.id == id));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(t("modrinth.open_project")).clicked() {
-                        actions.open_url = Some(format!("https://modrinth.com/modpack/{slug}"));
+                        let project_type = if state.tab == ModrinthTab::Mods {
+                            "mod"
+                        } else {
+                            "modpack"
+                        };
+                        actions.open_url =
+                            Some(format!("https://modrinth.com/{project_type}/{slug}"));
                     }
+                    let install_label = if state.tab == ModrinthTab::Mods {
+                        t("modrinth.mods.install_selected")
+                    } else {
+                        t("modrinth.install_selected")
+                    };
                     if ui
                         .add_enabled(
-                            selected_version_available,
-                            egui::Button::new(t("modrinth.install_selected")).fill(PINK),
+                            selected_version_available && !state.mod_action_busy,
+                            egui::Button::new(install_label).fill(PINK),
                         )
                         .clicked()
                     {

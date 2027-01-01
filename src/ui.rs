@@ -211,6 +211,14 @@ enum AppEvent {
         url: String,
         result: Result<Vec<u8>, String>,
     },
+    ModrinthManagerLoaded {
+        profile_id: String,
+        result: Result<Vec<versions::ModrinthManagedMod>, String>,
+    },
+    ModrinthModActionFinished {
+        profile_id: String,
+        result: Result<String, String>,
+    },
 }
 
 fn load_app_icon() -> egui::IconData {
@@ -436,10 +444,20 @@ impl Default for CreateFormState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModrinthTab {
+    #[default]
+    Modpacks,
+    Mods,
+    Manager,
+}
+
 struct ModrinthWindowState {
+    tab: ModrinthTab,
     search_query: String,
     game_version: Option<String>,
     loader: Option<String>,
+    filter_profile_id: Option<String>,
     category: Option<String>,
     sort: versions::ModrinthSort,
     tags_loading: bool,
@@ -447,6 +465,7 @@ struct ModrinthWindowState {
     tags_error: Option<String>,
     game_versions: Vec<String>,
     categories: Vec<String>,
+    mod_categories: Vec<String>,
     search_results: Vec<versions::ModrinthSearchHit>,
     total_hits: usize,
     search_loading: bool,
@@ -472,14 +491,21 @@ struct ModrinthWindowState {
     icon_textures: HashMap<String, egui::TextureHandle>,
     icon_loading: HashSet<String>,
     icon_errors: HashSet<String>,
+    manager_mods: Vec<versions::ModrinthManagedMod>,
+    manager_profile_id: Option<String>,
+    manager_loading: bool,
+    manager_error: Option<String>,
+    mod_action_busy: bool,
 }
 
 impl Default for ModrinthWindowState {
     fn default() -> Self {
         Self {
+            tab: ModrinthTab::Modpacks,
             search_query: String::new(),
             game_version: None,
             loader: None,
+            filter_profile_id: None,
             category: None,
             sort: versions::ModrinthSort::Relevance,
             tags_loading: false,
@@ -487,6 +513,7 @@ impl Default for ModrinthWindowState {
             tags_error: None,
             game_versions: Vec::new(),
             categories: Vec::new(),
+            mod_categories: Vec::new(),
             search_results: Vec::new(),
             total_hits: 0,
             search_loading: false,
@@ -512,6 +539,11 @@ impl Default for ModrinthWindowState {
             icon_textures: HashMap::new(),
             icon_loading: HashSet::new(),
             icon_errors: HashSet::new(),
+            manager_mods: Vec::new(),
+            manager_profile_id: None,
+            manager_loading: false,
+            manager_error: None,
+            mod_action_busy: false,
         }
     }
 }
@@ -2616,6 +2648,39 @@ impl LauncherApp {
                 } => self.on_modrinth_versions_loaded(project_id, generation, result),
                 AppEvent::ModrinthIconLoaded { url, result } => {
                     self.on_modrinth_icon_loaded(ctx, url, result)
+                }
+                AppEvent::ModrinthManagerLoaded { profile_id, result } => {
+                    if profile_id == self.settings.selected_modpack {
+                        self.modrinth.manager_loading = false;
+                        match result {
+                            Ok(mods) => {
+                                self.modrinth.manager_mods = mods;
+                                self.modrinth.manager_error = None;
+                            }
+                            Err(error) => {
+                                self.modrinth.manager_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                AppEvent::ModrinthModActionFinished { profile_id, result } => {
+                    self.modrinth.mod_action_busy = false;
+                    if profile_id == self.settings.selected_modpack {
+                        match result {
+                            Ok(file_name) => {
+                                let message = tf!("modrinth.manager.mod_saved", file = file_name);
+                                self.status = Some((message.clone(), false));
+                                self.push_console(message, false);
+                                self.start_modrinth_manager_check(ctx);
+                            }
+                            Err(error) => {
+                                self.modrinth.manager_error = Some(error.clone());
+                                self.modrinth.action_error = Some(error.clone());
+                                self.status = Some((error.clone(), true));
+                                self.push_console(error, true);
+                            }
+                        }
+                    }
                 }
             }
         }

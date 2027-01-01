@@ -43,12 +43,13 @@ pub use import::{
     ImportInstallOptions, ImportPreview,
 };
 pub use modrinth_api::{
-    clean_markdown_text, fetch_modrinth_icon, get_modrinth_project, get_modrinth_version,
-    get_modrinth_versions, install_modrinth_source, load_modrinth_tags,
-    modrinth_version_install_source, modrinth_version_label, modrinth_version_supported,
-    sanitize_modrinth_pack_name, search_modpacks, ModrinthInstallOptions, ModrinthInstallSource,
-    ModrinthProject, ModrinthSearchHit, ModrinthSearchPage, ModrinthSort, ModrinthTags,
-    ModrinthVersion, MODRINTH_SUPPORTED_LOADERS,
+    check_modrinth_mod_updates, clean_markdown_text, fetch_modrinth_icon, get_modrinth_project,
+    get_modrinth_version, get_modrinth_versions, install_modrinth_mod, install_modrinth_source,
+    load_modrinth_tags, modrinth_version_install_source, modrinth_version_label,
+    modrinth_version_supported, sanitize_modrinth_pack_name, search_modpacks, search_mods,
+    ModrinthInstallOptions, ModrinthInstallSource, ModrinthManagedMod, ModrinthProject,
+    ModrinthSearchHit, ModrinthSearchPage, ModrinthSort, ModrinthTags, ModrinthVersion,
+    MODRINTH_SUPPORTED_LOADERS,
 };
 mod repair;
 #[cfg(test)]

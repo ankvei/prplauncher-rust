@@ -174,6 +174,35 @@ struct ModrinthCategoryTag {
 pub struct ModrinthTags {
     pub game_versions: Vec<String>,
     pub categories: Vec<String>,
+    pub mod_categories: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModrinthProjectType {
+    #[default]
+    Modpack,
+    Mod,
+}
+
+impl ModrinthProjectType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Modpack => "modpack",
+            Self::Mod => "mod",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModrinthManagedMod {
+    pub file_name: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub installed_version_id: Option<String>,
+    pub installed_version_label: Option<String>,
+    pub latest_version_id: Option<String>,
+    pub latest_version_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,7 +248,29 @@ pub fn build_search_url(
     offset: usize,
     limit: usize,
 ) -> String {
-    let mut facets = vec![vec!["project_type:modpack".to_owned()]];
+    build_project_search_url(
+        ModrinthProjectType::Modpack,
+        query,
+        game_version,
+        loader,
+        category,
+        sort,
+        offset,
+        limit,
+    )
+}
+
+pub fn build_project_search_url(
+    project_type: ModrinthProjectType,
+    query: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+    sort: ModrinthSort,
+    offset: usize,
+    limit: usize,
+) -> String {
+    let mut facets = vec![vec![format!("project_type:{}", project_type.as_str())]];
     if let Some(version) = game_version.filter(|value| !value.trim().is_empty()) {
         facets.push(vec![format!("versions:{}", version.trim())]);
     }
@@ -294,6 +345,50 @@ pub fn search_modpacks(
     api_get_json(&url)
 }
 
+pub fn search_mods(
+    query: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+    sort: ModrinthSort,
+    offset: usize,
+    limit: usize,
+) -> Result<ModrinthSearchPage, String> {
+    search_projects(
+        ModrinthProjectType::Mod,
+        query,
+        game_version,
+        loader,
+        category,
+        sort,
+        offset,
+        limit,
+    )
+}
+
+pub fn search_projects(
+    project_type: ModrinthProjectType,
+    query: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+    sort: ModrinthSort,
+    offset: usize,
+    limit: usize,
+) -> Result<ModrinthSearchPage, String> {
+    let url = build_project_search_url(
+        project_type,
+        query,
+        game_version,
+        loader,
+        category,
+        sort,
+        offset,
+        limit,
+    );
+    api_get_json(&url)
+}
+
 pub fn load_modrinth_tags() -> Result<ModrinthTags, String> {
     let version_tags: Vec<ModrinthGameVersionTag> =
         api_get_json(&format!("{MODRINTH_API_BASE}/tag/game_version"))?;
@@ -317,18 +412,26 @@ pub fn load_modrinth_tags() -> Result<ModrinthTags, String> {
         }
     }
     let mut categories: Vec<String> = Vec::new();
+    let mut mod_categories: Vec<String> = Vec::new();
     for tag in category_tags {
-        if tag.project_type == "modpack"
-            && !tag.name.trim().is_empty()
-            && !categories.iter().any(|existing| existing == &tag.name)
-        {
-            categories.push(tag.name);
+        if tag.name.trim().is_empty() {
+            continue;
+        }
+        let destination = match tag.project_type.as_str() {
+            "modpack" => &mut categories,
+            "mod" => &mut mod_categories,
+            _ => continue,
+        };
+        if !destination.iter().any(|existing| existing == &tag.name) {
+            destination.push(tag.name);
         }
     }
     categories.sort();
+    mod_categories.sort();
     Ok(ModrinthTags {
         game_versions,
         categories,
+        mod_categories,
     })
 }
 
@@ -1181,6 +1284,362 @@ where
     result
 }
 
+fn managed_mods_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join(".prplauncher").join("modrinth-mods.json")
+}
+
+fn read_managed_mods(profile_dir: &Path) -> Result<Vec<ModrinthManagedMod>, String> {
+    let path = managed_mods_path(profile_dir);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| tf!("file.error.read", path = path.display(), error = error))?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        tf!(
+            "file.error.invalid_json",
+            path = path.display(),
+            error = error
+        )
+    })
+}
+
+pub fn check_modrinth_mod_updates(
+    minecraft_dir: &Path,
+    profile_id: &str,
+    game_version: &str,
+    loader: &str,
+) -> Result<Vec<ModrinthManagedMod>, String> {
+    validate_pack_name(profile_id)?;
+    let profile_dir = minecraft_dir.join("versions").join(profile_id);
+    if !profile_dir.is_dir() {
+        return Err(tf!(
+            "launcher.error.pack_folder_not_found",
+            path = profile_dir.display()
+        ));
+    }
+    let mods_dir = profile_dir.join("mods");
+    let mut managed = read_managed_mods(&profile_dir)?;
+    let mut seen = HashSet::new();
+    if mods_dir.is_dir() {
+        for entry in fs::read_dir(&mods_dir)
+            .map_err(|error| tf!("file.error.read", path = mods_dir.display(), error = error))?
+        {
+            let entry = entry.map_err(|error| {
+                tf!("file.error.read", path = mods_dir.display(), error = error)
+            })?;
+            let file_type = entry.file_type().map_err(|error| {
+                tf!(
+                    "file.error.read",
+                    path = entry.path().display(),
+                    error = error
+                )
+            })?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if !file_name.to_ascii_lowercase().ends_with(".jar") {
+                continue;
+            }
+            seen.insert(file_name.clone());
+            if !managed
+                .iter()
+                .any(|mod_info| mod_info.file_name == file_name)
+            {
+                managed.push(ModrinthManagedMod {
+                    title: file_name.clone(),
+                    file_name,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    managed.retain(|mod_info| seen.contains(&mod_info.file_name));
+    for mod_info in &mut managed {
+        mod_info.latest_version_id = None;
+        mod_info.latest_version_label = None;
+        let Some(project_id) = mod_info.project_id.as_deref() else {
+            continue;
+        };
+        if loader.trim().is_empty() {
+            continue;
+        }
+        let available = get_modrinth_versions(project_id, Some(game_version), Some(loader))?;
+        let has_downloadable_jar = |version: &ModrinthVersion| {
+            version.files.iter().any(|file| {
+                file.filename.to_ascii_lowercase().ends_with(".jar")
+                    && validate_modrinth_file_metadata(file).is_ok()
+                    && safe_mod_filename(&file.filename).is_ok()
+            })
+        };
+        let latest = available
+            .iter()
+            .find(|version| {
+                version.version_type.eq_ignore_ascii_case("release")
+                    && !version.id.trim().is_empty()
+                    && has_downloadable_jar(version)
+            })
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|version| has_downloadable_jar(version))
+            });
+        if let Some(latest) = latest {
+            if mod_info.installed_version_id.as_deref() != Some(latest.id.as_str()) {
+                mod_info.latest_version_id = Some(latest.id.clone());
+                mod_info.latest_version_label = Some(modrinth_version_label(latest));
+            }
+        }
+    }
+    managed.sort_by(|left, right| {
+        left.file_name
+            .to_lowercase()
+            .cmp(&right.file_name.to_lowercase())
+    });
+    Ok(managed)
+}
+
+fn safe_mod_filename(value: &str) -> Result<String, String> {
+    let name = Path::new(value)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if name.is_empty()
+        || name != value
+        || !name.to_ascii_lowercase().ends_with(".jar")
+        || name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        || name == "."
+        || name == ".."
+    {
+        return Err(tf!("modrinth.error.invalid_mod_file", file = value));
+    }
+    Ok(name.to_owned())
+}
+
+pub fn install_modrinth_mod(
+    minecraft_dir: &Path,
+    profile_id: &str,
+    project_title: &str,
+    version: &ModrinthVersion,
+    replace_file_name: Option<&str>,
+) -> Result<String, String> {
+    validate_pack_name(profile_id)?;
+    if version.project_id.trim().is_empty() || version.id.trim().is_empty() {
+        return Err(t("modrinth.error.invalid_mod_version").to_owned());
+    }
+    if !modrinth_version_supported(version) {
+        return Err(tf!(
+            "modrinth.error.unsupported_loader",
+            loaders = version.loaders.join(", ")
+        ));
+    }
+    let pack_info = super::inspect_modpack_version(minecraft_dir, profile_id)?;
+    if pack_info.game_version.trim().is_empty() {
+        return Err(t("modrinth.manager.profile_unknown").to_owned());
+    }
+    if !version
+        .game_versions
+        .iter()
+        .any(|game| game == &pack_info.game_version)
+    {
+        return Err(tf!(
+            "modrinth.mods.incompatible_game",
+            game = &pack_info.game_version
+        ));
+    }
+    let expected_loaders: Vec<&str> = if pack_info.loader.eq_ignore_ascii_case("vanilla")
+        || pack_info.loader.eq_ignore_ascii_case("vanilla + optifine")
+    {
+        vec!["minecraft", "vanilla"]
+    } else if let Some(loader) = MODRINTH_SUPPORTED_LOADERS
+        .iter()
+        .copied()
+        .find(|loader| loader.eq_ignore_ascii_case(&pack_info.loader))
+    {
+        vec![loader]
+    } else {
+        return Err(t("modrinth.mods.loader_unknown").to_owned());
+    };
+    if !expected_loaders.is_empty()
+        && !version.loaders.iter().any(|candidate| {
+            expected_loaders
+                .iter()
+                .any(|loader| candidate.eq_ignore_ascii_case(loader))
+        })
+    {
+        return Err(tf!(
+            "modrinth.mods.incompatible_loader",
+            loader = &pack_info.loader
+        ));
+    }
+    let file = version
+        .files
+        .iter()
+        .find(|file| file.primary && file.filename.to_ascii_lowercase().ends_with(".jar"))
+        .or_else(|| {
+            version
+                .files
+                .iter()
+                .find(|file| file.filename.to_ascii_lowercase().ends_with(".jar"))
+        })
+        .cloned()
+        .ok_or_else(|| t("modrinth.error.invalid_mod_file").to_owned())?;
+    validate_modrinth_file_metadata(&file)?;
+    let file_name = safe_mod_filename(&file.filename)?;
+    let profile_dir = minecraft_dir.join("versions").join(profile_id);
+    if !profile_dir.is_dir() {
+        return Err(tf!(
+            "launcher.error.pack_folder_not_found",
+            path = profile_dir.display()
+        ));
+    }
+    let mods_dir = profile_dir.join("mods");
+    fs::create_dir_all(&mods_dir)
+        .map_err(|error| tf!("download.error.create_folder", error = error))?;
+    let destination = mods_dir.join(&file_name);
+    let mut entries = read_managed_mods(&profile_dir)?;
+    let previous_name = replace_file_name
+        .map(safe_mod_filename)
+        .transpose()?
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| entry.project_id.as_deref() == Some(version.project_id.as_str()))
+                .map(|entry| entry.file_name.clone())
+        })
+        .map(|name| safe_mod_filename(&name))
+        .transpose()?;
+    if destination.exists() && previous_name.as_deref() != Some(file_name.as_str()) {
+        return Err(tf!("modrinth.error.mod_file_exists", file = file_name));
+    }
+    let temporary = mods_dir.join(format!(".{file_name}.{}.part", unique_suffix()));
+    let backup = previous_name
+        .as_ref()
+        .map(|name| mods_dir.join(format!(".{name}.{}.backup", unique_suffix())));
+    let metadata_path = managed_mods_path(&profile_dir);
+    if let Some(parent) = metadata_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| tf!("download.error.create_folder", error = error))?;
+    }
+    let result = (|| {
+        let url = validate_modrinth_cdn_url(&file.url)?;
+        let mut response = modrinth_http_agent()
+            .get(&url)
+            .header("User-Agent", MODRINTH_USER_AGENT)
+            .call()
+            .map_err(|error| map_modrinth_request_error(&url, error))?;
+        let mut output = File::create(&temporary)
+            .map_err(|error| tf!("download.error.create_temp", error = error))?;
+        let mut sha1 = Sha1::new();
+        let mut sha512 = Sha512::new();
+        let mut downloaded = 0u64;
+        let mut reader = response.body_mut().as_reader();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|error| tf!("download.error.interrupted", url = url, error = error))?;
+            if count == 0 {
+                break;
+            }
+            downloaded = downloaded
+                .checked_add(count as u64)
+                .ok_or_else(|| tf!("download.error.too_large", url = url))?;
+            if downloaded > file.size || downloaded > MAX_DOWNLOAD_BYTES {
+                return Err(tf!("download.error.size_exceeds", url = url));
+            }
+            output
+                .write_all(&buffer[..count])
+                .map_err(|error| tf!("download.error.write", error = error))?;
+            sha1.update(&buffer[..count]);
+            sha512.update(&buffer[..count]);
+        }
+        output
+            .flush()
+            .map_err(|error| tf!("download.error.flush", error = error))?;
+        drop(output);
+        if downloaded != file.size {
+            return Err(tf!("download.error.size_mismatch", url = url));
+        }
+        let actual_sha1 = format_sha1(sha1.finalize().as_slice());
+        let actual_sha512 = format_sha512_hex(sha512.finalize().as_slice());
+        if file
+            .hashes
+            .sha1
+            .as_deref()
+            .is_some_and(|expected| !actual_sha1.eq_ignore_ascii_case(expected))
+            || file
+                .hashes
+                .sha512
+                .as_deref()
+                .is_some_and(|expected| !actual_sha512.eq_ignore_ascii_case(expected))
+        {
+            return Err(tf!("mrpack.error.hash_mismatch", path = file_name));
+        }
+        if let (Some(old_name), Some(backup_path)) = (previous_name.as_deref(), backup.as_ref()) {
+            let old_path = mods_dir.join(old_name);
+            if old_path.is_file() {
+                fs::rename(&old_path, backup_path).map_err(|error| {
+                    tf!(
+                        "file.error.finalize",
+                        path = old_path.display(),
+                        error = error
+                    )
+                })?;
+            }
+        }
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            if let (Some(old_name), Some(backup_path)) = (previous_name.as_deref(), backup.as_ref())
+            {
+                let _ = fs::rename(backup_path, mods_dir.join(old_name));
+            }
+            return Err(tf!(
+                "file.error.finalize",
+                path = destination.display(),
+                error = error
+            ));
+        }
+        entries.retain(|entry| {
+            entry.file_name != file_name
+                && previous_name.as_deref() != Some(entry.file_name.as_str())
+        });
+        entries.push(ModrinthManagedMod {
+            file_name: file_name.clone(),
+            title: if project_title.trim().is_empty() {
+                file_name.clone()
+            } else {
+                project_title.trim().to_owned()
+            },
+            project_id: Some(version.project_id.clone()),
+            installed_version_id: Some(version.id.clone()),
+            installed_version_label: Some(modrinth_version_label(version)),
+            latest_version_id: None,
+            latest_version_label: None,
+        });
+        if let Err(error) =
+            crate::launcher::write_json_atomically(&metadata_path, &serde_json::json!(entries))
+        {
+            let _ = fs::remove_file(&destination);
+            if let (Some(old_name), Some(backup_path)) = (previous_name.as_deref(), backup.as_ref())
+            {
+                let _ = fs::rename(backup_path, mods_dir.join(old_name));
+            }
+            return Err(error);
+        }
+        if let Some(backup_path) = backup {
+            let _ = fs::remove_file(backup_path);
+        }
+        Ok(file_name)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,6 +1696,36 @@ mod tests {
             }
         }
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn mod_search_url_uses_mod_project_type_and_pack_compatibility_facets() {
+        let url = build_project_search_url(
+            ModrinthProjectType::Mod,
+            "sodium",
+            Some("1.21.1"),
+            Some("fabric"),
+            Some("technology"),
+            ModrinthSort::Downloads,
+            0,
+            20,
+        );
+        let facets = url
+            .split("facets=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .unwrap();
+        let decoded = percent_decode(facets);
+        let value: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!([
+                ["project_type:mod"],
+                ["versions:1.21.1"],
+                ["categories:fabric"],
+                ["categories:technology"]
+            ])
+        );
     }
 
     #[test]
@@ -1299,6 +1788,24 @@ mod tests {
         let mut bad_url = version;
         bad_url.files[1].url = "https://evil.example/pack.mrpack".to_owned();
         assert!(modrinth_version_install_source("Pack", &bad_url).is_err());
+    }
+
+    #[test]
+    fn mod_filenames_are_restricted_to_safe_jar_leaf_names() {
+        assert_eq!(
+            safe_mod_filename("sodium-fabric.jar").unwrap(),
+            "sodium-fabric.jar"
+        );
+        for invalid in [
+            "../escape.jar",
+            "mods\\escape.jar",
+            "C:escape.jar",
+            "notes.txt",
+            "",
+            "bad?.jar",
+        ] {
+            assert!(safe_mod_filename(invalid).is_err(), "accepted {invalid:?}");
+        }
     }
 
     #[test]

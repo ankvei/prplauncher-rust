@@ -24,7 +24,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
@@ -2333,7 +2333,9 @@ fn merge_preserved_modpack_metadata(original: &Value, updated: &mut Value) {
     if !updated.get("modpack").is_some_and(Value::is_object) {
         updated["modpack"] = json!({});
     }
-    let updated_modpack = updated["modpack"].as_object_mut().unwrap();
+    let Some(updated_modpack) = updated.get_mut("modpack").and_then(Value::as_object_mut) else {
+        return;
+    };
     for (key, value) in original_modpack {
         if key != "version" && !updated_modpack.contains_key(key) {
             updated_modpack.insert(key.clone(), value.clone());
@@ -2345,15 +2347,25 @@ fn merge_preserved_modpack_metadata(original: &Value, updated: &mut Value) {
     if !updated_modpack.get("version").is_some_and(Value::is_object) {
         updated_modpack.insert("version".to_owned(), json!({}));
     }
-    let updated_version = updated_modpack.get_mut("version").unwrap();
+    let Some(updated_version) = updated_modpack.get_mut("version") else {
+        return;
+    };
+    let Some(updated_version_object) = updated_version.as_object_mut() else {
+        return;
+    };
     for key in ["mods", "resourcePacks", "maps", "shaderpacks"] {
         let Some(old_entries) = original_version.get(key).and_then(Value::as_array) else {
             continue;
         };
-        if !updated_version.get(key).is_some_and(Value::is_array) {
-            updated_version[key] = Value::Array(Vec::new());
+        if !updated_version_object.get(key).is_some_and(Value::is_array) {
+            updated_version_object.insert(key.to_owned(), Value::Array(Vec::new()));
         }
-        let entries = updated_version[key].as_array_mut().unwrap();
+        let Some(entries) = updated_version_object
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
         for entry in old_entries {
             if key == "mods" && is_tl_skin_cape_entry(entry) {
                 continue;
@@ -3175,46 +3187,29 @@ fn write_bytes_atomically(destination: &Path, bytes: &[u8]) -> Result<(), String
     Ok(())
 }
 
-fn request_download_with_retries(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let mut last_error = None;
-    for attempt in 0..4 {
-        match http_agent()
-            .get(url)
-            .header(
-                "User-Agent",
-                "prplauncher/0.1.0 (Minecraft modpack installer)",
-            )
-            .call()
-        {
-            Ok(response) => return Ok(response),
-            Err(error @ ureq::Error::StatusCode(_)) => {
-                return Err(tf!(
-                    "download.error.request_failed",
-                    url = url,
-                    error = error
-                ));
-            }
-            Err(error) => {
-                last_error = Some(error);
-                if attempt < 3 {
-                    let delay = Duration::from_millis(500 * (1 << attempt));
-                    let deadline = Instant::now() + delay;
-                    while Instant::now() < deadline {
-                        check_install_cancelled()?;
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
+fn execute_download_request(
+    url: &str,
+    mut operation: impl FnMut(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    match crate::net::download_http_client().execute_cancellable(
+        |agent| operation(agent),
+        || current_install_cancellation().is_some_and(|cancellation| cancellation.is_cancelled()),
+    ) {
+        Ok(response) => Ok(response),
+        Err(crate::net::HttpClientError::Cancelled) => {
+            check_install_cancelled()?;
+            Err(t("install.error.cancelled").to_owned())
         }
+        Err(error) => Err(tf!(
+            "download.error.request_failed",
+            url = url,
+            error = error
+        )),
     }
-    let error = last_error
-        .map(|error| error.to_string())
-        .unwrap_or_else(|| "request failed".to_owned());
-    Err(tf!(
-        "download.error.request_failed",
-        url = url,
-        error = error
-    ))
+}
+
+fn request_download_with_retries(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    execute_download_request(url, |agent| agent.get(url).call())
 }
 
 fn download_to_file<F>(
@@ -3382,14 +3377,7 @@ where
         return Err(tf!("download.error.metadata_too_large", url = url));
     }
     let url = require_https_url(url)?;
-    let mut response = http_agent()
-        .get(&url)
-        .header(
-            "User-Agent",
-            "prplauncher/0.1.0 (Minecraft modpack installer)",
-        )
-        .call()
-        .map_err(|error| tf!("download.error.request_failed", url = url, error = error))?;
+    let mut response = execute_download_request(&url, |agent| agent.get(&url).call())?;
     let mut bytes = Vec::new();
     response
         .body_mut()
@@ -3417,10 +3405,8 @@ where
 }
 
 fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
-    let mut response = http_agent()
-        .get(url)
-        .header("User-Agent", "prplauncher/0.1.0 (Minecraft launcher)")
-        .call()
+    let mut response = crate::net::default_http_client()
+        .execute(|agent| agent.get(url).call())
         .map_err(|error| tf!("api.error.request_failed", url = url, error = error))?;
     let mut body = String::new();
     response
@@ -3440,17 +3426,16 @@ fn is_http_not_found(error: &ureq::Error) -> bool {
 }
 
 fn get_json_optional_404<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>, String> {
-    let mut response = match http_agent()
-        .get(url)
-        .header("User-Agent", "prplauncher/0.1.0 (Minecraft launcher)")
-        .call()
-    {
-        Ok(response) => response,
-        Err(error) if is_http_not_found(&error) => return Ok(None),
-        Err(error) => {
-            return Err(tf!("api.error.request_failed", url = url, error = error));
-        }
-    };
+    let mut response =
+        match crate::net::default_http_client().execute(|agent| agent.get(url).call()) {
+            Ok(response) => response,
+            Err(crate::net::HttpClientError::Request(error)) if is_http_not_found(&error) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(tf!("api.error.request_failed", url = url, error = error));
+            }
+        };
     let mut body = String::new();
     response
         .body_mut()
@@ -3725,15 +3710,7 @@ fn check_available_disk_space_with_unknown(
 }
 
 fn http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(900)))
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .https_only(true)
-            .build();
-        config.into()
-    })
+    crate::net::download_http_client().agent()
 }
 
 fn require_https_url(url: &str) -> Result<String, String> {

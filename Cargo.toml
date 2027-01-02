@@ -14,6 +14,8 @@ LegalCopyright = "Copyright (C) 2026 ankvei"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native", "sync-secret-service", "crypto-rust"] }
 sha1 = "0.10"
 md-5 = "0.10"
 sha2 = "0.10"

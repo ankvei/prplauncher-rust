@@ -334,15 +334,7 @@ pub fn build_project_search_url(options: &ModrinthSearchOptions<'_>) -> String {
 }
 
 fn modrinth_http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .https_only(true)
-            .build();
-        config.into()
-    })
+    crate::net::default_http_client().agent()
 }
 
 fn map_modrinth_request_error(url: &str, error: ureq::Error) -> String {
@@ -353,13 +345,26 @@ fn map_modrinth_request_error(url: &str, error: ureq::Error) -> String {
     }
 }
 
+fn map_modrinth_client_error(url: &str, error: crate::net::HttpClientError) -> String {
+    match error {
+        crate::net::HttpClientError::Request(error) => map_modrinth_request_error(url, error),
+        crate::net::HttpClientError::Cancelled => t("install.error.cancelled").to_owned(),
+        crate::net::HttpClientError::InvalidProxy(error) => {
+            tf!("modrinth.error.request_failed", url = url, error = error)
+        }
+    }
+}
+
 fn api_get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
-    let mut response = modrinth_http_agent()
-        .get(url)
-        .header("User-Agent", MODRINTH_USER_AGENT)
-        .header("Accept", "application/json")
-        .call()
-        .map_err(|error| map_modrinth_request_error(url, error))?;
+    let mut response = crate::net::default_http_client()
+        .execute(|agent| {
+            agent
+                .get(url)
+                .header("User-Agent", MODRINTH_USER_AGENT)
+                .header("Accept", "application/json")
+                .call()
+        })
+        .map_err(|error| map_modrinth_client_error(url, error))?;
     let mut body = String::new();
     response
         .body_mut()

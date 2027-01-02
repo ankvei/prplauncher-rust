@@ -14,6 +14,8 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use crate::ely;
 use crate::lang::{self, t, tf};
+pub use crate::storage::profile::Profile as LocalPlayerProfile;
+pub use crate::storage::settings::{Settings as LauncherSettings, SettingsLoad, StorageWarning};
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde::Serialize;
@@ -52,8 +54,6 @@ use modpacks::{path_without_windows_extended_prefix, validate_modpack_id};
 pub fn spawn_game(settings: &LauncherSettings) -> Result<Child, String> {
     launch::spawn_game_timed(settings).map(|(child, _)| child)
 }
-const DEFAULT_WIDTH: u32 = 800;
-const DEFAULT_HEIGHT: u32 = 450;
 const DEFAULT_MEMORY_MB: u32 = 4096;
 const MIN_MEMORY_MB: u32 = 512;
 #[cfg(windows)]
@@ -345,54 +345,7 @@ pub fn memory_presets(max_memory_mb: u32) -> Vec<u32> {
     values
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LauncherSettings {
-    pub minecraft_dir: PathBuf,
-    pub selected_modpack: String,
-    pub width: u32,
-    pub height: u32,
-    pub fullscreen: bool,
-    pub use_launcher_language: bool,
-    pub launcher_language: String,
-    pub minecraft_arguments: String,
-    pub java_path: Option<PathBuf>,
-    pub memory_mb: u32,
-    pub hide_launcher_during_game: bool,
-    #[serde(default)]
-    pub active_ely_account: Option<String>,
-    #[serde(default)]
-    pub curseforge_api_key: Option<String>,
-    #[serde(default)]
-    pub curseforge_download_directory: Option<PathBuf>,
-}
-
-impl Default for LauncherSettings {
-    fn default() -> Self {
-        let minecraft_dir = env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".minecraft");
-        Self {
-            minecraft_dir,
-            selected_modpack: String::new(),
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-            fullscreen: false,
-            use_launcher_language: false,
-            launcher_language: lang::detect_system_language().to_owned(),
-            minecraft_arguments: String::new(),
-            java_path: None,
-            memory_mb: DEFAULT_MEMORY_MB,
-            hide_launcher_during_game: true,
-            active_ely_account: None,
-            curseforge_api_key: None,
-            curseforge_download_directory: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PackLaunchSettings {
     pub use_launcher_memory: bool,
@@ -427,13 +380,6 @@ pub struct ModpackInfo {
 pub struct FreeProfile {
     pub username: String,
     pub uuid: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct LocalPlayerProfile {
-    username: String,
-    uuid: String,
 }
 
 pub struct InstallationInfo {

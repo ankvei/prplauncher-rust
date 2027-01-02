@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 $msysBin = 'C:\msys64\mingw64\bin'
-$targetDir = Join-Path $env:LOCALAPPDATA 'Temp\opencode\prplauncher-target'
+$targetDir = Join-Path $env:LOCALAPPDATA 'Temp\prplaucnher_temp\prplauncher-target'
 
 if (-not (Test-Path $cargo)) {
     throw "Cargo was not found at $cargo"

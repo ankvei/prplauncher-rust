@@ -14,7 +14,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use crate::ely::{self, ElyAccount, ElyLoginResult};
 use crate::lang::{self, t, tf};
-use crate::launcher::{self, LauncherSettings, ModpackInfo, PackLaunchSettings};
+use crate::launcher::{self, LauncherSettings, ModpackInfo, PackLaunchSettings, StorageWarning};
 use crate::versions::{
     self, Catalog, CreateSpec, GameVersion, InstallProgress, LoaderType, LoaderVersion,
 };
@@ -47,6 +47,7 @@ const CONSOLE: Color32 = Color32::from_rgba_unmultiplied_const(9, 12, 18, 220);
 const RED: Color32 = Color32::from_rgb(255, 133, 145);
 const GREEN: Color32 = Color32::from_rgb(145, 220, 173);
 const MAX_CONSOLE_LINES: usize = 900;
+const MAX_APP_EVENTS_PER_FRAME: usize = 128;
 
 fn open_debug_log(settings: &LauncherSettings) -> Option<File> {
     if !cfg!(debug_assertions) || std::env::var_os("PRP_DEBUG_LOG").is_none() {
@@ -256,9 +257,7 @@ enum AppEvent {
 }
 
 fn load_app_icon() -> egui::IconData {
-    let icon_image = image::load_from_memory(include_bytes!("icons/icon.png"))
-        .expect("embedded launcher icon must be a valid PNG")
-        .into_rgba8();
+    let icon_image = decode_embedded_image(include_bytes!("icons/icon.png"), "launcher icon");
     egui::IconData {
         width: icon_image.width(),
         height: icon_image.height(),
@@ -381,7 +380,10 @@ struct IconTextures {
     info: egui::TextureHandle,
 }
 
-pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
+pub fn run(
+    settings: LauncherSettings,
+    startup_warnings: Vec<StorageWarning>,
+) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PRP Launcher · by ankvei")
@@ -398,7 +400,7 @@ pub fn run(settings: LauncherSettings) -> eframe::Result<()> {
             if let Err(error) = window_vibrancy::apply_acrylic(cc, Some((16, 18, 24, 150))) {
                 eprintln!("could not enable the Windows Acrylic effect: {error}");
             }
-            Ok(Box::new(LauncherApp::new(cc, settings)))
+            Ok(Box::new(LauncherApp::new(cc, settings, startup_warnings)))
         }),
     )
 }
@@ -412,9 +414,19 @@ struct InstalledModrinthInfo {
     source_version_id: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackSettingsCloseAction {
+    Close,
+    Copy,
+    Delete,
+}
+
 #[derive(Clone)]
 struct PackSettingsDraft {
     version_id: String,
+    initial_name: String,
+    initial_launch: PackLaunchSettings,
+    initial_export_format: versions::ExportFormat,
     name: String,
     tlauncher_native_profile: bool,
     version_info: versions::ModpackVersionInfo,
@@ -433,6 +445,15 @@ struct PackSettingsDraft {
     export_busy: bool,
     export_progress: Option<InstallProgress>,
     launch: PackLaunchSettings,
+}
+
+impl PackSettingsDraft {
+    fn has_unsaved_changes(&self) -> bool {
+        self.name != self.initial_name
+            || self.launch != self.initial_launch
+            || self.export_format != self.initial_export_format
+            || self.update_loader
+    }
 }
 
 #[derive(Clone)]
@@ -605,6 +626,7 @@ impl Default for ModrinthWindowState {
 #[derive(Clone, Default)]
 struct CreateWindowState {
     form: CreateFormState,
+    discard_confirmation_open: bool,
     install_busy: bool,
     install_progress: Option<InstallProgress>,
     install_cancellation: Option<versions::InstallCancellation>,
@@ -659,7 +681,13 @@ struct LauncherApp {
     microsoft_sign_in_notice_open: bool,
     settings_draft: Option<LauncherSettings>,
     settings_error: Option<String>,
+    settings_discard_confirmation_open: bool,
     pack_settings_open: bool,
+    pack_settings_discard_action: Option<PackSettingsCloseAction>,
+    app_exit_confirmation_open: bool,
+    close_after_discard: bool,
+    pack_copy_initial_name: Option<String>,
+    pack_copy_discard_confirmation_open: bool,
     pack_settings_draft: Option<PackSettingsDraft>,
     pack_settings_busy: bool,
     pack_copy_open: bool,
@@ -711,6 +739,7 @@ struct LauncherApp {
     ely_totp_needs_focus: bool,
     ely_auth_busy: bool,
     ely_refresh_busy: Option<String>,
+    ely_discard_confirmation_open: bool,
     ely_error: Option<String>,
     ely_message: Option<String>,
     ely_remove_pending: Option<String>,
@@ -722,7 +751,11 @@ struct LauncherApp {
 }
 
 impl LauncherApp {
-    fn new(cc: &eframe::CreationContext<'_>, settings: LauncherSettings) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: LauncherSettings,
+        startup_warnings: Vec<StorageWarning>,
+    ) -> Self {
         set_style(&cc.egui_ctx);
         let workspace_status = launcher::initialize_workspace(&settings);
         let packs = launcher::discover_modpacks(&settings.minecraft_dir);
@@ -751,11 +784,14 @@ impl LauncherApp {
             ),
             egui::TextureOptions::NEAREST,
         );
-        let startup_error = workspace_status
-            .as_ref()
-            .err()
-            .cloned()
-            .or_else(|| ely_load_error.clone());
+        let mut startup_messages = Vec::new();
+        if let Some(error) = workspace_status.as_ref().err() {
+            startup_messages.push(error.clone());
+        }
+        if let Some(error) = ely_load_error.as_ref() {
+            startup_messages.push(error.clone());
+        }
+        startup_messages.extend(startup_warnings.iter().map(StorageWarning::render));
         let (sender, receiver) = mpsc::channel();
         let (modrinth_icon, modrinth_hover_icon) =
             load_modrinth_icon_variants(&cc.egui_ctx, include_bytes!("icons/modrinth.png"));
@@ -817,14 +853,20 @@ impl LauncherApp {
             loading_screen_marker_seen: false,
             menu_marker_seen: false,
             world_marker_seen: false,
-            status: startup_error.map(|error| (error, true)),
+            status: (!startup_messages.is_empty()).then(|| (startup_messages.join("\n"), true)),
             clipboard_notice: None,
             settings_open: false,
             about_open: false,
             microsoft_sign_in_notice_open: false,
             settings_draft: None,
             settings_error: None,
+            settings_discard_confirmation_open: false,
             pack_settings_open: false,
+            pack_settings_discard_action: None,
+            app_exit_confirmation_open: false,
+            close_after_discard: false,
+            pack_copy_initial_name: None,
+            pack_copy_discard_confirmation_open: false,
             pack_settings_draft: None,
             pack_settings_busy: false,
             pack_copy_open: false,
@@ -875,6 +917,7 @@ impl LauncherApp {
             ely_totp_needs_focus: false,
             ely_auth_busy: false,
             ely_refresh_busy: None,
+            ely_discard_confirmation_open: false,
             ely_error: None,
             ely_message: None,
             ely_remove_pending: None,
@@ -965,6 +1008,7 @@ impl LauncherApp {
             self.settings_draft = Some(self.settings.clone());
             self.directory_edit = self.settings.minecraft_dir.display().to_string();
             self.settings_error = None;
+            self.settings_discard_confirmation_open = false;
             self.settings_open = true;
         }
         show_centered_viewport(ctx, settings_viewport_id(), Vec2::new(620.0, 600.0));
@@ -1031,7 +1075,7 @@ impl LauncherApp {
             }
             Err(error) => {
                 self.ely_message = None;
-                self.ely_error = Some(error);
+                self.ely_error = Some(error.user_message().render());
             }
         }
     }
@@ -1052,7 +1096,9 @@ impl LauncherApp {
         if was_active {
             self.settings.active_ely_account = None;
             if error.is_none() {
-                error = launcher::save_settings(&self.settings).err();
+                error = launcher::save_settings(&self.settings)
+                    .err()
+                    .map(|error| error.user_message().render());
             }
         }
         self.ely_remove_pending = None;
@@ -1175,8 +1221,9 @@ impl LauncherApp {
         }
         self.settings.selected_modpack = pack_id;
         if let Err(error) = launcher::save_settings(&self.settings) {
-            self.status = Some((error.clone(), true));
-            self.push_console(error, true);
+            let message = error.user_message().render();
+            self.status = Some((message.clone(), true));
+            self.push_console(message, true);
         }
     }
 
@@ -1249,7 +1296,12 @@ impl LauncherApp {
             launch.use_launcher_java = false;
             launch.use_launcher_arguments = false;
         }
+        let initial_launch = launch.clone();
+        let initial_name = version_id.clone();
         self.pack_settings_draft = Some(PackSettingsDraft {
+            initial_name,
+            initial_launch,
+            initial_export_format: versions::ExportFormat::Prism,
             name: version_id.clone(),
             tlauncher_native_profile,
             is_modpack,
@@ -1278,6 +1330,8 @@ impl LauncherApp {
             return;
         }
         self.pack_copy_name = suggested_pack_copy_name(&source_id);
+        self.pack_copy_initial_name = Some(self.pack_copy_name.clone());
+        self.pack_copy_discard_confirmation_open = false;
         self.pack_copy_source = Some(source_id);
         self.pack_copy_error = None;
         self.pack_copy_open = true;
@@ -2037,7 +2091,12 @@ impl LauncherApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.receiver.try_recv() {
+        let mut processed = 0;
+        for _ in 0..MAX_APP_EVENTS_PER_FRAME {
+            let Ok(event) = self.receiver.try_recv() else {
+                break;
+            };
+            processed += 1;
             match event {
                 AppEvent::Log(text, is_error) => {
                     self.record_launch_marker(&text);
@@ -2319,6 +2378,8 @@ impl LauncherApp {
                             self.pack_copy_open = false;
                             self.pack_copy_source = None;
                             self.pack_copy_error = None;
+                            self.pack_copy_initial_name = None;
+                            self.pack_copy_discard_confirmation_open = false;
                             if self.packs.iter().any(|pack| pack.id == new_id) {
                                 self.settings.selected_modpack = new_id.clone();
                             }
@@ -2329,8 +2390,9 @@ impl LauncherApp {
                                     self.push_console(message, false);
                                 }
                                 Err(error) => {
-                                    self.status = Some((error.clone(), true));
-                                    self.push_console(error, true);
+                                    let message = error.user_message().render();
+                                    self.status = Some((message.clone(), true));
+                                    self.push_console(message, true);
                                 }
                             }
                         }
@@ -2591,7 +2653,9 @@ impl LauncherApp {
                             self.request_skin(ctx, &account.id, &account.username);
                             self.settings.active_ely_account = Some(account.id.clone());
                             if save_error.is_none() {
-                                save_error = launcher::save_settings(&self.settings).err();
+                                save_error = launcher::save_settings(&self.settings)
+                                    .err()
+                                    .map(|error| error.user_message().render());
                             }
                             self.push_console(
                                 tf!("console.ely_added", name = account.username),
@@ -2764,6 +2828,9 @@ impl LauncherApp {
                     }
                 }
             }
+        }
+        if processed == MAX_APP_EVENTS_PER_FRAME {
+            ctx.request_repaint_after(Duration::from_millis(5));
         }
     }
 
@@ -3446,6 +3513,42 @@ impl LauncherApp {
     }
 }
 
+fn create_form_has_unsaved_changes(form: &CreateFormState) -> bool {
+    !form.name.trim().is_empty()
+        || form.selected_loader != 0
+        || form.selected_game_version != 0
+        || form.selected_loader_version != 0
+        || form.launch_settings != launcher::PackLaunchSettings::default()
+        || !form.include_saves
+        || !form.include_options
+        || form.import_path.is_some()
+        || form.modrinth_source.is_some()
+}
+
+impl LauncherApp {
+    fn has_unsaved_changes(&self) -> bool {
+        self.settings_draft
+            .as_ref()
+            .is_some_and(|draft| draft != &self.settings)
+            || self
+                .pack_settings_draft
+                .as_ref()
+                .is_some_and(PackSettingsDraft::has_unsaved_changes)
+            || self.create_windows.values().any(|window| {
+                create_form_has_unsaved_changes(&window.form) || window.discard_confirmation_open
+            })
+            || self.pack_copy_open
+                && self
+                    .pack_copy_initial_name
+                    .as_deref()
+                    .is_some_and(|initial| initial != self.pack_copy_name)
+            || self.ely_window_open
+                && (!self.ely_login.is_empty()
+                    || !self.ely_password.is_empty()
+                    || !self.ely_totp.is_empty())
+    }
+}
+
 impl eframe::App for LauncherApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
@@ -3454,6 +3557,11 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.poll_events(&ctx);
+        let root_close_requested = ctx.input(|input| input.viewport().close_requested());
+        if root_close_requested && !self.close_after_discard && self.has_unsaved_changes() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.app_exit_confirmation_open = true;
+        }
         egui::Frame::new()
             .fill(BG)
             .stroke(Stroke::new(
@@ -3489,6 +3597,18 @@ impl eframe::App for LauncherApp {
         self.draw_delete_confirmation(&ctx);
         self.draw_ely_window(&ctx);
         self.draw_modrinth_window(&ctx);
+        if self.app_exit_confirmation_open {
+            if let Some(discard) = windows::unsaved_changes_confirmation(
+                &ctx,
+                egui::Id::unique("app-exit-unsaved-confirmation"),
+            ) {
+                self.app_exit_confirmation_open = false;
+                if discard {
+                    self.close_after_discard = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         if self.launch_in_progress
             || self.repair_busy
             || self.pack_delete_busy
@@ -3688,10 +3808,59 @@ fn wait_for_game(
 #[cfg(test)]
 mod tests {
     use super::{
-        create_window_to_reuse, detect_launch_diagnostic, loader_versions_result_matches,
-        CreateWindowState, LaunchDiagnosticKind,
+        create_form_has_unsaved_changes, create_window_to_reuse, detect_launch_diagnostic,
+        loader_versions_result_matches, CreateFormState, CreateWindowState, InstalledModrinthInfo,
+        LaunchDiagnosticKind, PackSettingsDraft,
     };
+    use crate::launcher::PackLaunchSettings;
+    use crate::versions::{ExportFormat, ModpackVersionInfo};
     use std::collections::{HashMap, VecDeque};
+
+    #[test]
+    fn create_form_unsaved_changes_detect_default_and_edited_state() {
+        let mut form = CreateFormState::default();
+        assert!(!create_form_has_unsaved_changes(&form));
+        form.name = "new-pack".to_owned();
+        assert!(create_form_has_unsaved_changes(&form));
+    }
+
+    #[test]
+    fn pack_settings_dirty_check_covers_name_launch_options_and_loader_update() {
+        let initial_launch = PackLaunchSettings::default();
+        let mut draft = PackSettingsDraft {
+            version_id: "pack".to_owned(),
+            initial_name: "pack".to_owned(),
+            initial_launch: initial_launch.clone(),
+            initial_export_format: ExportFormat::Prism,
+            name: "pack".to_owned(),
+            tlauncher_native_profile: false,
+            version_info: ModpackVersionInfo::default(),
+            loader_versions: Vec::new(),
+            selected_loader_version: 0,
+            loader_versions_loading: false,
+            loader_versions_checked: false,
+            update_loader: false,
+            loader_versions_error: None,
+            error: None,
+            is_modpack: true,
+            modrinth: None::<InstalledModrinthInfo>,
+            modrinth_update_loading: false,
+            modrinth_update: None,
+            export_format: ExportFormat::Prism,
+            export_busy: false,
+            export_progress: None,
+            launch: initial_launch,
+        };
+        assert!(!draft.has_unsaved_changes());
+        draft.name.push_str(" edited");
+        assert!(draft.has_unsaved_changes());
+        draft.name = draft.initial_name.clone();
+        draft.launch.memory_mb += 512;
+        assert!(draft.has_unsaved_changes());
+        draft.launch = draft.initial_launch.clone();
+        draft.update_loader = true;
+        assert!(draft.has_unsaved_changes());
+    }
 
     #[test]
     fn create_button_reuses_minimized_windows_newest_first() {

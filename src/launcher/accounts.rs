@@ -13,48 +13,37 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
+use crate::error::AppError;
+use crate::storage::settings;
 
-pub fn load_settings() -> LauncherSettings {
-    let path = settings_path();
-    let mut settings = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<LauncherSettings>(&bytes).ok())
-        .unwrap_or_default();
-    if let Some(secret) = settings.curseforge_api_key.as_deref() {
-        settings.curseforge_api_key = ely::unprotect_account_secret(secret).ok();
+pub fn load_settings() -> Result<SettingsLoad, AppError> {
+    let mut loaded = settings::load()?;
+    if let Some(secret) = loaded.settings.curseforge_api_key.as_deref() {
+        loaded.settings.curseforge_api_key = Some(
+            ely::unprotect_account_secret(secret).map_err(|message| AppError::Auth { message })?,
+        );
     }
-    let packs = discover_modpacks(&settings.minecraft_dir);
+    let packs = discover_modpacks(&loaded.settings.minecraft_dir);
     if !packs
         .iter()
-        .any(|pack| pack.id == settings.selected_modpack)
+        .any(|pack| pack.id == loaded.settings.selected_modpack)
     {
-        settings.selected_modpack = packs.last().map(|pack| pack.id.clone()).unwrap_or_default();
+        loaded.settings.selected_modpack =
+            packs.last().map(|pack| pack.id.clone()).unwrap_or_default();
     }
-    settings
+    Ok(loaded)
 }
 
-pub fn save_settings(settings: &LauncherSettings) -> Result<(), String> {
-    let path = settings_path();
-    let parent = path
-        .parent()
-        .ok_or_else(|| t("launcher.error.settings_dir").to_owned())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| tf!("launcher.error.settings_create_dir", error = error))?;
-    let mut stored = settings.clone();
-    if let Some(secret) = stored.curseforge_api_key.as_deref() {
-        stored.curseforge_api_key = Some(ely::protect_account_secret(secret)?);
-    }
-    let bytes = serde_json::to_vec_pretty(&stored)
-        .map_err(|error| tf!("launcher.error.settings_serialize", error = error))?;
-    std::fs::write(&path, bytes).map_err(|error| tf!("launcher.error.settings_save", error = error))
+pub fn save_settings(settings: &LauncherSettings) -> Result<(), AppError> {
+    settings::save_with_secret_store(
+        &settings::settings_path(),
+        settings,
+        &crate::storage::accounts::KeyringSecretStore,
+    )
 }
 
 pub(super) fn settings_path() -> PathBuf {
-    env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("prplauncher")
-        .join("settings.json")
+    settings::settings_path()
 }
 
 pub(super) fn local_profile_path(minecraft_dir: &Path) -> PathBuf {
@@ -93,7 +82,7 @@ pub fn initialize_workspace(settings: &LauncherSettings) -> Result<bool, String>
     }
 
     if !settings_path().is_file() {
-        save_settings(settings)?;
+        save_settings(settings).map_err(|error| error.to_string())?;
     }
     let profile_path = local_profile_path(minecraft_dir);
     if !profile_path.is_file() {

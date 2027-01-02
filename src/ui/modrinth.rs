@@ -1503,13 +1503,17 @@ impl LauncherApp {
                 ui.label(t("modrinth.manager.checking"));
             });
         }
-        if let Some(error) = &self.modrinth.manager_error {
-            ui.colored_label(Color32::DARK_RED, error);
-        }
         egui::ScrollArea::vertical()
             .id_salt("modrinth-managed-mods")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                show_scroll_message(
+                    ui,
+                    "modrinth-manager-error",
+                    self.modrinth.manager_error.as_deref(),
+                    Color32::DARK_RED,
+                    true,
+                );
                 if self.modrinth.manager_mods.is_empty()
                     && !self.modrinth.manager_loading
                     && self.modrinth.manager_error.is_none()
@@ -1685,8 +1689,6 @@ fn draw_results_pane(
             ui.spinner();
             ui.label(t("modrinth.searching"));
         });
-    } else if let Some(error) = &state.search_error {
-        ui.colored_label(Color32::DARK_RED, error);
     } else if !state.search_results.is_empty() {
         ui.label(
             RichText::new(tf!("modrinth.results_count", count = state.total_hits))
@@ -1698,6 +1700,13 @@ fn draw_results_pane(
         .id_salt("modrinth-results-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            show_scroll_message(
+                ui,
+                "modrinth-search-error",
+                state.search_error.as_deref(),
+                Color32::DARK_RED,
+                true,
+            );
             if state.search_results.is_empty()
                 && !state.search_loading
                 && state.search_error.is_none()
@@ -1921,14 +1930,18 @@ fn draw_details_pane(
             {
                 let project = state.project.as_ref();
                 let hit = state.selected_hit.as_ref();
+                show_scroll_message(
+                    ui,
+                    ("modrinth-project-error", &project_id),
+                    state.project_error.as_deref(),
+                    Color32::DARK_RED,
+                    true,
+                );
                 if state.project_loading && project.is_none() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(t(loading_project_key));
                     });
-                }
-                if let Some(error) = &state.project_error {
-                    ui.colored_label(Color32::DARK_RED, error);
                 }
                 let title = project
                     .map(|project| project.title.trim())
@@ -2157,9 +2170,13 @@ fn draw_details_pane(
                         ui.separator();
                     }
                 }
-                if let Some(error) = &state.action_error {
-                    ui.colored_label(Color32::DARK_RED, error);
-                }
+                show_scroll_message(
+                    ui,
+                    ("modrinth-action-error", &project_id),
+                    state.action_error.as_deref(),
+                    Color32::DARK_RED,
+                    true,
+                );
                 if state.detail_tab == ModrinthDetailTab::Versions {
                     ui.separator();
                     ui.label(RichText::new(t("modrinth.versions_heading")).strong());
@@ -2169,7 +2186,13 @@ fn draw_details_pane(
                             ui.label(t("modrinth.loading_versions"));
                         });
                     } else if let Some(error) = &state.versions_error {
-                        ui.colored_label(Color32::DARK_RED, error);
+                        show_scroll_message(
+                            ui,
+                            ("modrinth-versions-error", &project_id),
+                            Some(error),
+                            Color32::DARK_RED,
+                            true,
+                        );
                     } else if state.versions.is_empty() && !state.project_loading {
                         ui.label(
                             RichText::new(t("modrinth.no_versions"))

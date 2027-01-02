@@ -14,6 +14,91 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsUnsavedDecision {
+    Save,
+    Discard,
+    KeepEditing,
+}
+
+fn settings_unsaved_changes_confirmation(
+    ctx: &egui::Context,
+    id: egui::Id,
+) -> Option<SettingsUnsavedDecision> {
+    let modal = egui::Modal::new(id)
+        .backdrop_color(Color32::from_rgba_unmultiplied(0, 0, 0, 96))
+        .frame(light_modal_frame())
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            set_light_controls(ui);
+            ui.heading(t("common.unsaved_changes.title"));
+            ui.label(t("common.unsaved_changes.body"));
+            ui.add_space(8.0);
+            let mut decision = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(t("common.unsaved_changes.discard"))
+                            .fill(Color32::from_rgb(156, 48, 65)),
+                    )
+                    .clicked()
+                {
+                    decision = Some(SettingsUnsavedDecision::Discard);
+                }
+                if ui
+                    .add(egui::Button::new(t("common.unsaved_changes.save")).fill(PINK))
+                    .clicked()
+                {
+                    decision = Some(SettingsUnsavedDecision::Save);
+                }
+            });
+            decision
+        });
+    modal.inner.or_else(|| {
+        modal
+            .should_close()
+            .then_some(SettingsUnsavedDecision::KeepEditing)
+    })
+}
+
+pub(super) fn unsaved_changes_confirmation(ctx: &egui::Context, id: egui::Id) -> Option<bool> {
+    let modal = egui::Modal::new(id)
+        .backdrop_color(Color32::from_rgba_unmultiplied(0, 0, 0, 96))
+        .frame(light_modal_frame())
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            set_light_controls(ui);
+            ui.heading(t("common.unsaved_changes.title"));
+            ui.label(t("common.unsaved_changes.body"));
+            ui.add_space(8.0);
+            let mut decision = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(t("common.unsaved_changes.discard"))
+                            .fill(Color32::from_rgb(156, 48, 65)),
+                    )
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(t("common.unsaved_changes.keep_editing"))
+                            .fill(Color32::from_rgb(34, 103, 126)),
+                    )
+                    .clicked()
+                {
+                    decision = Some(false);
+                }
+            });
+            decision
+        });
+    modal
+        .inner
+        .or_else(|| modal.should_close().then_some(false))
+}
+
 impl LauncherApp {
     pub(super) fn draw_ely_window(&mut self, ctx: &egui::Context) {
         if !self.ely_window_open {
@@ -56,9 +141,13 @@ impl LauncherApp {
                                 if let Some(message) = &self.ely_message {
                                     ui.colored_label(Color32::from_rgb(24, 118, 68), message);
                                 }
-                                if let Some(error) = &self.ely_error {
-                                    ui.colored_label(Color32::DARK_RED, error);
-                                }
+                                show_scroll_message(
+                                    ui,
+                                    "ely-window-error",
+                                    self.ely_error.as_deref(),
+                                    Color32::DARK_RED,
+                                    true,
+                                );
                                 ui.add_space(4.0);
                                 if accounts.is_empty() {
                                     ui.label(t("ely.no_accounts"));
@@ -150,13 +239,12 @@ impl LauncherApp {
                                                         } else if let Some(error) =
                                                             self.skin_errors.get(&account.id)
                                                         {
-                                                            ui.label(
-                                                                RichText::new(tf!(
-                                                                    "ely.skin_error",
-                                                                    error = error
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(Color32::DARK_RED),
+                                                            show_scroll_message(
+                                                                ui,
+                                                                ("ely-skin-error", &account.id),
+                                                                Some(error.as_str()),
+                                                                Color32::DARK_RED,
+                                                                true,
                                                             );
                                                         }
                                                         ui.add_space(2.0);
@@ -400,10 +488,35 @@ impl LauncherApp {
         );
 
         if close_requested || actions.close_window {
-            self.ely_window_open = false;
-            self.ely_remove_pending = None;
-            if !self.ely_auth_busy {
-                self.reset_ely_add_form();
+            let dirty = !self.ely_login.is_empty()
+                || !self.ely_password.is_empty()
+                || !self.ely_totp.is_empty()
+                || self.ely_awaiting_totp;
+            if dirty {
+                if close_requested {
+                    ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::CancelClose);
+                }
+                self.ely_discard_confirmation_open = true;
+            } else {
+                self.ely_window_open = false;
+                self.ely_remove_pending = None;
+                if !self.ely_auth_busy {
+                    self.reset_ely_add_form();
+                }
+            }
+        }
+        if self.ely_discard_confirmation_open {
+            if let Some(discard) = unsaved_changes_confirmation(
+                ctx,
+                egui::Id::unique("ely-discard-unsaved-confirmation"),
+            ) {
+                self.ely_discard_confirmation_open = false;
+                if discard {
+                    self.ely_window_open = false;
+                    self.ely_remove_pending = None;
+                    self.reset_ely_add_form();
+                    ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::Close);
+                }
             }
         }
         if let Some(id) = actions.confirm_remove_id {
@@ -463,6 +576,10 @@ impl LauncherApp {
             .with_resizable(true)
             .with_transparent(true)
             .with_app_id("prplauncher-settings");
+        let settings_dirty = self
+            .settings_draft
+            .as_ref()
+            .is_some_and(|draft| draft != &self.settings);
         let (
             close,
             save,
@@ -471,7 +588,7 @@ impl LauncherApp {
             browse_curseforge_directory,
             reset_curseforge_directory,
         ) = ctx.show_viewport_immediate(settings_viewport_id(), builder, |ui, _class| {
-            let mut close = ui.input(|i| i.viewport().close_requested());
+            let mut close = false;
             let mut save = false;
             let mut browse_directory = false;
             let mut browse_java = false;
@@ -570,17 +687,23 @@ impl LauncherApp {
                             );
                             ui.separator();
                             ui.heading(t("settings.curseforge_api_key"));
-                            ui.add_sized(
-                                [ui.available_width(), 36.0],
-                                egui::TextEdit::singleline(
-                                    draft.curseforge_api_key.get_or_insert_with(String::new),
+                            let mut api_key_edit =
+                                draft.curseforge_api_key.clone().unwrap_or_default();
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 36.0],
+                                    egui::TextEdit::singleline(&mut api_key_edit)
+                                        .font(egui::FontId::proportional(16.0))
+                                        .align(Align2::LEFT_CENTER)
+                                        .password(true)
+                                        .text_color(Color32::WHITE)
+                                        .hint_text(t("settings.curseforge_api_key_hint")),
                                 )
-                                .font(egui::FontId::proportional(16.0))
-                                .align(Align2::LEFT_CENTER)
-                                .password(true)
-                                .text_color(Color32::WHITE)
-                                .hint_text(t("settings.curseforge_api_key_hint")),
-                            );
+                                .changed()
+                            {
+                                draft.curseforge_api_key =
+                                    (!api_key_edit.is_empty()).then_some(api_key_edit);
+                            }
                             ui.label(
                                 RichText::new(t("settings.curseforge_api_key_help"))
                                     .size(11.0)
@@ -638,9 +761,13 @@ impl LauncherApp {
                             });
                             ui.label(t("settings.launcher_memory"));
                             memory_slider(ui, &mut draft.memory_mb);
-                            if let Some(error) = &self.settings_error {
-                                ui.colored_label(Color32::DARK_RED, error);
-                            }
+                            show_scroll_message(
+                                ui,
+                                "settings-error",
+                                self.settings_error.as_deref(),
+                                Color32::DARK_RED,
+                                true,
+                            );
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 if dialog_button(ui, t("common.save"), PINK) {
@@ -656,6 +783,34 @@ impl LauncherApp {
                             });
                         });
                 });
+            let close_requested = ui.input(|input| input.viewport().close_requested());
+            if close_requested && settings_dirty {
+                ui.ctx().send_viewport_cmd_to(
+                    settings_viewport_id(),
+                    egui::ViewportCommand::CancelClose,
+                );
+            }
+            if close_requested {
+                if settings_dirty {
+                    close = false;
+                    self.settings_discard_confirmation_open = true;
+                } else {
+                    close = true;
+                }
+            }
+            if self.settings_discard_confirmation_open {
+                if let Some(decision) = settings_unsaved_changes_confirmation(
+                    ui.ctx(),
+                    egui::Id::unique("settings-unsaved-changes"),
+                ) {
+                    self.settings_discard_confirmation_open = false;
+                    match decision {
+                        SettingsUnsavedDecision::Save => save = true,
+                        SettingsUnsavedDecision::Discard => close = true,
+                        SettingsUnsavedDecision::KeepEditing => {}
+                    }
+                }
+            }
             (
                 close,
                 save,
@@ -717,6 +872,7 @@ impl LauncherApp {
         if close {
             self.settings_open = false;
             self.settings_draft = None;
+            ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Close);
         }
         if save {
             let Some(draft) = self.settings_draft.as_ref() else {
@@ -724,6 +880,11 @@ impl LauncherApp {
             };
             let mut updated = draft.clone();
             updated.active_ely_account = self.settings.active_ely_account.clone();
+            if updated.curseforge_api_key.is_none() && self.settings.curseforge_api_key.is_some() {
+                updated.curseforge_api_key_disabled = true;
+            } else if updated.curseforge_api_key.is_some() {
+                updated.curseforge_api_key_disabled = false;
+            }
             if !updated.minecraft_dir.is_dir() {
                 self.settings_error = Some(t("status.game_folder_not_found").to_owned());
             } else if updated.width < 320 || updated.height < 240 {
@@ -742,14 +903,16 @@ impl LauncherApp {
                 self.settings_error =
                     Some(t("settings.curseforge_download_directory_invalid").to_owned());
             } else if let Err(error) = launcher::save_settings(&updated) {
-                self.settings_error = Some(error);
+                self.settings_error = Some(error.user_message().render());
             } else {
                 self.settings_error = None;
+                self.settings_discard_confirmation_open = false;
                 self.settings = updated;
                 lang::set_language(&self.settings.launcher_language);
                 self.refresh_packs();
                 self.settings_draft = None;
                 self.settings_open = false;
+                ctx.send_viewport_cmd_to(settings_viewport_id(), egui::ViewportCommand::Close);
                 self.status = Some((t("status.settings_saved").to_owned(), false));
                 self.push_console(t("console.settings_saved"), false);
             }
@@ -905,7 +1068,13 @@ impl LauncherApp {
                                 check_loader_versions = true;
                             }
                         } else if let Some(error) = &draft.loader_versions_error {
-                            ui.colored_label(Color32::DARK_RED, error);
+                            show_scroll_message(
+                                ui,
+                                ("pack-loader-versions-error", &draft.version_id),
+                                Some(error),
+                                Color32::DARK_RED,
+                                true,
+                            );
                             if dialog_button(
                                 ui,
                                 t("pack.settings.check_loader_updates"),
@@ -1028,13 +1197,20 @@ impl LauncherApp {
                             });
                             if draft.export_busy {
                                 if let Some(progress) = &draft.export_progress {
-                                    ui.label(format!(
+                                    let progress_message = format!(
                                         "{} · {}/{} · {}",
                                         progress.stage,
                                         progress.completed,
                                         progress.total,
                                         progress.detail
-                                    ));
+                                    );
+                                    show_scroll_message(
+                                        ui,
+                                        ("pack-settings-progress", &draft.version_id),
+                                        Some(&progress_message),
+                                        MUTED,
+                                        false,
+                                    );
                                     ui.add_sized(
                                         [ui.available_width(), 18.0],
                                         egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
@@ -1124,9 +1300,13 @@ impl LauncherApp {
                                 t("skin.warning.ely_overlap"),
                             );
                         }
-                        if let Some(error) = &draft.error {
-                            ui.colored_label(Color32::DARK_RED, error);
-                        }
+                        show_scroll_message(
+                            ui,
+                            ("pack-settings-error", &draft.version_id),
+                            draft.error.as_deref(),
+                            Color32::DARK_RED,
+                            true,
+                        );
                         if self.pack_settings_busy {
                             ui.add_space(6.0);
                             if let Some(progress) = &self.install_progress {
@@ -1221,23 +1401,44 @@ impl LauncherApp {
             .pack_settings_draft
             .as_ref()
             .is_some_and(|draft| draft.export_busy);
-        if delete && !self.pack_settings_busy && !export_busy {
-            if let Some(draft) = self.pack_settings_draft.as_ref() {
-                self.delete_pack_pending = Some(draft.version_id.clone());
+        if cancel && !self.pack_settings_busy && !export_busy {
+            self.finish_pack_settings_close_action(PackSettingsCloseAction::Close);
+        } else {
+            let requested_close_action = if delete {
+                Some(PackSettingsCloseAction::Delete)
+            } else if copy {
+                Some(PackSettingsCloseAction::Copy)
+            } else if close {
+                Some(PackSettingsCloseAction::Close)
+            } else {
+                None
+            };
+            if let Some(action) =
+                requested_close_action.filter(|_| !self.pack_settings_busy && !export_busy)
+            {
+                let dirty = self
+                    .pack_settings_draft
+                    .as_ref()
+                    .is_some_and(PackSettingsDraft::has_unsaved_changes);
+                if dirty {
+                    self.pack_settings_discard_action = Some(action);
+                } else {
+                    self.finish_pack_settings_close_action(action);
+                }
             }
-            self.pack_settings_open = false;
-            self.pack_settings_draft = None;
-        } else if copy && !self.pack_settings_busy && !export_busy {
-            let source_id = self
-                .pack_settings_draft
-                .as_ref()
-                .map(|draft| draft.version_id.clone());
-            if let Some(source_id) = source_id {
-                self.open_pack_copy_dialog(source_id);
+        }
+        if self.pack_settings_discard_action.is_some() {
+            if let Some(discard) = unsaved_changes_confirmation(
+                ctx,
+                egui::Id::unique("pack-settings-discard-unsaved-confirmation"),
+            ) {
+                let action = self.pack_settings_discard_action.take();
+                if discard {
+                    if let Some(action) = action {
+                        self.finish_pack_settings_close_action(action);
+                    }
+                }
             }
-        } else if (close || cancel) && !self.pack_settings_busy && !export_busy {
-            self.pack_settings_open = false;
-            self.pack_settings_draft = None;
         }
         if check_loader_versions {
             self.check_pack_loader_versions(ctx);
@@ -1251,6 +1452,30 @@ impl LauncherApp {
         if save && !export_busy {
             self.save_pack_settings(ctx);
         }
+    }
+
+    fn finish_pack_settings_close_action(&mut self, action: PackSettingsCloseAction) {
+        let version_id = self
+            .pack_settings_draft
+            .as_ref()
+            .map(|draft| draft.version_id.clone());
+        match action {
+            PackSettingsCloseAction::Close => {
+                self.pack_settings_open = false;
+                self.pack_settings_draft = None;
+            }
+            PackSettingsCloseAction::Copy => {
+                if let Some(version_id) = version_id {
+                    self.open_pack_copy_dialog(version_id);
+                }
+            }
+            PackSettingsCloseAction::Delete => {
+                self.delete_pack_pending = version_id;
+                self.pack_settings_open = false;
+                self.pack_settings_draft = None;
+            }
+        }
+        self.pack_settings_discard_action = None;
     }
 
     fn start_pack_export(&mut self, ctx: &egui::Context) {
@@ -1448,10 +1673,39 @@ impl LauncherApp {
         if create {
             self.start_pack_copy(ctx);
         }
-        if (cancel || modal.should_close()) && !self.pack_copy_busy {
+        if cancel && !self.pack_copy_busy {
             self.pack_copy_open = false;
             self.pack_copy_source = None;
             self.pack_copy_error = None;
+            self.pack_copy_initial_name = None;
+            self.pack_copy_discard_confirmation_open = false;
+        } else if modal.should_close() && !self.pack_copy_busy {
+            let dirty = self
+                .pack_copy_initial_name
+                .as_deref()
+                .is_some_and(|initial| initial != self.pack_copy_name);
+            if dirty {
+                self.pack_copy_discard_confirmation_open = true;
+            } else {
+                self.pack_copy_open = false;
+                self.pack_copy_source = None;
+                self.pack_copy_error = None;
+                self.pack_copy_initial_name = None;
+            }
+        }
+        if self.pack_copy_discard_confirmation_open {
+            if let Some(discard) = unsaved_changes_confirmation(
+                ctx,
+                egui::Id::unique("pack-copy-discard-unsaved-confirmation"),
+            ) {
+                self.pack_copy_discard_confirmation_open = false;
+                if discard {
+                    self.pack_copy_open = false;
+                    self.pack_copy_source = None;
+                    self.pack_copy_error = None;
+                    self.pack_copy_initial_name = None;
+                }
+            }
         }
     }
 
@@ -1495,6 +1749,10 @@ impl LauncherApp {
         if !detected_import_profile {
             self.request_loader_versions();
         }
+        let confirm_discard_open = self
+            .create_windows
+            .get(&window_id)
+            .is_some_and(|window| window.discard_confirmation_open);
         let builder = egui::ViewportBuilder::default()
             .with_title(t("create.window_title"))
             .with_icon(self.icon.clone())
@@ -1508,6 +1766,8 @@ impl LauncherApp {
             minimized,
             create,
             choose_mrpack,
+            discard_confirmed,
+            discard_cancelled,
             install_mrpack,
             install_modrinth,
             cancel_import,
@@ -1691,12 +1951,20 @@ impl LauncherApp {
                                         ui.label(t("create.loading_catalog"));
                                     });
                                 }
-                                if let Some(error) = &self.catalog_error {
-                                    ui.colored_label(Color32::DARK_RED, error);
-                                }
-                                if let Some(error) = &self.loader_versions_error {
-                                    ui.colored_label(Color32::DARK_RED, error);
-                                }
+                                show_scroll_message(
+                                    ui,
+                                    ("create-catalog-error", window_id),
+                                    self.catalog_error.as_deref(),
+                                    Color32::DARK_RED,
+                                    true,
+                                );
+                                show_scroll_message(
+                                    ui,
+                                    ("create-loader-error", window_id),
+                                    self.loader_versions_error.as_deref(),
+                                    Color32::DARK_RED,
+                                    true,
+                                );
                             }
                             ui.add_space(4.0);
                             if !is_modrinth {
@@ -1897,9 +2165,13 @@ impl LauncherApp {
                                 });
                             }
                             if !is_modrinth {
-                                if let Some(error) = &self.mrpack_preview_error {
-                                    ui.colored_label(Color32::DARK_RED, error);
-                                }
+                                show_scroll_message(
+                                    ui,
+                                    ("create-preview-error", window_id),
+                                    self.mrpack_preview_error.as_deref(),
+                                    Color32::DARK_RED,
+                                    true,
+                                );
                             }
                             if is_modrinth {
                                 let source = self.modrinth_source.clone();
@@ -2050,10 +2322,20 @@ impl LauncherApp {
                             }
                             if let Some(progress) = &self.install_progress {
                                 ui.separator();
-                                ui.label(format!(
-                                    "{} · {}/{}",
-                                    progress.stage, progress.completed, progress.total
-                                ));
+                                let progress_message = format!(
+                                    "{} · {}/{} · {}",
+                                    progress.stage,
+                                    progress.completed,
+                                    progress.total,
+                                    progress.detail
+                                );
+                                show_scroll_message(
+                                    ui,
+                                    ("create-progress", window_id),
+                                    Some(&progress_message),
+                                    MUTED,
+                                    false,
+                                );
                                 ui.add(
                                     egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
                                         .show_percentage(),
@@ -2094,9 +2376,13 @@ impl LauncherApp {
                                     );
                                 }
                             }
-                            if let Some(error) = &self.create_install_error {
-                                ui.colored_label(Color32::DARK_RED, error);
-                            }
+                            show_scroll_message(
+                                ui,
+                                ("create-install-error", window_id),
+                                self.create_install_error.as_deref(),
+                                Color32::DARK_RED,
+                                true,
+                            );
                             ui.separator();
                             if self.mrpack_preview.is_none() && !is_modrinth {
                                 ui.horizontal(|ui| {
@@ -2126,11 +2412,23 @@ impl LauncherApp {
                             }
                         });
                 });
+            let discard_decision = if confirm_discard_open {
+                unsaved_changes_confirmation(
+                    ui.ctx(),
+                    egui::Id::unique(("create-discard-unsaved-confirmation", window_id)),
+                )
+            } else {
+                None
+            };
+            let discard_confirmed = discard_decision == Some(true);
+            let discard_cancelled = discard_decision == Some(false);
             (
                 close_requested,
                 minimized,
                 create,
                 choose_mrpack,
+                discard_confirmed,
+                discard_cancelled,
                 install_mrpack,
                 install_modrinth,
                 cancel_import,
@@ -2214,6 +2512,48 @@ impl LauncherApp {
         } else if create {
             self.start_install(window_id, ctx);
         }
-        close && !self.install_busy
+        if discard_cancelled {
+            if let Some(window) = self.create_windows.get_mut(&window_id) {
+                window.discard_confirmation_open = false;
+            }
+        }
+        if discard_confirmed && !self.install_busy {
+            if let Some(window) = self.create_windows.get_mut(&window_id) {
+                window.discard_confirmation_open = false;
+            }
+            return true;
+        }
+        if close && !self.install_busy {
+            return true;
+        }
+        if close_requested && !self.install_busy {
+            let dirty = !self.create_name.trim().is_empty()
+                || self.selected_loader != 0
+                || self.selected_game_version != 0
+                || self.selected_loader_version != 0
+                || self.create_launch_settings != launcher::PackLaunchSettings::default()
+                || !self.import_include_saves
+                || !self.import_include_options
+                || self.mrpack_path.is_some()
+                || self.modrinth_source.is_some();
+            if dirty {
+                ctx.send_viewport_cmd_to(
+                    create_viewport_id(window_id),
+                    egui::ViewportCommand::CancelClose,
+                );
+                if let Some(window) = self.create_windows.get_mut(&window_id) {
+                    window.discard_confirmation_open = true;
+                }
+                return false;
+            }
+            return true;
+        }
+        if close_requested && self.install_busy {
+            ctx.send_viewport_cmd_to(
+                create_viewport_id(window_id),
+                egui::ViewportCommand::CancelClose,
+            );
+        }
+        false
     }
 }

@@ -18,8 +18,11 @@
 )]
 
 mod ely;
+pub mod error;
 mod lang;
 mod launcher;
+mod net;
+mod storage;
 mod ui;
 mod versions;
 
@@ -105,13 +108,25 @@ fn import_cli(args: &[String], settings: &launcher::LauncherSettings) -> ExitCod
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let settings = launcher::load_settings();
+    let loaded_settings = match launcher::load_settings() {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("{}", error.user_message().render());
+            return error.exit_code();
+        }
+    };
+    let settings = loaded_settings.settings;
     lang::set_language(&settings.launcher_language);
+    if !args.is_empty() {
+        for warning in &loaded_settings.warnings {
+            eprintln!("{}", warning.render());
+        }
+    }
     match args.as_slice() {
         [flag, ..] if flag == "--import-pack" || flag == "--import-mrpack" => {
             import_cli(&args, &settings)
         }
-        [] => match ui::run(settings) {
+        [] => match ui::run(settings, loaded_settings.warnings) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("could not start launcher UI: {error}");

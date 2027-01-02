@@ -611,10 +611,12 @@ pub(super) fn merge_version_metadata(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let target = arguments[kind]
-                .as_array_mut()
-                .expect("normalized argument list");
-            target.extend(additions.into_iter().map(normalize_argument));
+            if let Some(target) = arguments.get_mut(kind).and_then(Value::as_array_mut) {
+                target.extend(additions.into_iter().map(normalize_argument));
+            } else {
+                arguments[kind] =
+                    Value::Array(additions.into_iter().map(normalize_argument).collect());
+            }
         }
     }
     if let Some(loader_legacy) = loader.get("minecraftArguments").and_then(Value::as_str) {

@@ -44,23 +44,28 @@ struct LoadedLanguage {
 
 static LOADED: OnceLock<Vec<LoadedLanguage>> = OnceLock::new();
 static CURRENT: OnceLock<RwLock<&'static str>> = OnceLock::new();
+static EMPTY_FALLBACK: OnceLock<LoadedLanguage> = OnceLock::new();
 
 fn loaded() -> &'static Vec<LoadedLanguage> {
     LOADED.get_or_init(|| {
         EMBEDDED_LANGUAGES
             .iter()
-            .map(|(id, json)| {
-                let raw: RawLanguage = serde_json::from_str(json).unwrap_or_else(|error| {
-                    panic!("invalid language file src/lang/{id}.json: {error}")
-                });
-                LoadedLanguage {
+            .filter_map(|(id, json)| {
+                let raw: RawLanguage = match serde_json::from_str(json) {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        eprintln!("Invalid embedded language file src/lang/{id}.json: {error}");
+                        return None;
+                    }
+                };
+                Some(LoadedLanguage {
                     info: LanguageInfo {
                         id,
                         name: raw.meta.name,
                         minecraft: raw.meta.minecraft,
                     },
                     strings: raw.strings,
-                }
+                })
             })
             .collect()
     })
@@ -71,7 +76,16 @@ fn fallback() -> &'static LoadedLanguage {
         .iter()
         .find(|language| language.info.id == "ru")
         .or_else(|| loaded().first())
-        .expect("at least one language file must exist in src/lang")
+        .unwrap_or_else(|| {
+            EMPTY_FALLBACK.get_or_init(|| LoadedLanguage {
+                info: LanguageInfo {
+                    id: "en",
+                    name: "English".to_owned(),
+                    minecraft: "en_us".to_owned(),
+                },
+                strings: HashMap::new(),
+            })
+        })
 }
 
 pub fn available() -> Vec<LanguageInfo> {

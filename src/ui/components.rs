@@ -17,6 +17,16 @@ use super::*;
 const ICON_TEXTURE_OPTIONS: egui::TextureOptions =
     egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
 
+pub(super) fn decode_embedded_image(bytes: &[u8], name: &str) -> image::RgbaImage {
+    match image::load_from_memory(bytes) {
+        Ok(image) => image.to_rgba8(),
+        Err(error) => {
+            eprintln!("Could not decode embedded {name} image: {error}");
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 0]))
+        }
+    }
+}
+
 pub(super) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
@@ -57,9 +67,7 @@ pub(super) fn spawn_reader<R: Read + Send + 'static>(
 }
 
 pub(super) fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
-    let rgba = image::load_from_memory(bytes)
-        .expect("embedded launcher icon must be a valid PNG")
-        .to_rgba8();
+    let rgba = decode_embedded_image(bytes, name);
     let [width, height] = [rgba.width() as usize, rgba.height() as usize];
     let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
     ctx.load_texture(name, color_image, ICON_TEXTURE_OPTIONS)
@@ -70,9 +78,7 @@ pub(super) fn load_tinted_icon(
     name: &str,
     bytes: &[u8],
 ) -> egui::TextureHandle {
-    let rgba = image::load_from_memory(bytes)
-        .expect("embedded launcher icon must be a valid PNG")
-        .to_rgba8();
+    let rgba = decode_embedded_image(bytes, name);
     let [width, height] = [rgba.width() as usize, rgba.height() as usize];
     let white_with_alpha: Vec<u8> = rgba
         .pixels()
@@ -86,9 +92,7 @@ pub(super) fn load_modrinth_icon_variants(
     ctx: &egui::Context,
     bytes: &[u8],
 ) -> (egui::TextureHandle, egui::TextureHandle) {
-    let rgba = image::load_from_memory(bytes)
-        .expect("embedded Modrinth icon must be a valid image")
-        .to_rgba8();
+    let rgba = decode_embedded_image(bytes, "Modrinth icon");
     let [width, height] = [rgba.width() as usize, rgba.height() as usize];
     let normal = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
     let lightened_pixels: Vec<u8> = rgba
@@ -706,6 +710,41 @@ pub(super) fn with_visible_slider(ui: &mut egui::Ui, add_slider: impl FnOnce(&mu
     });
 }
 
+fn should_scroll_to_message(
+    previous: Option<&str>,
+    current: Option<&str>,
+    scroll_on_change: bool,
+) -> bool {
+    current.is_some_and(|current| {
+        previous.is_none() || (scroll_on_change && previous != Some(current))
+    })
+}
+
+pub(super) fn show_scroll_message(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    message: Option<&str>,
+    color: Color32,
+    scroll_on_change: bool,
+) {
+    let id = ui.make_persistent_id(("scroll-message", id_salt));
+    let previous = ui.ctx().data(|data| data.get_temp::<String>(id));
+    if should_scroll_to_message(previous.as_deref(), message, scroll_on_change) {
+        if let Some(message) = message {
+            let response = ui.colored_label(color, message);
+            ui.scroll_to_rect(response.rect, Some(Align::Center));
+        }
+    } else if let Some(message) = message {
+        ui.colored_label(color, message);
+    }
+    if let Some(message) = message {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, message.to_owned()));
+    } else {
+        ui.ctx().data_mut(|data| data.remove_temp::<String>(id));
+    }
+}
+
 pub(super) fn memory_slider(ui: &mut egui::Ui, memory_mb: &mut u32) {
     let max_memory = launcher::max_memory_mb();
     let presets = launcher::memory_presets(max_memory);
@@ -862,6 +901,34 @@ pub(super) fn set_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_message_requests_follow_new_messages_without_fighting_manual_scroll() {
+        assert!(should_scroll_to_message(None, Some("failed"), false));
+        assert!(!should_scroll_to_message(
+            Some("failed"),
+            Some("failed"),
+            true
+        ));
+        assert!(should_scroll_to_message(
+            Some("failed"),
+            Some("new failure"),
+            true
+        ));
+        assert!(!should_scroll_to_message(
+            Some("progress 10%"),
+            Some("progress 20%"),
+            false
+        ));
+        assert!(!should_scroll_to_message(Some("failed"), None, true));
+    }
+
+    #[test]
+    fn invalid_embedded_image_uses_a_transparent_fallback() {
+        let image = decode_embedded_image(b"not an image", "test icon");
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 0]);
+    }
 
     #[test]
     fn selected_modpack_is_first_and_other_packs_keep_their_order() {

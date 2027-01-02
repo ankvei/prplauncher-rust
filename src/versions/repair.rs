@@ -667,7 +667,11 @@ pub(super) fn plan_repair_runtime(
             .and_then(|downloads| downloads.raw)
             .ok_or_else(|| tf!("repair.error.runtime_no_download", file = relative))?;
         validate_runtime_metadata_url(&download.url, "piston-data.mojang.com")?;
-        if download.sha1.as_deref().is_none_or(|hash| hash.len() != 40) || download.size.is_none() {
+        let sha1 = download
+            .sha1
+            .as_deref()
+            .ok_or_else(|| tf!("repair.error.runtime_incomplete_integrity", file = relative))?;
+        if sha1.len() != 40 || download.size.is_none() {
             return Err(tf!(
                 "repair.error.runtime_incomplete_integrity",
                 file = relative
@@ -679,7 +683,7 @@ pub(super) fn plan_repair_runtime(
             plan.runtime_java = Some(destination.clone());
         }
         let size = download.size.unwrap_or_default();
-        if !file_matches_download(&destination, download.sha1.as_deref().unwrap(), Some(size)) {
+        if !file_matches_download(&destination, sha1, Some(size)) {
             queue_repair_file(
                 DownloadJob {
                     url: download.url,

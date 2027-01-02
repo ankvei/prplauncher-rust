@@ -80,12 +80,6 @@ pub enum ElyLoginResult {
     TwoFactorRequired,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct AccountsFile {
-    accounts: Vec<ElyAccount>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionResponse {
@@ -169,88 +163,81 @@ pub fn generate_client_token() -> String {
 }
 
 pub fn load_accounts() -> Result<Vec<ElyAccount>, String> {
-    load_accounts_from(&accounts_path_in(&launcher_data_dir()))
+    crate::storage::accounts::load(&accounts_path_in(&launcher_data_dir()))
+        .map(accounts_from_storage)
+        .map_err(|error| error.user_message().render())
 }
 
-fn load_accounts_from(path: &Path) -> Result<Vec<ElyAccount>, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(tf!(
-                "ely.error.accounts_read",
-                path = path.display(),
-                error = error
-            ));
-        }
-    };
-    let mut file: AccountsFile = serde_json::from_slice(&bytes).map_err(|error| {
-        tf!(
-            "ely.error.accounts_parse",
-            path = path.display(),
-            error = error
-        )
-    })?;
-    for account in &mut file.accounts {
-        account.client_token = unprotect_account_secret(&account.client_token)?;
-        account.access_token = unprotect_account_secret(&account.access_token)?;
-    }
-    Ok(file.accounts)
+#[cfg(test)]
+fn load_accounts_from(
+    path: &Path,
+    secret_store: &impl crate::storage::accounts::SecretStore,
+) -> Result<Vec<ElyAccount>, String> {
+    crate::storage::accounts::load_with_store(path, secret_store)
+        .map(accounts_from_storage)
+        .map_err(|error| error.user_message().render())
+}
+
+fn accounts_from_storage(
+    accounts: Vec<crate::storage::accounts::AccountRecord>,
+) -> Vec<ElyAccount> {
+    accounts
+        .into_iter()
+        .map(|account| ElyAccount {
+            id: account.meta.id,
+            username: account.meta.username,
+            login: account.meta.login,
+            client_token: account.client_token,
+            access_token: account.access_token,
+        })
+        .collect()
 }
 
 pub fn save_accounts(accounts: &[ElyAccount]) -> Result<(), String> {
-    save_accounts_to(&accounts_path_in(&launcher_data_dir()), accounts)
+    let records = accounts_to_storage(accounts);
+    crate::storage::accounts::save(&accounts_path_in(&launcher_data_dir()), &records)
+        .map_err(|error| error.user_message().render())
 }
 
-fn save_accounts_to(path: &Path, accounts: &[ElyAccount]) -> Result<(), String> {
-    let mut stored_accounts = accounts.to_vec();
-    for account in &mut stored_accounts {
-        account.client_token = protect_account_secret(&account.client_token)?;
-        account.access_token = protect_account_secret(&account.access_token)?;
-    }
-    let file = AccountsFile {
-        accounts: stored_accounts,
-    };
-    let bytes = serde_json::to_vec_pretty(&file)
-        .map_err(|error| tf!("ely.error.accounts_save", error = error))?;
-    replace_file_atomically(path, &bytes).map_err(|error| {
-        tf!(
-            "ely.error.accounts_write",
-            path = path.display(),
-            error = error
-        )
-    })
+#[cfg(test)]
+fn save_accounts_to(
+    path: &Path,
+    accounts: &[ElyAccount],
+    secret_store: &impl crate::storage::accounts::SecretStore,
+) -> Result<(), String> {
+    let records = accounts_to_storage(accounts);
+    crate::storage::accounts::save_with_store(path, &records, secret_store)
+        .map_err(|error| error.user_message().render())
+}
+
+fn accounts_to_storage(accounts: &[ElyAccount]) -> Vec<crate::storage::accounts::AccountRecord> {
+    accounts
+        .iter()
+        .map(|account| crate::storage::accounts::AccountRecord {
+            meta: crate::storage::accounts::AccountMeta {
+                id: account.id.clone(),
+                username: account.username.clone(),
+                login: account.login.clone(),
+            },
+            client_token: account.client_token.clone(),
+            access_token: account.access_token.clone(),
+        })
+        .collect()
 }
 
 const PROTECTED_SECRET_PREFIX: &str = "dpapi:v1:";
 
-pub(crate) fn protect_account_secret(secret: &str) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        let encrypted = dpapi_transform(secret.as_bytes(), true)
-            .map_err(|error| tf!("ely.error.token_protect", error = error))?;
-        let encoded = encrypted
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        Ok(format!("{PROTECTED_SECRET_PREFIX}{encoded}"))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(secret.to_owned())
-    }
-}
-
 pub(crate) fn unprotect_account_secret(secret: &str) -> Result<String, String> {
     let Some(encoded) = secret.strip_prefix(PROTECTED_SECRET_PREFIX) else {
-        // Existing account files contain plaintext tokens; they remain readable
-        // and will be protected the next time the account list is saved.
+        // Older account files may contain plaintext tokens. The storage layer
+        // immediately migrates these values into the system keyring before it
+        // replaces the legacy file.
         return Ok(secret.to_owned());
     };
     let encrypted = decode_hex(encoded).ok_or_else(|| t("ely.error.token_unprotect").to_owned())?;
     #[cfg(windows)]
     {
-        let decrypted = dpapi_transform(&encrypted, false)
+        let decrypted = dpapi_unprotect(&encrypted)
             .map_err(|error| tf!("ely.error.token_unprotect_detail", error = error))?;
         String::from_utf8(decrypted)
             .map_err(|error| tf!("ely.error.token_unprotect_detail", error = error))
@@ -279,7 +266,7 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn dpapi_transform(bytes: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
+fn dpapi_unprotect(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::ffi::c_void;
     use std::ptr;
 
@@ -291,15 +278,6 @@ fn dpapi_transform(bytes: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
 
     #[link(name = "crypt32")]
     unsafe extern "system" {
-        fn CryptProtectData(
-            input: *const DataBlob,
-            description: *const u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            output: *mut DataBlob,
-        ) -> i32;
         fn CryptUnprotectData(
             input: *const DataBlob,
             description: *mut *mut u16,
@@ -328,27 +306,15 @@ fn dpapi_transform(bytes: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
     let mut description = ptr::null_mut();
     // CRYPTPROTECT_UI_FORBIDDEN prevents Windows from showing unexpected dialogs.
     let succeeded = unsafe {
-        if protect {
-            CryptProtectData(
-                &input,
-                ptr::null(),
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0x1,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                &mut description,
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0x1,
-                &mut output,
-            )
-        }
+        CryptUnprotectData(
+            &input,
+            &mut description,
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0x1,
+            &mut output,
+        )
     };
     if !description.is_null() {
         // SAFETY: DPAPI allocated this description and LocalFree releases it.
@@ -849,7 +815,7 @@ fn handle_cached_skin_request(
     profile: &Arc<Mutex<OfflineSkinProfile>>,
     port: u16,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut request = Vec::with_capacity(1024);
     let mut buffer = [0u8; 2048];
     while request.len() <= 16 * 1024 && !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -1227,6 +1193,39 @@ fn blend_over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemorySecretStore(Mutex<HashMap<String, String>>);
+
+    impl crate::storage::accounts::SecretStore for MemorySecretStore {
+        fn get_secret(&self, key: &str) -> Result<Option<String>, String> {
+            let values = self
+                .0
+                .lock()
+                .map_err(|_| "test secret store lock poisoned".to_owned())?;
+            Ok(values.get(key).cloned())
+        }
+
+        fn set_secret(&self, key: &str, secret: &str) -> Result<(), String> {
+            let mut values = self
+                .0
+                .lock()
+                .map_err(|_| "test secret store lock poisoned".to_owned())?;
+            values.insert(key.to_owned(), secret.to_owned());
+            Ok(())
+        }
+
+        fn delete_secret(&self, key: &str) -> Result<(), String> {
+            let mut values = self
+                .0
+                .lock()
+                .map_err(|_| "test secret store lock poisoned".to_owned())?;
+            values.remove(key);
+            Ok(())
+        }
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let stamp = SystemTime::now()
@@ -1266,6 +1265,40 @@ mod tests {
         assert_eq!(textures["textures"]["SKIN"]["metadata"]["model"], "slim");
     }
 
+    fn request_cached_skin_service(host: &str, port: u16, path: &str) -> std::io::Result<Vec<u8>> {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+        let mut last_error = None;
+        for _ in 0..5 {
+            let result: std::io::Result<Vec<u8>> = (|| {
+                let mut stream = TcpStream::connect((host, port))?;
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                stream.write_all(request.as_bytes())?;
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response)?;
+                Ok(response)
+            })();
+            match result {
+                Ok(response) => return Ok(response),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    last_error = Some(error);
+                    thread::yield_now();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| std::io::Error::other("request retry budget exhausted")))
+    }
+
     #[test]
     fn cached_skin_service_serves_profile_metadata_and_texture_bytes() {
         let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([90, 120, 160, 255]));
@@ -1282,14 +1315,12 @@ mod tests {
         let port = address.split_once(':').unwrap().1.parse::<u16>().unwrap();
         assert_eq!(host, "127.0.0.1");
 
-        let mut stream = TcpStream::connect((host, port)).unwrap();
-        write!(
-            stream,
-            "GET /sessionserver/session/minecraft/profile/0123456789abcdef0123456789abcdef?unsigned=true HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        let response = request_cached_skin_service(
+            host,
+            port,
+            "/sessionserver/session/minecraft/profile/0123456789abcdef0123456789abcdef?unsigned=true",
         )
         .unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
         let header_end = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -1302,14 +1333,9 @@ mod tests {
             .is_some_and(|value| !value.is_empty()));
 
         let texture_hash = sha256_hex(&png);
-        let mut stream = TcpStream::connect((host, port)).unwrap();
-        write!(
-            stream,
-            "GET /textures/{texture_hash}.png HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
+        let response =
+            request_cached_skin_service(host, port, &format!("/textures/{texture_hash}.png"))
+                .unwrap();
         let header_end = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -1373,15 +1399,13 @@ mod tests {
                 access_token: "access-two".to_owned(),
             },
         ];
-        save_accounts_to(&path, &accounts).unwrap();
-        #[cfg(windows)]
-        {
-            let stored = std::fs::read_to_string(&path).unwrap();
-            assert!(stored.contains(PROTECTED_SECRET_PREFIX));
-            assert!(!stored.contains("access-one"));
-            assert!(!stored.contains("client-one"));
-        }
-        let loaded = load_accounts_from(&path).unwrap();
+        let store = MemorySecretStore::default();
+        save_accounts_to(&path, &accounts, &store).unwrap();
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("access-one"));
+        assert!(!stored.contains("client-one"));
+        assert!(stored.contains("schema_version"));
+        let loaded = load_accounts_from(&path, &store).unwrap();
         assert_eq!(loaded, accounts);
         let _ = std::fs::remove_file(path);
     }
@@ -1395,17 +1419,22 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_accounts_from(&path).unwrap();
+        let store = MemorySecretStore::default();
+        let loaded = load_accounts_from(&path, &store).unwrap();
 
         assert_eq!(loaded[0].client_token, "legacy-client");
         assert_eq!(loaded[0].access_token, "legacy-access");
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert!(!migrated.contains("legacy-client"));
+        assert!(!migrated.contains("legacy-access"));
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn missing_accounts_file_is_empty_not_an_error() {
         let path = temp_path("missing.json");
-        assert!(load_accounts_from(&path).unwrap().is_empty());
+        let store = MemorySecretStore::default();
+        assert!(load_accounts_from(&path, &store).unwrap().is_empty());
     }
 
     #[test]

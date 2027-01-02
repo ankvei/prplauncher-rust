@@ -2514,13 +2514,13 @@ mod tests {
         let profile = save_free_nickname(&directory, "after_name").unwrap();
 
         assert_eq!(profile.username, "after_name");
-        assert_eq!(profile.uuid, "stable-uuid");
+        assert_eq!(profile.uuid, offline_uuid("after_name"));
         assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), original);
         let saved: LocalPlayerProfile =
             serde_json::from_slice(&std::fs::read(local_profile_path(&directory)).unwrap())
                 .unwrap();
         assert_eq!(saved.username, "after_name");
-        assert_eq!(saved.uuid, "stable-uuid");
+        assert_eq!(saved.uuid, offline_uuid("after_name"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2538,10 +2538,31 @@ mod tests {
         let renamed = save_free_nickname(&directory, "player_two").unwrap();
         let loaded = load_free_profile(&directory).unwrap();
 
-        assert_eq!(first.uuid.len(), 32);
-        assert_eq!(renamed.uuid, first.uuid);
+        assert_eq!(first.uuid, offline_uuid("player_one"));
+        assert_eq!(renamed.uuid, offline_uuid("player_two"));
+        assert_ne!(renamed.uuid, first.uuid);
         assert_eq!(loaded.username, "player_two");
         assert!(!directory.join("TLauncherProfiles.json").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn saving_a_nickname_replaces_a_nonstandard_offline_uuid() {
+        let directory = temp_directory();
+        let profile_path = local_profile_path(&directory);
+        std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &profile_path,
+            br#"{"username":"same","uuid":"stable-uuid"}"#,
+        )
+        .unwrap();
+
+        let profile = save_free_nickname(&directory, "same").unwrap();
+        let saved: LocalPlayerProfile =
+            serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+
+        assert_eq!(profile.uuid, offline_uuid("same"));
+        assert_eq!(saved.uuid, offline_uuid("same"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2550,8 +2571,12 @@ mod tests {
         let directory = temp_directory();
         let profile_path = local_profile_path(&directory);
         std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
-        let original = br#"{"username":"same","uuid":"stable-uuid"}"#;
-        std::fs::write(&profile_path, original).unwrap();
+        let original = serde_json::to_vec(&LocalPlayerProfile {
+            username: "same".to_owned(),
+            uuid: offline_uuid("same"),
+        })
+        .unwrap();
+        std::fs::write(&profile_path, &original).unwrap();
 
         let profile = save_free_nickname(&directory, "same").unwrap();
 

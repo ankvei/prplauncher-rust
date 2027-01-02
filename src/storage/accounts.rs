@@ -124,7 +124,16 @@ pub fn load_with_store(
 ) -> Result<Vec<AccountRecord>, AppError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !restore_account_backup(path)? {
+                return Ok(Vec::new());
+            }
+            fs::read(path).map_err(|source| AppError::Io {
+                operation: "read recovered account metadata".to_owned(),
+                path: path.to_owned(),
+                source,
+            })?
+        }
         Err(source) => {
             return Err(AppError::Io {
                 operation: "read account metadata".to_owned(),
@@ -133,14 +142,18 @@ pub fn load_with_store(
             });
         }
     };
-    let probe: SchemaVersionProbe =
-        serde_json::from_slice(&bytes).map_err(|error| archive_parse_error(path, error))?;
+    let probe: SchemaVersionProbe = match serde_json::from_slice(&bytes) {
+        Ok(probe) => probe,
+        Err(error) => return recover_or_archive(path, secret_store, error),
+    };
 
     match probe.schema_version {
         None => migrate_legacy_accounts(path, &bytes, secret_store),
         Some(CURRENT_SCHEMA_VERSION) => {
-            let document: CurrentAccountDocument =
-                serde_json::from_slice(&bytes).map_err(|error| archive_parse_error(path, error))?;
+            let document: CurrentAccountDocument = match serde_json::from_slice(&bytes) {
+                Ok(document) => document,
+                Err(error) => return recover_or_archive(path, secret_store, error),
+            };
             if document.schema_version != CURRENT_SCHEMA_VERSION {
                 return Err(AppError::ConfigParse {
                     path: path.to_owned(),
@@ -192,8 +205,10 @@ fn migrate_legacy_accounts(
     bytes: &[u8],
     secret_store: &impl SecretStore,
 ) -> Result<Vec<AccountRecord>, AppError> {
-    let document: LegacyAccountDocument =
-        serde_json::from_slice(bytes).map_err(|error| archive_parse_error(path, error))?;
+    let document: LegacyAccountDocument = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => return recover_or_archive(path, secret_store, error),
+    };
     let records = document
         .accounts
         .into_iter()
@@ -385,6 +400,77 @@ fn existing_account_ids(path: &Path) -> Result<Vec<String>, AppError> {
             path: path.to_owned(),
             detail: format!("unsupported account data schema version {version}"),
         }),
+    }
+}
+
+fn recover_or_archive(
+    path: &Path,
+    secret_store: &impl SecretStore,
+    error: serde_json::Error,
+) -> Result<Vec<AccountRecord>, AppError> {
+    if restore_account_backup(path)? {
+        return load_with_store(path, secret_store);
+    }
+    Err(archive_parse_error(path, error))
+}
+
+/// Restores a valid backup left behind if the process stopped while replacing
+/// the account document. The damaged document is archived before restoration.
+fn restore_account_backup(path: &Path) -> Result<bool, AppError> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ely_accounts.json".to_owned());
+    let prefix = format!(".{file_name}.prplauncher.");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Ok(false);
+    };
+    let mut candidates = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(&prefix) || !name.ends_with(".bak") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+
+    let backup = candidates.into_iter().find_map(|(_, candidate)| {
+        let bytes = fs::read(&candidate).ok()?;
+        is_supported_account_document(&bytes).then_some((candidate, bytes))
+    });
+    let Some((_backup_path, bytes)) = backup else {
+        return Ok(false);
+    };
+
+    if path.exists() {
+        super::settings::archive_corrupt_file(path)?;
+    }
+    crate::ely::replace_file_atomically(path, &bytes).map_err(|source| AppError::Io {
+        operation: "restore account metadata backup".to_owned(),
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(true)
+}
+
+fn is_supported_account_document(bytes: &[u8]) -> bool {
+    let Ok(probe) = serde_json::from_slice::<SchemaVersionProbe>(bytes) else {
+        return false;
+    };
+    match probe.schema_version {
+        None => serde_json::from_slice::<LegacyAccountDocument>(bytes).is_ok(),
+        Some(CURRENT_SCHEMA_VERSION) => serde_json::from_slice::<CurrentAccountDocument>(bytes)
+            .is_ok_and(|document| document.schema_version == CURRENT_SCHEMA_VERSION),
+        Some(_) => false,
     }
 }
 
@@ -658,6 +744,47 @@ mod tests {
             contents
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn interrupted_account_replace_recovers_from_a_valid_backup() {
+        let path = test_path("recover-backup");
+        let store = MemorySecretStore::default();
+        let account = sample_account();
+        save_with_store(&path, std::slice::from_ref(&account), &store)
+            .expect("account metadata should save");
+        let valid_metadata = fs::read(&path).expect("account metadata should be readable");
+        let file_name = path.file_name().unwrap().to_string_lossy();
+        let backup = path.with_file_name(format!(".{file_name}.prplauncher.1.1.bak"));
+        fs::write(&backup, valid_metadata).expect("backup should be written");
+        fs::write(&path, b"{ interrupted write")
+            .expect("damaged account metadata should be written");
+
+        let recovered = load_with_store(&path, &store).expect("backup should be restored");
+
+        assert_eq!(recovered, vec![account]);
+        assert!(serde_json::from_slice::<CurrentAccountDocument>(
+            &fs::read(&path).expect("recovered metadata should be readable")
+        )
+        .is_ok());
+        let archived = fs::read_dir(path.parent().unwrap())
+            .expect("archive directory should be readable")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|candidate| {
+                candidate
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".corrupted."))
+            })
+            .expect("damaged metadata should be archived");
+        assert_eq!(
+            fs::read(&archived).expect("archived metadata should be readable"),
+            b"{ interrupted write"
+        );
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(backup);
+        let _ = fs::remove_file(archived);
     }
 
     #[test]

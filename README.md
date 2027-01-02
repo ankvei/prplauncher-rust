@@ -25,7 +25,7 @@
 
 ## Accounts and compatibility
 
-PRP Launcher supports offline profiles and ely.by accounts. Microsoft account sign-in is not available. ely.by accounts do not authenticate on official Mojang online-mode servers.
+PRP Launcher supports offline profiles and ely.by accounts. Microsoft account sign-in is not available. Offline profiles and ely.by accounts cannot pass standard Mojang session checks on servers with `online-mode=true`; ely.by works only when the server is configured for ely.by authentication (authlib-injector). Use a launcher with Microsoft sign-in, such as Prism, for standard online-mode servers.
 
 Some CurseForge files require a user-provided API key or a manual browser download. Modrinth update checks can tell you when a newer pack version is available, but updates are not installed automatically.
 

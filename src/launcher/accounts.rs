@@ -522,9 +522,10 @@ pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreePr
     }
 
     let local_path = local_profile_path(minecraft_dir);
+    let uuid = offline_uuid(nickname);
     if let Ok(bytes) = std::fs::read(&local_path) {
         if let Ok(profile) = serde_json::from_slice::<LocalPlayerProfile>(&bytes) {
-            if profile.username == nickname && !profile.uuid.trim().is_empty() {
+            if profile.username == nickname && profile.uuid.eq_ignore_ascii_case(&uuid) {
                 return Ok(FreeProfile {
                     username: profile.username,
                     uuid: profile.uuid,
@@ -532,11 +533,6 @@ pub fn save_free_nickname(minecraft_dir: &Path, nickname: &str) -> Result<FreePr
             }
         }
     }
-
-    let uuid = match load_free_profile(minecraft_dir) {
-        Ok(profile) if !profile.uuid.trim().is_empty() => profile.uuid,
-        _ => offline_uuid(nickname),
-    };
     let parent = local_path
         .parent()
         .ok_or_else(|| t("launcher.error.local_profile_dir").to_owned())?;

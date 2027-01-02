@@ -487,15 +487,19 @@ impl LauncherApp {
             },
         );
 
-        if close_requested || actions.close_window {
+        if actions.close_window {
+            self.ely_window_open = false;
+            self.ely_remove_pending = None;
+            if !self.ely_auth_busy {
+                self.reset_ely_add_form();
+            }
+        } else if close_requested {
             let dirty = !self.ely_login.is_empty()
                 || !self.ely_password.is_empty()
                 || !self.ely_totp.is_empty()
                 || self.ely_awaiting_totp;
             if dirty {
-                if close_requested {
-                    ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::CancelClose);
-                }
+                ctx.send_viewport_cmd_to(ely_viewport_id(), egui::ViewportCommand::CancelClose);
                 self.ely_discard_confirmation_open = true;
             } else {
                 self.ely_window_open = false;
@@ -1413,7 +1417,9 @@ impl LauncherApp {
             } else {
                 None
             };
-            if let Some(action) =
+            if cancel && !self.pack_settings_busy && !export_busy {
+                self.finish_pack_settings_close_action(PackSettingsCloseAction::Close);
+            } else if let Some(action) =
                 requested_close_action.filter(|_| !self.pack_settings_busy && !export_busy)
             {
                 let dirty = self
